@@ -36,6 +36,7 @@ import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 import { ACCEPTED_AVATAR_TYPES, MAX_DISPLAY_NAME_CHARS, useUserProfile } from "./useUserProfile";
 import { UserAvatar } from "../../components/brand/UserAvatar";
 import { useOptionalAuth } from "../../stores/auth";
+import { safeHttpUrl } from "../../lib/enterprise-branding";
 import { LocationSharingRow } from "./LocationSharingRow";
 import { DesktopAutostartRows } from "./DesktopAutostartRows";
 import { useOptionalWorkspace } from "../../stores/workspace";
@@ -140,6 +141,10 @@ export function GeneralSection({
   const [renameDraft, setRenameDraft] = useState("");
 
   // Timezone
+  const brandingAuth = useOptionalAuth();
+  const activeBranding = brandingAuth?.session?.branding?.enabled
+    ? brandingAuth.session.branding
+    : null;
   const workspace = useOptionalWorkspace();
   const account = useContext(AccountPreferenceContext);
   const accountUsername = useOptionalAuth()?.session?.user?.username ?? "";
@@ -713,6 +718,55 @@ export function GeneralSection({
               </div>
             }
           />
+          {activeBranding &&
+            (activeBranding.workspace.supportContact ||
+              safeHttpUrl(activeBranding.workspace.helpCenterUrl) ||
+              safeHttpUrl(activeBranding.workspace.privacyPolicyUrl) ||
+              safeHttpUrl(activeBranding.workspace.termsOfServiceUrl) ||
+              activeBranding.identity.copyrightText) ? (
+            <SettingsRow
+              title={locale === "zh-CN" ? "企业品牌与 IT 支持" : "Enterprise Branding & IT Support"}
+              description={
+                activeBranding.workspace.supportContact ||
+                activeBranding.identity.copyrightText ||
+                undefined
+              }
+              control={
+                <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                  {safeHttpUrl(activeBranding.workspace.helpCenterUrl) ? (
+                    <a
+                      href={safeHttpUrl(activeBranding.workspace.helpCenterUrl)!}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[var(--accent-text)] hover:underline"
+                    >
+                      {locale === "zh-CN" ? "帮助中心" : "Help"}
+                    </a>
+                  ) : null}
+                  {safeHttpUrl(activeBranding.workspace.privacyPolicyUrl) ? (
+                    <a
+                      href={safeHttpUrl(activeBranding.workspace.privacyPolicyUrl)!}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[var(--accent-text)] hover:underline"
+                    >
+                      {locale === "zh-CN" ? "隐私政策" : "Privacy"}
+                    </a>
+                  ) : null}
+                  {safeHttpUrl(activeBranding.workspace.termsOfServiceUrl) ? (
+                    <a
+                      href={safeHttpUrl(activeBranding.workspace.termsOfServiceUrl)!}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[var(--accent-text)] hover:underline"
+                    >
+                      {locale === "zh-CN" ? "服务条款" : "Terms"}
+                    </a>
+                  ) : null}
+                </div>
+              }
+            />
+          ) : null}
         </SettingsGroup>
       ) : null}
 

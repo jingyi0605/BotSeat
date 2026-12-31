@@ -4,6 +4,7 @@
 //! Strictly single-prefix (`BOTSEAT_*` / `x-botseat-hub-*` / `x-botseat-*` / `x-hub-*`).
 //! Zero legacy `OUTCOMEGO_*` compatibility and zero IO / async / database dependencies.
 
+pub mod branding;
 pub mod capabilities;
 pub mod collab;
 pub mod errors;

@@ -84,6 +84,7 @@ import {
   DesktopUpdateDialog,
 } from "../features/updates/DesktopUpdateNotice";
 import { readPersonalSpaceName, usePersonalSpaceName } from "../lib/space-names";
+import { BrandingWatermark } from "../components/brand/BrandingWatermark";
 import { QuickCapture } from "../features/outcomes/QuickCapture";
 import { useGoalBadge } from "../features/outcomes/useGoalBadge";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
@@ -1989,8 +1990,13 @@ export function WorkspaceShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, isEnterprise, profileUserId, session?.mode]);
 
+  const activeEnterpriseBranding =
+    isEnterprise && session?.branding?.enabled ? session.branding : null;
   const accountDisplayName = isEnterprise
-    ? snapshot?.spaceContext.enterpriseName || session?.enterpriseName || t("enterpriseSpace")
+    ? activeEnterpriseBranding?.identity.brandName.trim() ||
+      snapshot?.spaceContext.enterpriseName ||
+      session?.enterpriseName ||
+      t("enterpriseSpace")
     : session?.user?.displayName || session?.user?.username || t("personalSpace");
 
   const [personalSpaceName] = usePersonalSpaceName(session?.serverUrl);
@@ -2697,6 +2703,14 @@ export function WorkspaceShell({
         onClick={()=>{setGoalTarget({id:captureSaved});setCaptureSaved(null);setActiveSection("outcomes");}}>{t("goalCreated")}</button>}
 
       {/* Main Borderless Canvas */}
+      {activeEnterpriseBranding && (
+        <BrandingWatermark
+          branding={activeEnterpriseBranding}
+          displayName={session?.user?.displayName || session?.user?.username}
+          email={session?.user?.username}
+          enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
+        />
+      )}
       <section
         ref={mainCanvasRef}
         data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}

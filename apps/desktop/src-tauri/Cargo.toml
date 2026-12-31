@@ -37,7 +37,7 @@ sha2 = "0.10"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "fs", "time", "net", "io-util", "process", "macros", "sync"] }
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
@@ -59,9 +59,9 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "NSGeometry", "NSArray", "NSObject", "NSValue", "NSBundle", "NSDictionary", "NSError"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "NSGeometry", "NSArray", "NSObject", "NSValue", "NSBundle", "NSDictionary", "NSError", "NSData"] }
 objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "block2"] }
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSAppearance", "NSColor", "NSWorkspace", "NSRunningApplication", "NSResponder", "NSPasteboard", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSWindow", "NSView", "NSVisualEffectView", "NSAppearance", "NSColor", "NSWorkspace", "NSRunningApplication", "NSResponder", "NSPasteboard", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl"] }
 objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

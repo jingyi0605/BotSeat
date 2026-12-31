@@ -215,6 +215,47 @@ import WebKit
         result(FlutterMethodNotImplemented)
       }
     }
+    let brandingIconChannel = FlutterMethodChannel(
+      name: "com.botseat.mobile/branding_icon",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    brandingIconChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "supportsAlternateIcons":
+        result(UIApplication.shared.supportsAlternateIcons)
+      case "setAlternateIcon":
+        guard UIApplication.shared.supportsAlternateIcons else {
+          result(false)
+          return
+        }
+        let args = call.arguments as? [String: Any]
+        let iconName = args?["iconName"] as? String
+        DispatchQueue.main.async {
+          UIApplication.shared.setAlternateIconName(iconName) { err in
+            result(err == nil)
+          }
+        }
+      case "openWebClipInstallUrl":
+        let args = call.arguments as? [String: Any]
+        let raw = (args?["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else {
+          result(false)
+          return
+        }
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { ok in
+            result(ok)
+          }
+        }
+      case "updateTaskAppearance", "resetTaskAppearance", "pinEnterpriseShortcut":
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
     let channel = FlutterMethodChannel(
       name: "com.botseat.mobile/platform_security",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()

@@ -127,11 +127,18 @@ class ServerAddressParts {
 /// Result of probing a server address.
 @immutable
 class ServerProbeResult {
-  const ServerProbeResult({required this.ok, this.serverVersion, this.enterpriseName, this.error});
+  const ServerProbeResult({
+    required this.ok,
+    this.serverVersion,
+    this.enterpriseName,
+    this.branding,
+    this.error,
+  });
 
   final bool ok;
   final String? serverVersion;
   final String? enterpriseName;
+  final EnterpriseBrandingProfile? branding;
   final String? error;
 }
 
@@ -429,6 +436,11 @@ class _SignInScreenState extends State<SignInScreen> {
       );
     }
     controller.signIn(user: result.user!, serverUrl: url, mode: widget.delegate.connectionMode);
+    if (_enterprise && _probe?.branding?.enabled == true) {
+      controller.applyEnterpriseBranding(_probe!.branding, serverUrl: url);
+    } else if (!_enterprise) {
+      controller.clearEnterpriseBranding();
+    }
     setState(() => _busy = false);
     if (result.needsAiSetup && !_enterprise) {
       setState(() => _go(SignInStep.aiSetup));
@@ -486,17 +498,52 @@ class _SignInScreenState extends State<SignInScreen> {
     );
     final dx = _forward ? 0.07 : -0.07;
     final welcome = _step == SignInStep.welcome;
-    return _EntryScaffold(
+    final activeEntryBranding =
+        _step == SignInStep.credentials && _enterprise && (_probe?.branding?.enabled ?? false)
+            ? _probe!.branding
+            : null;
+    final entryServerUrl = _composeServerUrl().url ?? _host.text.trim();
+    final isDark = BotSeatTheme.of(context).isDark;
+    final entryBgUrl = activeEntryBranding?.resolveAssetUrl(
+      entryServerUrl,
+      isDark ? 'loginBackgroundDark' : 'loginBackgroundLight',
+      fallbackSlot: isDark ? 'loginBackgroundLight' : 'loginBackgroundDark',
+    );
+    final entryIconUrl = activeEntryBranding?.resolveAssetUrl(
+      entryServerUrl,
+      isDark ? 'appIconDark' : 'appIconLight',
+      fallbackSlot: isDark ? 'appIconLight' : 'appIconDark',
+    );
+    final entryTitleName = (activeEntryBranding != null && activeEntryBranding.brandName.isNotEmpty)
+        ? activeEntryBranding.brandName
+        : 'BotSeat';
+
+    final scaffold = _EntryScaffold(
       scrollController: _scroll,
       hero: welcome,
+      hasCustomBackdrop: entryBgUrl != null,
       leading: _step == SignInStep.server || _step == SignInStep.credentials ? ShellBackButton(onPressed: _back) : null,
       title: welcome
           ? null
           : GlassTitlePill(
-              leading: const BotAvatar(spec: BotAvatarSpec(BotAvatarColor.cyan, BotAvatarShape.visor), size: 26),
+              leading: entryIconUrl != null
+                  ? ClipRRect(
+                      borderRadius: BorderRadius.circular(7),
+                      child: Image.network(
+                        entryIconUrl,
+                        width: 26,
+                        height: 26,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const BotAvatar(
+                          spec: BotAvatarSpec(BotAvatarColor.cyan, BotAvatarShape.visor),
+                          size: 26,
+                        ),
+                      ),
+                    )
+                  : const BotAvatar(spec: BotAvatarSpec(BotAvatarColor.cyan, BotAvatarShape.visor), size: 26),
               title: _step == SignInStep.aiSetup
                   ? s.tr('初始设置', 'First-time setup')
-                  : s.tr('登录 BotSeat', 'Sign in to BotSeat'),
+                  : s.tr('登录 $entryTitleName', 'Sign in to $entryTitleName'),
             ),
       child: AnimatedSwitcher(
         duration: reduce ? Duration.zero : const Duration(milliseconds: 380),
@@ -520,6 +567,30 @@ class _SignInScreenState extends State<SignInScreen> {
         },
         child: body,
       ),
+    );
+
+    if (entryBgUrl == null) {
+      return scaffold;
+    }
+    final overlayOpacity = activeEntryBranding!.loginBackgroundOverlayOpacity.clamp(0.0, 0.85);
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        Positioned.fill(
+          key: const ValueKey<String>('mobile-entry-custom-bg'),
+          child: Image.network(
+            entryBgUrl,
+            fit: activeEntryBranding.loginBackgroundFit == 'contain' ? BoxFit.contain : BoxFit.cover,
+            errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+          ),
+        ),
+        Positioned.fill(
+          child: ColoredBox(
+            color: (isDark ? const Color(0xFF080C16) : const Color(0xFFF8FAFC)).withValues(alpha: overlayOpacity),
+          ),
+        ),
+        scaffold,
+      ],
     );
   }
 
@@ -724,16 +795,23 @@ class _SignInScreenState extends State<SignInScreen> {
     final host = displayHost(composedUrl);
     final version = _probe?.serverVersion;
     final invite = _invite;
+    final branding = _enterprise && (_probe?.branding?.enabled ?? false) ? _probe!.branding : null;
     return _StepLayout(
       top: <Widget>[
         _EntryStepper(labels: _stepLabels(s), index: 1),
         const SizedBox(height: 22),
         _EntryHeading(
-          title: s.tr('登录账号', 'Sign in'),
-          subtitle: s.tr(
-            '使用该${_enterprise ? '企业' : '服务器'}的账号登录。',
-            'Sign in with your account on this ${_enterprise ? 'enterprise' : 'server'}.',
-          ),
+          title: (branding != null && branding.loginTitle.isNotEmpty)
+              ? branding.loginTitle
+              : s.tr('登录账号', 'Sign in'),
+          subtitle: (branding != null && branding.loginSubtitle.isNotEmpty)
+              ? branding.loginSubtitle
+              : (branding != null && branding.slogan.isNotEmpty)
+                  ? branding.slogan
+                  : s.tr(
+                      '使用该${_enterprise ? '企业' : '服务器'}的账号登录。',
+                      'Sign in with your account on this ${_enterprise ? 'enterprise' : 'server'}.',
+                    ),
         ),
         const SizedBox(height: 20),
         _EntryPanel(
@@ -794,6 +872,25 @@ class _SignInScreenState extends State<SignInScreen> {
                 icon: _EntryIcons.error,
                 message: _error!,
                 margin: const EdgeInsets.only(top: 12),
+              ),
+            if (branding != null && branding.loginNotice.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(
+                  branding.loginNotice,
+                  key: const ValueKey<String>('mobile-entry-login-notice'),
+                  style: BotSeatTheme.of(context).typography.caption,
+                ),
+              ),
+            if (branding != null && (branding.supportContact.isNotEmpty || branding.copyrightText.isNotEmpty))
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  [branding.supportContact, branding.copyrightText].where((v) => v.isNotEmpty).join(' · '),
+                  style: BotSeatTheme.of(context).typography.caption.copyWith(
+                        color: BotSeatTheme.of(context).palette.faint,
+                      ),
+                ),
               ),
           ],
         ),
@@ -1068,12 +1165,14 @@ class _EntryScaffold extends StatelessWidget {
     required this.scrollController,
     required this.hero,
     required this.child,
+    this.hasCustomBackdrop = false,
     this.leading,
     this.title,
   });
 
   final ScrollController scrollController;
   final bool hero;
+  final bool hasCustomBackdrop;
   final Widget? leading;
   final Widget? title;
   final Widget child;
@@ -1088,10 +1187,10 @@ class _EntryScaffold extends StatelessWidget {
     final bottom = math.max(safe.bottom, insets.bottom) + 16;
     return GlassBudgetScope(
       child: ColoredBox(
-        color: p.settingsBackground,
+        color: hasCustomBackdrop ? const Color(0x00000000) : p.settingsBackground,
         child: Stack(
           children: <Widget>[
-            Positioned.fill(child: _AmbientBackdrop(hero: hero)),
+            if (!hasCustomBackdrop) Positioned.fill(child: _AmbientBackdrop(hero: hero)),
             Positioned.fill(
               child: ScrollEdgeFeather.underBars(
                 context,

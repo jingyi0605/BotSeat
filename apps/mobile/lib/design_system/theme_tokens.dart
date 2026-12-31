@@ -254,8 +254,33 @@ class AccentTokens {
   /// Translucent fill of the sliding liquid-drop tab indicator.
   final Color dropIndicator;
 
-  static AccentTokens resolve(AccentColor accent, BotSeatPalette palette) {
+  static AccentTokens resolve(
+    AccentColor accent,
+    BotSeatPalette palette, {
+    Color? customColor,
+  }) {
     final dark = palette.isDark;
+    if (customColor != null) {
+      var adapted = customColor;
+      final surface = dark ? const Color(0xFF111214) : const Color(0xFFFCFCFC);
+      final target = dark ? const Color(0xFFFFFFFF) : const Color(0xFF111214);
+      for (int i = 0; i < 8; i++) {
+        if (contrastRatio(adapted, surface) >= 3.2) break;
+        adapted = Color.lerp(adapted, target, 0.22) ?? adapted;
+      }
+      final onCol = contrastRatio(adapted, const Color(0xFFFFFFFF)) >=
+              contrastRatio(adapted, const Color(0xFF111214))
+          ? const Color(0xFFFFFFFF)
+          : const Color(0xFF111214);
+      return AccentTokens(
+        accent: accent,
+        color: adapted,
+        onColor: onCol,
+        userBubble: adapted,
+        userBubbleText: onCol,
+        dropIndicator: adapted.withValues(alpha: dark ? 0.24 : 0.14),
+      );
+    }
     switch (accent) {
       case AccentColor.black:
         return AccentTokens(
@@ -552,13 +577,21 @@ class BotSeatTypography {
 /// Fully resolved theme for the current brightness and accent.
 @immutable
 class BotSeatThemeData {
-  BotSeatThemeData({required Brightness brightness, this.accentColor = AccentColor.black})
-      : palette = BotSeatPalette.of(brightness),
+  BotSeatThemeData({
+    required Brightness brightness,
+    this.accentColor = AccentColor.black,
+    this.customAccentColor,
+  })  : palette = BotSeatPalette.of(brightness),
         glass = GlassMaterialTokens.of(brightness),
         typography = BotSeatTypography.of(BotSeatPalette.of(brightness)),
-        accent = AccentTokens.resolve(accentColor, BotSeatPalette.of(brightness));
+        accent = AccentTokens.resolve(
+          accentColor,
+          BotSeatPalette.of(brightness),
+          customColor: customAccentColor,
+        );
 
   final AccentColor accentColor;
+  final Color? customAccentColor;
   final BotSeatPalette palette;
   final GlassMaterialTokens glass;
   final BotSeatTypography typography;
@@ -571,10 +604,13 @@ class BotSeatThemeData {
 
   @override
   bool operator ==(Object other) =>
-      other is BotSeatThemeData && other.brightness == brightness && other.accentColor == accentColor;
+      other is BotSeatThemeData &&
+      other.brightness == brightness &&
+      other.accentColor == accentColor &&
+      other.customAccentColor == customAccentColor;
 
   @override
-  int get hashCode => Object.hash(brightness, accentColor);
+  int get hashCode => Object.hash(brightness, accentColor, customAccentColor);
 }
 
 /// Provides [BotSeatThemeData] to the subtree and sets default text / icon

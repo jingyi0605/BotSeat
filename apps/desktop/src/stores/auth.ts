@@ -26,9 +26,14 @@ import {
   type SavedSpace,
 } from "../lib/host-bridge";
 import { clearWorkspaceCacheForScope } from "../lib/workspace-cache";
+import {
+  readCachedEnterpriseBranding,
+  writeCachedEnterpriseBranding,
+} from "../lib/enterprise-branding";
 import type {
   AuthConfigResponse,
   ConnectionMode,
+  EnterpriseBrandingProfile,
   SavedConnectionProfile,
   SpaceKind,
   UserSummary,
@@ -126,6 +131,7 @@ export interface ActiveSession {
   spaceKind: SpaceKind;
   enterpriseId?: string | null;
   enterpriseName?: string | null;
+  branding?: EnterpriseBrandingProfile | null;
   token: string | null;
   authScope: string;
   user: UserSummary | null;
@@ -458,12 +464,23 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             .catch(() => {});
         }
       }
+      const enterpriseId = params.config.space.enterpriseId ?? null;
+      let resolvedBranding: EnterpriseBrandingProfile | null = null;
+      if (spaceKind === "enterprise") {
+        if (params.config.branding !== undefined) {
+          resolvedBranding = params.config.branding?.enabled ? params.config.branding : null;
+          writeCachedEnterpriseBranding(enterpriseId, resolvedBranding);
+        } else {
+          resolvedBranding = readCachedEnterpriseBranding(enterpriseId);
+        }
+      }
       setSession({
         mode: params.mode,
         serverUrl: params.serverUrl,
         spaceKind,
-        enterpriseId: params.config.space.enterpriseId ?? null,
+        enterpriseId,
         enterpriseName: params.config.space.enterpriseName ?? null,
+        branding: resolvedBranding,
         token: params.token,
         authScope,
         user: params.user,

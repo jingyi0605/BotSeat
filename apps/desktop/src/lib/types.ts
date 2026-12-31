@@ -14,10 +14,86 @@ export interface AuthCompatibility {
   policyState: string;
 }
 
+export type BrandingAssetSlot =
+  | "appIconLight"
+  | "appIconDark"
+  | "wordmarkLight"
+  | "wordmarkDark"
+  | "favicon"
+  | "loginBackgroundLight"
+  | "loginBackgroundDark"
+  | "loginHeroImage"
+  | "trayIconMono"
+  | "botDockMascot";
+
+export interface BrandingAssetRef {
+  assetId: string;
+  slot: BrandingAssetSlot | string;
+  url: string;
+  fileName?: string;
+  contentType?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  width?: number | null;
+  height?: number | null;
+  updatedAt?: string | null;
+}
+
+export interface EnterpriseBrandingProfile {
+  schemaVersion: number;
+  enabled: boolean;
+  revision: number;
+  updatedAt?: string | null;
+  identity: {
+    brandName: string;
+    shortName: string;
+    slogan: string;
+    consoleSubtitle: string;
+    copyrightText: string;
+    hidePoweredBy: boolean;
+    hidePublicLinks: boolean;
+  };
+  login: {
+    title: string;
+    subtitle: string;
+    heroMode: "default_matrix" | "brand_card" | "custom_image";
+    showHeroChips: boolean;
+    notice: string;
+    backgroundFit: "cover" | "contain";
+    backgroundOverlayOpacity: number;
+  };
+  theme: {
+    accentColor: string;
+    defaultAppearance: "system" | "light" | "dark";
+    allowUserThemeOverride: boolean;
+  };
+  workspace: {
+    welcomeTitle: string;
+    welcomeSubtitle: string;
+    supportContact: string;
+    helpCenterUrl: string;
+    privacyPolicyUrl: string;
+    termsOfServiceUrl: string;
+  };
+  watermark: {
+    enabled: boolean;
+    template: string;
+    opacity: number;
+    angle: number;
+  };
+  client: {
+    enableRuntimeAppIcon: boolean;
+    enableRuntimeTrayIcon: boolean;
+    enableBotDockBranding: boolean;
+  };
+  assets: Partial<Record<BrandingAssetSlot, BrandingAssetRef | null>>;
+}
+
 export interface AuthConfigResponse {
   mode: AuthMode;
   serverKind: SpaceKind;
   space: AuthConfigSpace;
+  branding?: EnterpriseBrandingProfile | null;
   compatibility?: AuthCompatibility;
   setupVersion?: number;
   ownerSetup?: "local" | "remote";
@@ -160,6 +236,7 @@ export interface SpaceContext {
   enterpriseName?: string | null;
   instanceId?: string | null;
   policyState: string;
+  branding?: EnterpriseBrandingProfile | null;
 }
 
 export interface ClientBootstrapSnapshot {

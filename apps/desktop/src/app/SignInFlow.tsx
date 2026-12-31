@@ -15,9 +15,10 @@ import { Banner } from "../components/ui/Card";
 import { Button, IconButton } from "../components/ui/Button";
 import { ChunkErrorBoundary, lazyWithRetry } from "../components/ui/ChunkErrorBoundary";
 import { Input, PasswordInput } from "../components/ui/Input";
-import { BotMatrix, EntryChrome, EntryControls } from "../components/brand";
+import { BotMatrix, BrandMark, EntryChrome, EntryControls } from "../components/brand";
 import { translate, type AppMessageKey } from "../i18n";
-import type { AppearanceMode, Locale } from "../lib/theme";
+import { resolveDesktopBrandAssetUrl, safeHttpUrl } from "../lib/enterprise-branding";
+import { resolveTheme, type AppearanceMode, type Locale } from "../lib/theme";
 import { InitializationOptions, SetupCodeField, type InitializationMode } from "../features/settings/InitializationOptions";
 import { useAuth } from "../stores/auth";
 // Type-only: keeps the deploy wizard in its lazily loaded chunk.
@@ -148,6 +149,36 @@ export function SignInFlow(props: SignInFlowProps) {
   };
 
   const isEnterpriseProbed = probedConfig?.space.spaceKind === "enterprise";
+  const entryBranding =
+    phase === "credentials" && isEnterpriseProbed && probedConfig?.branding?.enabled
+      ? probedConfig.branding
+      : null;
+  const resolvedEntryTheme = resolveTheme(props.appearance);
+  const entryBrandName = entryBranding?.identity.brandName.trim() || t("appName");
+  const entrySlogan = entryBranding?.identity.slogan.trim() || t("tagline");
+  const entryIconUrl = resolveDesktopBrandAssetUrl(
+    probedServerUrl,
+    entryBranding,
+    resolvedEntryTheme === "dark" ? "appIconDark" : "appIconLight",
+    resolvedEntryTheme === "dark" ? "appIconLight" : "appIconDark",
+  );
+  const entryWordmarkUrl = resolveDesktopBrandAssetUrl(
+    probedServerUrl,
+    entryBranding,
+    resolvedEntryTheme === "dark" ? "wordmarkDark" : "wordmarkLight",
+    resolvedEntryTheme === "dark" ? "wordmarkLight" : "wordmarkDark",
+  );
+  const entryLoginBgUrl = resolveDesktopBrandAssetUrl(
+    probedServerUrl,
+    entryBranding,
+    resolvedEntryTheme === "dark" ? "loginBackgroundDark" : "loginBackgroundLight",
+    resolvedEntryTheme === "dark" ? "loginBackgroundLight" : "loginBackgroundDark",
+  );
+  const entryHeroImageUrl =
+    entryBranding?.login.heroMode === "custom_image"
+      ? resolveDesktopBrandAssetUrl(probedServerUrl, entryBranding, "loginHeroImage")
+      : null;
+  const showHeroChips = entryBranding ? entryBranding.login.showHeroChips : true;
   const showCredentials = setup || phase === "credentials";
   const connectedSetup = setup && !isEnterpriseProbed && probedConfig?.setupVersion === 1 && !!probedServerUrl;
   const remoteSetup = setup && probedConfig?.ownerSetup === "remote";
@@ -268,8 +299,18 @@ export function SignInFlow(props: SignInFlowProps) {
     content = (
       <>
         {viewHeader(
-          setup ? t("ownerSetupTitle") : isHostedWeb ? t("hostedWebLoginTitle") : t("signInBtn"),
-          setup ? t("ownerSetupSubtitle") : t("signInSubtitle"),
+          setup
+            ? t("ownerSetupTitle")
+            : entryBranding?.login.title.trim()
+              ? entryBranding.login.title.trim()
+              : isHostedWeb
+                ? t("hostedWebLoginTitle")
+                : t("signInBtn"),
+          setup
+            ? t("ownerSetupSubtitle")
+            : entryBranding?.login.subtitle.trim()
+              ? entryBranding.login.subtitle.trim()
+              : t("signInSubtitle"),
           backToConnect,
         )}
         <div className="flex flex-wrap items-center gap-2 -mt-2 mb-5">
@@ -329,6 +370,61 @@ export function SignInFlow(props: SignInFlowProps) {
             {setup ? t("ownerSetupSubmit") : busy ? t("signingIn") : t("signInBtn")}
           </Button>
         </form>
+        {entryBranding?.login.notice.trim() && (
+          <p
+            data-testid="desktop-entry-login-notice"
+            className="mt-4 text-caption text-[var(--text-secondary)] leading-relaxed break-words"
+          >
+            {entryBranding.login.notice.trim()}
+          </p>
+        )}
+        {entryBranding &&
+          (safeHttpUrl(entryBranding.workspace.helpCenterUrl) ||
+            safeHttpUrl(entryBranding.workspace.privacyPolicyUrl) ||
+            safeHttpUrl(entryBranding.workspace.termsOfServiceUrl) ||
+            entryBranding.workspace.supportContact ||
+            entryBranding.identity.copyrightText) && (
+            <div className="mt-4 pt-3 border-t border-[var(--border-hairline)] space-y-1 text-caption text-[var(--text-tertiary)]">
+              <div className="flex flex-wrap gap-3">
+                {safeHttpUrl(entryBranding.workspace.helpCenterUrl) && (
+                  <a
+                    href={safeHttpUrl(entryBranding.workspace.helpCenterUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {locale === "zh-CN" ? "帮助中心" : "Help Center"}
+                  </a>
+                )}
+                {safeHttpUrl(entryBranding.workspace.privacyPolicyUrl) && (
+                  <a
+                    href={safeHttpUrl(entryBranding.workspace.privacyPolicyUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {locale === "zh-CN" ? "隐私政策" : "Privacy"}
+                  </a>
+                )}
+                {safeHttpUrl(entryBranding.workspace.termsOfServiceUrl) && (
+                  <a
+                    href={safeHttpUrl(entryBranding.workspace.termsOfServiceUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {locale === "zh-CN" ? "服务条款" : "Terms"}
+                  </a>
+                )}
+              </div>
+              {entryBranding.workspace.supportContact && (
+                <div>{entryBranding.workspace.supportContact}</div>
+              )}
+              {entryBranding.identity.copyrightText && (
+                <div className="opacity-80">{entryBranding.identity.copyrightText}</div>
+              )}
+            </div>
+          )}
       </>
     );
   } else if (view === "connect") {
@@ -460,7 +556,41 @@ export function SignInFlow(props: SignInFlowProps) {
 
   return (
     <EntryChrome {...props} className="bs-entry">
-      <main className="bs-entry-main">
+      {entryLoginBgUrl && (
+        <div
+          data-testid="desktop-entry-custom-bg"
+          aria-hidden="true"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 0,
+            pointerEvents: "none",
+            overflow: "hidden",
+          }}
+        >
+          <img
+            src={entryLoginBgUrl}
+            alt=""
+            style={{
+              width: "100%",
+              height: "100%",
+              objectFit: entryBranding?.login.backgroundFit ?? "cover",
+              objectPosition: "center",
+            }}
+          />
+          <div
+            style={{
+              position: "absolute",
+              inset: 0,
+              background:
+                resolvedEntryTheme === "dark"
+                  ? `rgba(8, 12, 22, ${entryBranding?.login.backgroundOverlayOpacity ?? 0.35})`
+                  : `rgba(248, 250, 252, ${entryBranding?.login.backgroundOverlayOpacity ?? 0.35})`,
+            }}
+          />
+        </div>
+      )}
+      <main className="bs-entry-main" style={entryLoginBgUrl ? { position: "relative", zIndex: 1 } : undefined}>
         <section
           className="bs-entry-hero"
           data-compare={showInstallComparison ? "true" : undefined}
@@ -479,24 +609,46 @@ export function SignInFlow(props: SignInFlowProps) {
           ) : (
             <>
               <div className="bs-entry-hero-visual">
-                <BotMatrix />
+                {entryHeroImageUrl ? (
+                  <img
+                    src={entryHeroImageUrl}
+                    alt={entryBrandName}
+                    className="max-w-[260px] max-h-[180px] object-contain rounded-[var(--radius-lg)]"
+                  />
+                ) : entryBranding?.login.heroMode === "brand_card" ? (
+                  <div className="flex flex-col items-center justify-center gap-3 p-6 rounded-[var(--radius-xl)] bg-[var(--bg-surface-card)] border border-[var(--border-hairline)] shadow-sm">
+                    <BrandMark size={72} src={entryIconUrl} />
+                  </div>
+                ) : (
+                  <BotMatrix />
+                )}
               </div>
-              <h2 className="bs-entry-wordmark">{t("appName")}</h2>
-              <p className="bs-entry-slogan">{t("tagline")}</p>
-              <div className="bs-entry-chips">
-                <span className="bs-entry-chip">
-                  <ShieldCheck strokeWidth={1.75} />
-                  {t("heroChipLocal")}
-                </span>
-                <span className="bs-entry-chip">
-                  <Users strokeWidth={1.75} />
-                  {t("heroChipTeam")}
-                </span>
-                <span className="bs-entry-chip">
-                  <Monitor strokeWidth={1.75} />
-                  {t("heroChipComputer")}
-                </span>
-              </div>
+              {entryWordmarkUrl ? (
+                <img
+                  src={entryWordmarkUrl}
+                  alt={entryBrandName}
+                  className="max-h-10 max-w-[240px] object-contain mx-auto my-2"
+                />
+              ) : (
+                <h2 className="bs-entry-wordmark">{entryBrandName}</h2>
+              )}
+              <p className="bs-entry-slogan">{entrySlogan}</p>
+              {showHeroChips && (
+                <div className="bs-entry-chips">
+                  <span className="bs-entry-chip">
+                    <ShieldCheck strokeWidth={1.75} />
+                    {t("heroChipLocal")}
+                  </span>
+                  <span className="bs-entry-chip">
+                    <Users strokeWidth={1.75} />
+                    {t("heroChipTeam")}
+                  </span>
+                  <span className="bs-entry-chip">
+                    <Monitor strokeWidth={1.75} />
+                    {t("heroChipComputer")}
+                  </span>
+                </div>
+              )}
             </>
           )}
         </section>

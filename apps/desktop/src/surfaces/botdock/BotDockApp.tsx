@@ -106,6 +106,47 @@ export function BotDockApp({
   const [state, setState] = useState<BotDockStateView | null>(initialState);
   const [menuOpen, setMenuOpen] = useState(false);
   const [messageShake, setMessageShake] = useState(false);
+  const [dockBranding, setDockBranding] = useState<{
+    mascotDataUrl: string | null;
+    shortName: string | null;
+  }>({ mascotDataUrl: null, shortName: null });
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    void invoke<{ mascotDataUrl?: string | null; shortName?: string | null }>(
+      "branding_get_botdock_state",
+    )
+      .then((res) => {
+        if (!disposed && res) {
+          setDockBranding({
+            mascotDataUrl: res.mascotDataUrl ?? null,
+            shortName: res.shortName ?? null,
+          });
+        }
+      })
+      .catch(() => {});
+
+    let unsub: (() => void) | null = null;
+    void listen<{ mascotDataUrl?: string | null; shortName?: string | null }>(
+      "botseat:branding-updated",
+      (ev) => {
+        if (!disposed) {
+          setDockBranding({
+            mascotDataUrl: ev.payload?.mascotDataUrl ?? null,
+            shortName: ev.payload?.shortName ?? null,
+          });
+        }
+      },
+    ).then((fn) => {
+      if (disposed) fn();
+      else unsub = fn;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  }, []);
 
   // The first Bot in the roster is the main Bot, the composer's default recipient.
   const roster = useMemo<BotDockRosterItem[]>(() => {
@@ -462,7 +503,7 @@ export function BotDockApp({
         }}
       >
         <div
-          aria-label="BotSeat"
+          aria-label={dockBranding.shortName || "BotSeat"}
           data-testid="botdock-capsule-surface"
           data-running={running ? "" : undefined}
           onMouseDown={handleCapsuleMouseDown}
@@ -486,6 +527,16 @@ export function BotDockApp({
             className="dock-home"
             title={runningLabel}
             aria-label={runningLabel ? `${openLabel}, ${runningLabel}` : openLabel}
+            style={
+              dockBranding.mascotDataUrl
+                ? {
+                    backgroundImage: `url("${dockBranding.mascotDataUrl}")`,
+                    backgroundSize: "cover",
+                    backgroundPosition: "center",
+                    borderRadius: "50%",
+                  }
+                : undefined
+            }
             onClick={handleOpenComposer}
           />
 
