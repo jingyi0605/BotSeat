@@ -1,7 +1,9 @@
-//! Cross-rebuild package tracking and replay (`apt`, `dpkg`, `pip`, `uv`, `npm -g`) (`FP-059`).
+//! Cross-rebuild package tracking and replay (`apt`, `dpkg`, `pip`, `uv`, `npm -g`) (`FP-059`)
+//! plus corporate intranet mirror & CA bootstrap.
 
 pub mod apt;
 pub mod languages;
+pub mod mirrors;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +34,9 @@ pub use languages::{
     NodeRebuildOutcome, PythonRebuildOutcome, collect_requested_pip_packages, collect_uv_tools_on,
     compute_language_rebuild_plan, detect_current_image, read_saved_image,
     rebuild_language_packages, save_image,
+};
+pub use mirrors::{
+    IntranetApplyReport, IntranetMirrorConfig, apply_intranet_package_config, rewrite_debian_uris,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
