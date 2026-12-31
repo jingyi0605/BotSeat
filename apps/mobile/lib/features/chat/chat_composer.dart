@@ -38,6 +38,7 @@ class ChatComposer extends StatefulWidget {
     this.onManageStoragePlugins,
     this.aboveComposerPopup,
     this.aboveComposerLeading,
+    this.aboveComposerCenter,
     this.aboveComposerTrailing,
   });
 
@@ -63,13 +64,17 @@ class ChatComposer extends StatefulWidget {
   /// Optional upward-expanding list rendered directly above the above-composer bar.
   final Widget? aboveComposerPopup;
 
-  /// Optional left-aligned controls (temporary sessions toggle + parallel task chips)
-  /// sharing the row above the composer with [aboveComposerTrailing].
+  /// Optional left-aligned controls sharing the row above the composer.
   final Widget? aboveComposerLeading;
 
-  /// Optional floating glass control (e.g. the chat jump-to-bottom capsule)
-  /// shown right-aligned above the quote bar / attachments / input row. It
-  /// shares the composer's backdrop group so it costs no extra blur slot.
+  /// Optional horizontally centered floating glass control (e.g. the chat
+  /// jump-to-bottom capsule) shown above the quote bar / attachments / input row.
+  /// Shares the composer's backdrop group so it costs no extra blur slot.
+  final Widget? aboveComposerCenter;
+
+  /// Optional right-aligned floating glass control (e.g. the parallel tasks &
+  /// temporary sessions activity capsule) shown above the composer's right edge.
+  /// Shares the composer's backdrop group so it costs no extra blur slot.
   final Widget? aboveComposerTrailing;
 
   @override
@@ -747,26 +752,65 @@ class _ChatComposerState extends State<ChatComposer> {
             if (widget.aboveComposerPopup != null)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: widget.aboveComposerPopup,
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: widget.aboveComposerPopup,
+                ),
               ),
-            if (widget.aboveComposerLeading != null || widget.aboveComposerTrailing != null)
+            if (widget.aboveComposerLeading != null && widget.aboveComposerCenter != null) ...<Widget>[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Align(
+                  alignment: Alignment.center,
+                  child: widget.aboveComposerCenter!,
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: <Widget>[
-                    if (widget.aboveComposerLeading != null)
-                      Expanded(child: widget.aboveComposerLeading!)
-                    else
-                      const Spacer(),
+                    Expanded(child: widget.aboveComposerLeading!),
                     if (widget.aboveComposerTrailing != null) ...<Widget>[
                       const SizedBox(width: 8),
                       Padding(
                         padding: const EdgeInsetsDirectional.only(end: 2),
-                        child: widget.aboveComposerTrailing,
+                        child: widget.aboveComposerTrailing!,
                       ),
                     ],
                   ],
+                ),
+              ),
+            ] else if (widget.aboveComposerLeading != null ||
+                widget.aboveComposerCenter != null ||
+                widget.aboveComposerTrailing != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: <Widget>[
+                      if (widget.aboveComposerLeading != null)
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: widget.aboveComposerLeading!,
+                        ),
+                      if (widget.aboveComposerCenter != null)
+                        Align(
+                          alignment: Alignment.center,
+                          child: widget.aboveComposerCenter!,
+                        ),
+                      if (widget.aboveComposerTrailing != null)
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: Padding(
+                            padding: const EdgeInsetsDirectional.only(end: 2),
+                            child: widget.aboveComposerTrailing!,
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             if (_voiceError != null || _composerError != null) _buildErrorBanner(context, s, theme),
