@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Play, Trash2 } from "lucide-react";
 import { Button, Input, Modal, SegmentedControl, Spinner, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -6,12 +6,48 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type { CreateOrUpdateRoutineInput, RoutineExecutionView } from "../../lib/types";
 
-type ScheduleKind = "cron" | "interval" | "event";
+export type RoutineScheduleKind = "cron" | "interval" | "event";
+
+export interface RoutineEditorDetail {
+  name: string;
+  prompt?: string | null;
+  scheduleKind: RoutineScheduleKind;
+  cronExpressions: string[];
+  intervalSeconds: number | null;
+  timezone?: string | null;
+  enabled: boolean;
+  executions?: RoutineExecutionView[];
+}
+
+export interface RoutineEditorSaveInput extends CreateOrUpdateRoutineInput {
+  timezone?: string | null;
+}
+
+export interface RoutineEditorAdapter {
+  loadDetail: (routineId: string) => Promise<RoutineEditorDetail>;
+  create: (input: RoutineEditorSaveInput) => Promise<unknown>;
+  update: (routineId: string, input: RoutineEditorSaveInput) => Promise<unknown>;
+  toggle?: (routineId: string, enabled: boolean) => Promise<unknown>;
+  testRun?: (routineId: string) => Promise<unknown>;
+  delete?: (routineId: string) => Promise<unknown>;
+  listExecutions?: (routineId: string) => Promise<RoutineExecutionView[]>;
+}
 
 export interface InspectorRoutineEditorProps {
-  api: WorkspaceApi | null;
-  ownerKind: "bot" | "group";
-  ownerId: string;
+  api?: WorkspaceApi | null;
+  ownerKind?: "bot" | "group";
+  ownerId?: string;
+  /** Optional custom API adapter (e.g. project schedules); defaults to bot/group WorkspaceApi calls. */
+  adapter?: RoutineEditorAdapter | null;
+  /** Schedule trigger kinds offered in the segmented control (defaults to cron/interval/event). */
+  allowedScheduleKinds?: RoutineScheduleKind[];
+  /** When true, shows a timezone input and includes `timezone` in the save payload. */
+  showTimezone?: boolean;
+  timezoneLabel?: string;
+  /** Optional contextual banner rendered above the form (e.g. bound primary bot info). */
+  headerNote?: ReactNode;
+  /** Optional custom error formatter; falls back to `routineEditorSaveFailed`. */
+  formatError?: (err: unknown) => string;
   routineId: string | null;
   locale: Locale;
   onMutated?: () => void;
@@ -19,10 +55,24 @@ export interface InspectorRoutineEditorProps {
   onDeleted: () => void;
 }
 
+function defaultTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
 export function InspectorRoutineEditor({
-  api,
-  ownerKind,
-  ownerId,
+  api = null,
+  ownerKind = "bot",
+  ownerId = "",
+  adapter,
+  allowedScheduleKinds,
+  showTimezone = false,
+  timezoneLabel,
+  headerNote,
+  formatError,
   routineId,
   locale,
   onMutated,
@@ -31,12 +81,63 @@ export function InspectorRoutineEditor({
 }: InspectorRoutineEditorProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
+  const resolvedAdapter = useMemo<RoutineEditorAdapter | null>(() => {
+    if (adapter) return adapter;
+    if (!api) return null;
+    return {
+      loadDetail: async (id) => {
+        if (!api.getRoutineDetail) {
+          throw new Error("getRoutineDetail unavailable");
+        }
+        const [detail, runs] = await Promise.all([
+          api.getRoutineDetail(id),
+          api.listRoutineExecutions?.(id).catch(() => []) ?? Promise.resolve([]),
+        ]);
+        return {
+          name: detail.name,
+          prompt: detail.prompt ?? "",
+          scheduleKind: detail.scheduleKind,
+          cronExpressions: detail.cronExpressions,
+          intervalSeconds: detail.intervalSeconds,
+          enabled: detail.enabled,
+          executions: runs,
+        };
+      },
+      create: async (payload) => {
+        if (ownerKind === "bot") {
+          await api.createBotRoutine?.(ownerId, payload);
+        } else {
+          await api.createGroupRoutine?.(ownerId, payload);
+        }
+      },
+      update: async (id, payload) => {
+        await api.updateRoutine?.(id, payload);
+      },
+      toggle: async (id, next) => {
+        await api.toggleRoutine(id, next);
+      },
+      testRun: async (id) => {
+        await api.testRunRoutine(id);
+      },
+      delete: api.deleteRoutine ? (id) => api.deleteRoutine!(id) : undefined,
+      listExecutions: api.listRoutineExecutions
+        ? (id) => api.listRoutineExecutions!(id)
+        : undefined,
+    };
+  }, [adapter, api, ownerKind, ownerId]);
+
+  const scheduleKinds: RoutineScheduleKind[] =
+    allowedScheduleKinds && allowedScheduleKinds.length > 0
+      ? allowedScheduleKinds
+      : ["cron", "interval", "event"];
+
   const [loading, setLoading] = useState(Boolean(routineId));
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
-  const [scheduleKind, setScheduleKind] = useState<ScheduleKind>("cron");
+  const [scheduleKind, setScheduleKind] = useState<RoutineScheduleKind>(scheduleKinds[0]);
   const [cronText, setCronText] = useState("0 9 * * 1-5");
   const [intervalMinutes, setIntervalMinutes] = useState("60");
+  const [timezone, setTimezone] = useState<string>(() => defaultTimezone());
   const [enabled, setEnabled] = useState(true);
   const [executions, setExecutions] = useState<RoutineExecutionView[]>([]);
   const [saving, setSaving] = useState(false);
@@ -53,34 +154,36 @@ export function InspectorRoutineEditor({
       setLoading(false);
       setName("");
       setPrompt("");
-      setScheduleKind("cron");
+      setScheduleKind(scheduleKinds[0]);
       setCronText("0 9 * * 1-5");
       setIntervalMinutes("60");
+      setTimezone(defaultTimezone());
       setEnabled(true);
       setExecutions([]);
       return;
     }
-    if (!api?.getRoutineDetail) {
+    if (!resolvedAdapter) {
       setLoading(false);
       return;
     }
     let active = true;
     setLoading(true);
-    void Promise.all([
-      api.getRoutineDetail(routineId),
-      api.listRoutineExecutions?.(routineId).catch(() => []) ?? Promise.resolve([]),
-    ])
-      .then(([detail, runs]) => {
+    void resolvedAdapter
+      .loadDetail(routineId)
+      .then((detail) => {
         if (!active) return;
         setName(detail.name);
         setPrompt(detail.prompt ?? "");
-        setScheduleKind(detail.scheduleKind);
+        setScheduleKind(
+          scheduleKinds.includes(detail.scheduleKind) ? detail.scheduleKind : scheduleKinds[0],
+        );
         setCronText(detail.cronExpressions.join("\n") || "0 9 * * 1-5");
         setIntervalMinutes(
           detail.intervalSeconds ? String(Math.max(1, Math.round(detail.intervalSeconds / 60))) : "60",
         );
+        if (detail.timezone) setTimezone(detail.timezone);
         setEnabled(detail.enabled);
-        setExecutions(runs);
+        setExecutions(detail.executions ?? []);
       })
       .catch(() => {
         if (active) setError(t("routineEditorLoadFailed"));
@@ -92,10 +195,10 @@ export function InspectorRoutineEditor({
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, routineId]);
+  }, [resolvedAdapter, routineId]);
 
   const handleSave = async () => {
-    if (!api || !name.trim()) return;
+    if (!resolvedAdapter || !name.trim()) return;
     setSaving(true);
     setError(null);
     const cronExpressions =
@@ -109,26 +212,25 @@ export function InspectorRoutineEditor({
       scheduleKind === "interval"
         ? Math.max(60, Math.round((Number(intervalMinutes) || 60) * 60))
         : null;
-    const payload: CreateOrUpdateRoutineInput = {
+    const payload: RoutineEditorSaveInput = {
       name: name.trim(),
       prompt: prompt.trim(),
       scheduleKind,
       cronExpressions,
       intervalSeconds,
       enabled,
+      ...(showTimezone ? { timezone: timezone.trim() || defaultTimezone() } : {}),
     };
 
     try {
       if (routineId) {
-        await api.updateRoutine?.(routineId, payload);
-      } else if (ownerKind === "bot") {
-        await api.createBotRoutine?.(ownerId, payload);
+        await resolvedAdapter.update(routineId, payload);
       } else {
-        await api.createGroupRoutine?.(ownerId, payload);
+        await resolvedAdapter.create(payload);
       }
       onSaved?.();
-    } catch {
-      setError(t("routineEditorSaveFailed"));
+    } catch (err) {
+      setError(formatError ? formatError(err) : t("routineEditorSaveFailed"));
     } finally {
       setSaving(false);
     }
@@ -136,46 +238,46 @@ export function InspectorRoutineEditor({
 
   const handleToggleEnabled = async (next: boolean) => {
     setEnabled(next);
-    if (!routineId || !api) return;
+    if (!routineId || !resolvedAdapter?.toggle) return;
     try {
-      await api.toggleRoutine(routineId, next);
+      await resolvedAdapter.toggle(routineId, next);
       onMutated?.();
-    } catch {
+    } catch (err) {
       setEnabled(!next);
-      setError(t("routineEditorSaveFailed"));
+      setError(formatError ? formatError(err) : t("routineEditorSaveFailed"));
     }
   };
 
   const handleTest = async () => {
-    if (!routineId || !api) return;
+    if (!routineId || !resolvedAdapter?.testRun) return;
     setTesting(true);
     setTestSent(false);
     setError(null);
     try {
-      await api.testRunRoutine(routineId);
+      await resolvedAdapter.testRun(routineId);
       setTestSent(true);
       onMutated?.();
-      if (api.listRoutineExecutions) {
-        const list = await api.listRoutineExecutions(routineId).catch(() => null);
+      if (resolvedAdapter.listExecutions) {
+        const list = await resolvedAdapter.listExecutions(routineId).catch(() => null);
         if (list) setExecutions(list);
       }
-    } catch {
-      setError(t("routineEditorSaveFailed"));
+    } catch (err) {
+      setError(formatError ? formatError(err) : t("routineEditorSaveFailed"));
     } finally {
       setTesting(false);
     }
   };
 
   const handleDelete = async () => {
-    if (!routineId || !api?.deleteRoutine) return;
+    if (!routineId || !resolvedAdapter?.delete) return;
     setDeleting(true);
     setError(null);
     try {
-      await api.deleteRoutine(routineId);
+      await resolvedAdapter.delete(routineId);
       setConfirmDelete(false);
       onDeleted();
-    } catch {
-      setError(t("routineEditorSaveFailed"));
+    } catch (err) {
+      setError(formatError ? formatError(err) : t("routineEditorSaveFailed"));
     } finally {
       setDeleting(false);
     }
@@ -189,8 +291,20 @@ export function InspectorRoutineEditor({
     );
   }
 
+  const kindOptions = scheduleKinds.map((kind) => ({
+    value: kind,
+    label:
+      kind === "cron"
+        ? t("routineEditorKindCron")
+        : kind === "interval"
+          ? t("routineEditorKindInterval")
+          : t("routineEditorKindEvent"),
+  }));
+
   return (
     <div className="flex flex-col gap-4 px-4 pt-3 pb-6" data-testid="inspector-routine-editor">
+      {headerNote}
+
       <div className="flex flex-col gap-1">
         <label htmlFor="routine-name-input" className="text-caption text-[var(--text-secondary)]">
           {t("routineEditorName")}
@@ -220,17 +334,13 @@ export function InspectorRoutineEditor({
         <span className="text-caption text-[var(--text-secondary)]">
           {t("routineEditorTrigger")}
         </span>
-        <SegmentedControl<ScheduleKind>
+        <SegmentedControl<RoutineScheduleKind>
           ariaLabel={t("routineEditorTrigger")}
           size="sm"
           fullWidth
           value={scheduleKind}
           onChange={setScheduleKind}
-          options={[
-            { value: "cron", label: t("routineEditorKindCron") },
-            { value: "interval", label: t("routineEditorKindInterval") },
-            { value: "event", label: t("routineEditorKindEvent") },
-          ]}
+          options={kindOptions}
         />
       </div>
 
@@ -267,6 +377,23 @@ export function InspectorRoutineEditor({
         </div>
       )}
 
+      {showTimezone && (
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="routine-timezone-input"
+            className="text-caption text-[var(--text-secondary)]"
+          >
+            {timezoneLabel ?? "Timezone"}
+          </label>
+          <Input
+            id="routine-timezone-input"
+            value={timezone}
+            placeholder="Asia/Shanghai"
+            onChange={(e) => setTimezone(e.target.value)}
+          />
+        </div>
+      )}
+
       <div className="flex items-center justify-between py-1">
         <label htmlFor="routine-enabled-switch" className="text-body-sm text-[var(--text-primary)]">
           {t("routineEditorEnabled")}
@@ -290,7 +417,7 @@ export function InspectorRoutineEditor({
           {routineId ? t("routineEditorSave") : t("routineEditorCreate")}
         </Button>
 
-        {routineId && (
+        {routineId && resolvedAdapter?.testRun && (
           <Button
             variant="secondary"
             size="sm"
@@ -343,7 +470,7 @@ export function InspectorRoutineEditor({
         </div>
       )}
 
-      {routineId && api?.deleteRoutine && (
+      {routineId && resolvedAdapter?.delete && (
         <div className="bs-inspector-settings-group">
           <button
             type="button"

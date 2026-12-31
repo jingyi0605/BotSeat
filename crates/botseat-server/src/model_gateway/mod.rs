@@ -236,6 +236,10 @@ pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> 
             get(usage::get_workspace_token_usage),
         )
         .route(
+            "/api/workspace/token-usage/projects",
+            get(usage::get_workspace_token_usage_projects),
+        )
+        .route(
             "/api/internal/workspace/token-usage",
             get(usage::get_internal_workspace_token_usage),
         )

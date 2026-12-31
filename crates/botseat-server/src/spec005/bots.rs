@@ -648,6 +648,9 @@ pub async fn patch_bot(
         .await?
         .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
 
+    if updated.is_primary && updated.name != existing.name {
+        crate::enterprise::project_routes::report_primary_bot_to_hub(&state, &updated).await;
+    }
     state.wakeup.notify();
     let bot_view =
         serialize_bot_view_for_state(&state, &updated, state.config.is_enterprise()).await;

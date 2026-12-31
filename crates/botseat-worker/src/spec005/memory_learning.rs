@@ -71,6 +71,7 @@ pub async fn run_turn_memory_extraction(
             compaction_epoch: None,
             frozen_prefix_sha: None,
         }),
+        project_id: None,
     });
     let _ = run_turn_memory_extraction_with_provider(pool, provider, wakeup, req).await;
 }

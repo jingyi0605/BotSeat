@@ -258,6 +258,7 @@ pub struct WorkerRuntime {
     bot_run_executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
     enterprise_policy: Option<Arc<EnterpriseRuntimePolicy>>,
     enterprise_plugin_policy: Option<Arc<EnterprisePluginPolicyService>>,
+    project_schedule_bridge: Option<Arc<dyn crate::spec005::routines::ProjectScheduleBridge>>,
     on_event_committed: Option<WakeupCallback>,
 }
 
@@ -331,8 +332,21 @@ impl WorkerRuntime {
             bot_run_executor: None,
             enterprise_policy: None,
             enterprise_plugin_policy: None,
+            project_schedule_bridge: None,
             on_event_committed,
         }
+    }
+
+    pub fn set_project_schedule_bridge(
+        &mut self,
+        bridge: Arc<dyn crate::spec005::routines::ProjectScheduleBridge>,
+    ) {
+        self.project_schedule_bridge = Some(bridge);
+    }
+
+    /// Execute a single periodic routine dispatch/skip pass (used by the periodic loop and tests).
+    pub async fn run_routine_pass_once(&self) -> Result<(), DbError> {
+        self.periodic_routine_pass().await
     }
 
     /// Attach shared `EnterpriseRuntimePolicy` so Fail-Closed startup reconciliation or
@@ -946,7 +960,18 @@ impl WorkerRuntime {
 
     async fn periodic_routine_pass(&self) -> Result<(), DbError> {
         if !self.is_background_consumption_allowed() {
+            let _ = crate::spec005::routines::skip_due_project_routines_while_paused(
+                &self.pool,
+                self.project_schedule_bridge.as_deref(),
+            )
+            .await?;
             return Ok(());
+        }
+        if let Some(bridge) = self.project_schedule_bridge.as_deref() {
+            let _ = crate::spec005::routines::flush_pending_project_schedule_skip_reports(
+                &self.pool, bridge,
+            )
+            .await?;
         }
         let _ = crate::spec005::routines::dispatch_due_routines(&self.pool).await?;
         Ok(())

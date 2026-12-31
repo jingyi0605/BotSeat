@@ -1350,22 +1350,56 @@ pub async fn flush_collab_outbox(
     let mut failed = 0usize;
 
     for ev in pending {
-        let target_path = match ev.event_type.as_str() {
-            "handover.bot_register" => "/api/v1/internal/handovers/bots/register",
-            "revocation.abort_ack" => "/api/v1/collab/revocations/abort-ack",
-            _ => "/api/v1/collab/events",
+        let res = if ev.event_type == "project.primary_bot_report" {
+            let inst = ev
+                .payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| state.config.instance_id.clone())
+                .unwrap_or_default();
+            let req = botseat_hub_protocol::project::ReportPrimaryBotRequest {
+                primary_bot_id: ev
+                    .payload
+                    .get("primaryBotId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                ownership_epoch: ev
+                    .payload
+                    .get("ownershipEpoch")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(1),
+                bot_display_name: ev
+                    .payload
+                    .get("botDisplayName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            state
+                .enterprise
+                .hub_client
+                .put_report_primary_bot(&state.config, &inst, &req)
+                .await
+        } else {
+            let target_path = match ev.event_type.as_str() {
+                "handover.bot_register" => "/api/v1/internal/handovers/bots/register",
+                "revocation.abort_ack" => "/api/v1/collab/revocations/abort-ack",
+                _ => "/api/v1/collab/events",
+            };
+            state
+                .enterprise
+                .hub_client
+                .post_collab_json(
+                    &state.config,
+                    &auth.user_id,
+                    target_path,
+                    &ev.payload,
+                    Some(&ev.dedupe_key),
+                )
+                .await
         };
-        let res = state
-            .enterprise
-            .hub_client
-            .post_collab_json(
-                &state.config,
-                &auth.user_id,
-                target_path,
-                &ev.payload,
-                Some(&ev.dedupe_key),
-            )
-            .await;
         match res {
             Ok(_) => {
                 repo.mark_collab_event_processed(ev.id).await?;
@@ -1436,29 +1470,39 @@ fn build_hub_lifecycle_payload_patch(item: &InboundHubCollabEvent) -> Value {
     Value::Object(patch)
 }
 
-fn event_topic_for_inbound_collab(kind: InboundCollabEventType) -> &'static str {
+fn event_topic_for_inbound_collab(kind: InboundCollabEventType) -> Option<&'static str> {
     match kind {
-        InboundCollabEventType::DelegationReceived => event_topics::ENTERPRISE_DELEGATION_RECEIVED,
-        InboundCollabEventType::DelegationAccepted => event_topics::ENTERPRISE_DELEGATION_ACCEPTED,
+        InboundCollabEventType::DelegationReceived => {
+            Some(event_topics::ENTERPRISE_DELEGATION_RECEIVED)
+        }
+        InboundCollabEventType::DelegationAccepted => {
+            Some(event_topics::ENTERPRISE_DELEGATION_ACCEPTED)
+        }
         InboundCollabEventType::DelegationDelivered => {
-            event_topics::ENTERPRISE_DELEGATION_DELIVERED
+            Some(event_topics::ENTERPRISE_DELEGATION_DELIVERED)
         }
         InboundCollabEventType::DelegationForwarded => {
-            event_topics::ENTERPRISE_DELEGATION_FORWARDED
+            Some(event_topics::ENTERPRISE_DELEGATION_FORWARDED)
         }
         InboundCollabEventType::DelegationReworkRequested => {
-            event_topics::ENTERPRISE_DELEGATION_REWORK_RECEIVED
+            Some(event_topics::ENTERPRISE_DELEGATION_REWORK_RECEIVED)
         }
         InboundCollabEventType::DelegationRevokedAborted => {
-            event_topics::ENTERPRISE_DELEGATION_REVOKED_ABORTED
+            Some(event_topics::ENTERPRISE_DELEGATION_REVOKED_ABORTED)
         }
         InboundCollabEventType::DelegationRejected
         | InboundCollabEventType::DelegationProgress
         | InboundCollabEventType::DelegationPausedPolicy
         | InboundCollabEventType::DelegationVerifiedAccepted
         | InboundCollabEventType::DelegationCancelled => {
-            event_topics::ENTERPRISE_DELEGATION_DECIDED
+            Some(event_topics::ENTERPRISE_DELEGATION_DECIDED)
         }
+        InboundCollabEventType::ProjectMessagePosted
+        | InboundCollabEventType::ProjectCardUpdated
+        | InboundCollabEventType::ProjectSeatChanged
+        | InboundCollabEventType::ProjectStateChanged
+        | InboundCollabEventType::ProjectKnowledgeChanged
+        | InboundCollabEventType::ProjectScheduleChanged => None,
     }
 }
 
@@ -1678,6 +1722,12 @@ pub async fn internal_ingest_collab_events(
                     })
                     .await;
             }
+            Some(kind) if kind.is_project_event() => {
+                crate::enterprise::project_routes::handle_inbound_project_event(
+                    &state, &ent_id, kind, &item,
+                )
+                .await?;
+            }
             Some(kind) => {
                 if let Some(hub_del_id) = extract_hub_delegation_id(&item) {
                     let hub_lock_ver = item
@@ -1700,17 +1750,19 @@ pub async fn internal_ingest_collab_events(
                             super::delegation_chat::notify(&state, &updated, &item.hub_event_id)
                                 .await;
                             updated_delegations.push(hub_del_id.clone());
-                            let _ = ev_repo
-                                .append(&NewEvent {
-                                    topic: event_topic_for_inbound_collab(kind).to_owned(),
-                                    entity_id: Some(hub_del_id),
-                                    payload: json!({
-                                        "status": updated.status,
-                                        "acceptanceLockVersion": updated.acceptance_lock_version,
-                                        "eventType": item.event_type,
-                                    }),
-                                })
-                                .await;
+                            if let Some(topic) = event_topic_for_inbound_collab(kind) {
+                                let _ = ev_repo
+                                    .append(&NewEvent {
+                                        topic: topic.to_owned(),
+                                        entity_id: Some(hub_del_id),
+                                        payload: json!({
+                                            "status": updated.status,
+                                            "acceptanceLockVersion": updated.acceptance_lock_version,
+                                            "eventType": item.event_type,
+                                        }),
+                                    })
+                                    .await;
+                            }
                         }
                         HubDelegationSyncOutcome::LateReceipt(current) => {
                             late_receipts.push(hub_del_id.clone());

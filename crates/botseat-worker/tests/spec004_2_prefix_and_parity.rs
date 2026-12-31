@@ -130,6 +130,7 @@ fn static_contract_parity_and_spec016_018_011_guards() {
         subagent_type: None,
         is_silent_digest: false,
         user_message_id: None,
+        project_id: None,
     };
     let personal_plan = build_internal_tool_plan(&personal_ctx);
     let direct_names: BTreeSet<&str> = personal_plan
@@ -185,13 +186,26 @@ fn static_contract_parity_and_spec016_018_011_guards() {
         subagent_type: None,
         is_silent_digest: false,
         user_message_id: None,
+        project_id: None,
     };
     let ent_plan = build_internal_tool_plan(&ent_ctx);
     let ent_all_tools = ent_plan.all_tools();
     let all_ent: BTreeSet<&str> = ent_all_tools.iter().map(|t| t.name.as_str()).collect();
     assert!(all_ent.contains("GetTokenUsage"));
     assert!(all_ent.contains("SearchEnterpriseTemplates"));
+    assert!(all_ent.contains("ProjectSpaceListKnowledge"));
+    assert!(all_ent.contains("ProjectSpaceReadKnowledge"));
     assert!(all_ent.contains("DelegateGroupWork"));
+    assert!(!all_personal.contains("ProjectSpaceListKnowledge"));
+    assert!(!all_personal.contains("ProjectSpaceReadKnowledge"));
+    let read_kb_desc = ent_all_tools
+        .iter()
+        .find(|t| t.name == "ProjectSpaceReadKnowledge")
+        .expect("ProjectSpaceReadKnowledge descriptor");
+    assert!(
+        read_kb_desc.untrusted_output,
+        "ProjectSpaceReadKnowledge must be marked untrusted_output=true"
+    );
     for t in &all_ent {
         assert!(
             implemented.contains(t),
@@ -1848,4 +1862,298 @@ async fn live_magpie_cache_hit_and_web_fetch_verification() {
     assert!(t2_user_content.contains("## Memory (changed lines only)"));
     assert!(!t2_user_content.contains("Live baseline memory fact #1"));
     assert!(!t2_user_content.contains("<automation_status>"));
+}
+
+#[tokio::test]
+async fn project_space_knowledge_tools_cross_turn_prefix_stability_pg17() {
+    let pool = create_isolated_pool().await;
+    let llm_state = RecordingLlmState::default();
+    let invoked_tools: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let invoked_clone = Arc::clone(&invoked_tools);
+
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .route(
+            "/api/internal/tools/call",
+            post(move |Json(body): Json<Value>| {
+                let invoked_inner = Arc::clone(&invoked_clone);
+                async move {
+                    let tool = body["toolName"].as_str().unwrap_or("").to_owned();
+                    invoked_inner.lock().unwrap().push(tool.clone());
+                    match tool.as_str() {
+                        "ProjectSpaceListKnowledge" => Json(json!({
+                            "ok": true,
+                            "projectId": "01960000-0000-7000-8000-000000000101",
+                            "items": [{
+                                "itemId": "01960000-0000-7000-8000-000000000301",
+                                "fileName": "architecture.md",
+                                "mimeType": "text/markdown",
+                                "sizeBytes": 128
+                            }],
+                            "nextCursor": null,
+                            "storage": { "configured": true }
+                        })),
+                        "ProjectSpaceReadKnowledge" => Json(json!({
+                            "ok": true,
+                            "mode": "text",
+                            "projectId": "01960000-0000-7000-8000-000000000101",
+                            "itemId": "01960000-0000-7000-8000-000000000301",
+                            "fileName": "architecture.md",
+                            "mimeType": "text/markdown",
+                            "sizeBytes": 128,
+                            "content": "# Architecture\nShared project knowledge body.",
+                            "truncated": false
+                        })),
+                        _ => Json(json!({ "ok": true, "tool": tool })),
+                    }
+                }
+            }),
+        )
+        .with_state(llm_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let now = Utc::now();
+    InferenceProviderRepo::new(pool.clone())
+        .upsert(&InferenceProvider {
+            id: "mock-openai-kb".to_owned(),
+            display_name: "Mock OpenAI KB".to_owned(),
+            api_format: InferenceApiFormat::OpenaiCompletions.as_str().to_owned(),
+            base_url: format!("http://{addr}/v1"),
+            auth_kind: "api_key".to_owned(),
+            credentials_enc: None,
+            models_json: json!(["mock-gpt"]),
+            is_custom: true,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    ModelSettingsRepo::new(pool.clone())
+        .save_inference_selection(&InferenceSelectionSettings {
+            provider_id: "mock-openai-kb".to_owned(),
+            model_id: "mock-gpt".to_owned(),
+            reasoning: "off".to_owned(),
+            context_window_limit: None,
+            compaction_threshold_percent: None,
+        })
+        .await
+        .unwrap();
+
+    let bot_id = new_uuid_v7();
+    let bot = Bot {
+        id: bot_id,
+        owner_user_id: "member-alice".to_owned(),
+        name: "EnterprisePrimary".to_owned(),
+        title: None,
+        description: None,
+        instructions: "You are an enterprise primary bot collaborating in a project space."
+            .to_owned(),
+        voice: None,
+        icon: None,
+        color: None,
+        named_by: None,
+        is_primary: true,
+        status: BotStatus::Active,
+        onboarding_status: "ready".to_owned(),
+        space_type: SpaceType::Enterprise,
+        enterprise_lifecycle: EnterpriseLifecycle::Active,
+        freeze_reason: None,
+        ownership_epoch: 1,
+        environment_mode: "none".to_owned(),
+        target_computer_id: None,
+        required_isolation_rank: 0,
+        default_working_directory: None,
+        inference_config: None,
+        drafting_policy: json!({}),
+        template_recipe: None,
+        notify_level: "every_message".to_owned(),
+        preferences: json!({}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    let (_, channel_id) = Spec005BotRepo::new(pool.clone())
+        .create_bot_with_dm(&bot)
+        .await
+        .unwrap();
+    let chat_repo = Spec005ChatRepo::new(pool.clone());
+
+    let runtime = Arc::new(RoutedModelRuntime::new(
+        pool.clone(),
+        RoutedModelRuntimeConfig {
+            is_enterprise: false,
+            space_id: "enterprise".to_owned(),
+            enterprise_id: Some("ent-prefix".to_owned()),
+            hub_url: None,
+            hub_instance_token: None,
+            auth_secret: b"test-secret".to_vec(),
+            pi_bridge_socket_path: None,
+            pi_bridge_lease_provider: None,
+        },
+    ));
+    let executor = DaemonBotRunExecutor::new(pool.clone(), runtime)
+        .with_internal_voice_callback(format!("http://{addr}"), Some("tok".to_owned()));
+
+    {
+        let mut q = llm_state.responses.lock().unwrap();
+        // Turn 1: FindTools(enterprise) -> CallTool(ProjectSpaceListKnowledge) -> CallTool(ProjectSpaceReadKnowledge) -> final text
+        q.push(sse_tool_call_response(
+            "call_find_kb_1",
+            "FindTools",
+            r#"{"namespace":"enterprise","query":"ProjectSpace"}"#,
+        ));
+        q.push(sse_tool_call_response(
+            "call_list_kb_1",
+            "CallTool",
+            r#"{"namespace":"enterprise","tool":"ProjectSpaceListKnowledge","arguments":{"projectId":"01960000-0000-7000-8000-000000000101"}}"#,
+        ));
+        q.push(sse_tool_call_response(
+            "call_read_kb_1",
+            "CallTool",
+            r#"{"namespace":"enterprise","tool":"ProjectSpaceReadKnowledge","arguments":{"projectId":"01960000-0000-7000-8000-000000000101","itemId":"01960000-0000-7000-8000-000000000301"}}"#,
+        ));
+        q.push(sse_text_response("Listed and read architecture.md."));
+        // Turn 2: Repeat FindTools (must deduplicate) -> CallTool(ProjectSpaceReadKnowledge) -> final text
+        q.push(sse_tool_call_response(
+            "call_find_kb_2",
+            "FindTools",
+            r#"{"namespace":"enterprise","query":"ProjectSpace"}"#,
+        ));
+        q.push(sse_tool_call_response(
+            "call_read_kb_2",
+            "CallTool",
+            r#"{"namespace":"enterprise","tool":"ProjectSpaceReadKnowledge","arguments":{"projectId":"01960000-0000-7000-8000-000000000101","itemId":"01960000-0000-7000-8000-000000000301"}}"#,
+        ));
+        q.push(sse_text_response("Re-checked architecture.md."));
+    }
+
+    let m1 = chat_repo
+        .send_user_message_atomic(
+            channel_id,
+            "List and read the architecture doc from project knowledge.",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: new_uuid_v7(),
+            bot_id,
+            channel_id,
+            delivery_id: None,
+            user_message_id: Some(m1.id),
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let m2 = chat_repo
+        .send_user_message_atomic(
+            channel_id,
+            "Check the architecture doc once more.",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: new_uuid_v7(),
+            bot_id,
+            channel_id,
+            delivery_id: None,
+            user_message_id: Some(m2.id),
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let bodies = llm_state.recorded_bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        7,
+        "expected 4 LLM steps in Turn 1 + 3 in Turn 2"
+    );
+
+    // 1. Neither Tier 3 tool may appear in top-level `tools` on ANY step
+    let tools_sha_0 = sha256_short_hex(&canonical_json_string(&bodies[0]["tools"]));
+    let sys_sha_0 = sha256_short_hex(bodies[0]["messages"][0]["content"].as_str().unwrap());
+    let cache_key_0 = bodies[0]["prompt_cache_key"]
+        .as_str()
+        .expect("OpenAI request must emit prompt_cache_key");
+
+    for (idx, body) in bodies.iter().enumerate() {
+        let top_tools: BTreeSet<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            !top_tools.contains("ProjectSpaceListKnowledge")
+                && !top_tools.contains("ProjectSpaceReadKnowledge"),
+            "Tier 3 project knowledge tools must NEVER appear in top-level tools (step {idx})"
+        );
+        assert_eq!(
+            sha256_short_hex(&canonical_json_string(&body["tools"])),
+            tools_sha_0,
+            "tools_sha drifted at step {idx}"
+        );
+        assert_eq!(
+            sha256_short_hex(body["messages"][0]["content"].as_str().unwrap()),
+            sys_sha_0,
+            "system_sha drifted at step {idx}"
+        );
+        assert_eq!(
+            body["prompt_cache_key"].as_str(),
+            Some(cache_key_0),
+            "prompt_cache_key drifted at step {idx}"
+        );
+    }
+
+    // 2. Both ProjectSpaceListKnowledge and ProjectSpaceReadKnowledge were invoked via CallTool
+    // Reply preview streaming also goes through this route, so keep only the project space tools.
+    let called: Vec<String> = invoked_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|name| name.starts_with("ProjectSpace"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        called,
+        vec![
+            "ProjectSpaceListKnowledge".to_owned(),
+            "ProjectSpaceReadKnowledge".to_owned(),
+            "ProjectSpaceReadKnowledge".to_owned(),
+        ]
+    );
+
+    // 3. Turn 2 FindTools call saw deduplicated=true while keeping prefix intact
+    let turn2_find_tool_out = bodies[5]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        turn2_find_tool_out.contains("\"deduplicated\":true"),
+        "repeated FindTools in Turn 2 should deduplicate, got: {turn2_find_tool_out}"
+    );
 }

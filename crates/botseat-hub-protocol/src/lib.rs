@@ -12,4 +12,5 @@ pub mod headers;
 pub mod model_gateway;
 pub mod paths;
 pub mod policy;
+pub mod project;
 pub mod proxy_auth;

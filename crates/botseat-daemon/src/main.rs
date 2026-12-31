@@ -67,6 +67,7 @@ impl botseat_server::outcome::brief::BriefInference for BriefModel {
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
+            project_id: None,
         });
         model
             .next_turn(&ModelTurnInput {
@@ -405,35 +406,38 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         };
 
     // Unified production LLM runtime bridging `RoutedLlmGateway` (personal DB providers + `PiModelBridgeSupervisor` or enterprise Hub gateway)
-    let model_runtime = Arc::new(RoutedModelRuntime::new(
-        pool.clone(),
-        RoutedModelRuntimeConfig {
-            is_enterprise: config.is_enterprise(),
-            space_id: config.effective_space_id(),
-            enterprise_id: if config.is_enterprise() {
-                config.space_env.enterprise_id.clone()
-            } else {
-                None
+    let model_runtime = Arc::new(
+        RoutedModelRuntime::new(
+            pool.clone(),
+            RoutedModelRuntimeConfig {
+                is_enterprise: config.is_enterprise(),
+                space_id: config.effective_space_id(),
+                enterprise_id: if config.is_enterprise() {
+                    config.space_env.enterprise_id.clone()
+                } else {
+                    None
+                },
+                hub_url: if config.is_enterprise() {
+                    config.space_env.hub_url.clone()
+                } else {
+                    None
+                },
+                hub_instance_token: if config.is_enterprise() {
+                    config.space_env.hub_instance_token.clone()
+                } else {
+                    None
+                },
+                auth_secret: config.auth_secret.clone(),
+                pi_bridge_socket_path: if config.is_enterprise() {
+                    None
+                } else {
+                    Some(config.pi_bridge_socket_path.clone())
+                },
+                pi_bridge_lease_provider: pi_bridge_lease_provider.clone(),
             },
-            hub_url: if config.is_enterprise() {
-                config.space_env.hub_url.clone()
-            } else {
-                None
-            },
-            hub_instance_token: if config.is_enterprise() {
-                config.space_env.hub_instance_token.clone()
-            } else {
-                None
-            },
-            auth_secret: config.auth_secret.clone(),
-            pi_bridge_socket_path: if config.is_enterprise() {
-                None
-            } else {
-                Some(config.pi_bridge_socket_path.clone())
-            },
-            pi_bridge_lease_provider: pi_bridge_lease_provider.clone(),
-        },
-    ));
+        )
+        .with_instance_id(config.instance_id.clone()),
+    );
 
     let internal_server_url = std::env::var("BOTSEAT_INTERNAL_SERVER_URL")
         .ok()
@@ -628,6 +632,28 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 pool.clone(),
                 worker_id.clone(),
                 hooks.bot_run_executor.clone(),
+            );
+            // Wire `Automation` handler & runtime routine pass with enterprise policy & project schedule bridge
+            runtime.set_project_schedule_bridge(Arc::new(
+                botseat_worker::spec005::routines::HttpProjectScheduleBridge::new(
+                    internal_server_url.clone(),
+                    config.control_token.clone(),
+                ),
+            ));
+            runtime.register_handler(
+                JobQueueName::Automation,
+                2,
+                Arc::new(
+                    botseat_worker::spec005::routines::AutomationQueueHandler::new(
+                        pool.clone(),
+                        hooks.bot_run_executor.clone(),
+                    )
+                    .with_enterprise_policy(Arc::clone(&enterprise_policy))
+                    .with_internal_callback_target(
+                        internal_server_url.clone(),
+                        config.control_token.clone(),
+                    ),
+                ),
             );
             // Multiplex `JobQueueName::BotWake` across Spec 005 & Spec 007 without mutual overwrite
             let group_voice_notifier = Arc::new(

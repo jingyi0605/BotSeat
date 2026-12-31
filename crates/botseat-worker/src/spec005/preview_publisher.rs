@@ -202,6 +202,7 @@ pub async fn retract_preview_directly(
         subagent_type: None,
         is_silent_digest: false,
         user_message_id: None,
+        project_id: None,
     };
     let _ = send_retract(client, &ctx, &run_id.to_string(), reason).await;
 }
@@ -334,6 +335,7 @@ mod tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         }
     }
 

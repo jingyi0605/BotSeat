@@ -1924,6 +1924,239 @@
       },
       "name": "PrepareEnterpriseDelegation"
     },
+    "ProjectSpaceAssignTask": {
+      "description": "Enterprise primary-bot only: assign a structured cross-instance task card to another authorized primary-bot seat in a project space.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptanceCriteria": {
+            "description": "Optional list of objective acceptance criteria for the task.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idempotencyKey": {
+            "description": "Optional stable idempotency key for safe retries.",
+            "type": "string"
+          },
+          "instructions": {
+            "description": "Detailed task instructions scoped to authorized project context only (never include private chats, private memories, or credentials).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "riskLevel": {
+            "description": "Optional risk level of the delegated work item.",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "targetHandle": {
+            "description": "Mention handle of the recipient primary-bot seat (from ProjectSpaceListSeats). Supply either targetHandle or targetSeatId.",
+            "type": "string"
+          },
+          "targetSeatId": {
+            "description": "UUID of the recipient primary-bot seat (from ProjectSpaceListSeats). Supply either targetSeatId or targetHandle.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Concise title for the delegated project task.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "instructions",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "ProjectSpaceAssignTask"
+    },
+    "ProjectSpaceListKnowledge": {
+      "description": "Enterprise primary-bot only: list files stored in an enterprise project space knowledge base, with optional filename keyword filtering and result limit.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum number of knowledge items to return (1 to 50).",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "description": "Optional filename keyword filter.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ProjectSpaceListKnowledge"
+    },
+    "ProjectSpaceListSeats": {
+      "description": "Enterprise primary-bot only: list primary-bot seats, mention handles, and authorization statuses in an enterprise project space.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ProjectSpaceListSeats"
+    },
+    "ProjectSpaceReadKnowledge": {
+      "description": "Enterprise primary-bot only: read a file from an enterprise project space knowledge base. Returns up to 64 KiB of UTF-8 text with a truncated flag for text files, or downloads binary files (or any file when saveToWorkspace is true) into the bot workspace and returns the local path.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "itemId": {
+            "description": "Knowledge item UUID returned by ProjectSpaceListKnowledge.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "saveToWorkspace": {
+            "description": "When true, download the raw file into the bot workspace and return its local path instead of inline text.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "itemId"
+        ],
+        "type": "object"
+      },
+      "name": "ProjectSpaceReadKnowledge"
+    },
+    "ProjectSpaceReviewDeliverable": {
+      "description": "Enterprise primary-bot only: accept, request rework on, or reject a submitted project deliverable card in an enterprise project space.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "description": "Optional review feedback or rework instructions.",
+            "type": "string"
+          },
+          "decision": {
+            "description": "Review decision for the submitted deliverable.",
+            "enum": [
+              "accept",
+              "rework",
+              "reject"
+            ],
+            "type": "string"
+          },
+          "deliveryId": {
+            "description": "UUID of the deliverable card submission to review.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedLockVersion": {
+            "description": "Optional optimistic lock version of the delegation.",
+            "type": "integer"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "deliveryId"
+        ],
+        "type": "object"
+      },
+      "name": "ProjectSpaceReviewDeliverable"
+    },
+    "ProjectSpaceSubmitDeliverable": {
+      "description": "Enterprise primary-bot only: submit a structured deliverable card with summary and authorized evidence references for an assigned project task.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "delegationId": {
+            "description": "UUID of the project task delegation being fulfilled.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidenceRefs": {
+            "description": "Optional list of approved evidence references (never include private DMs, private memories, or credentials).",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "contentHash": {
+                  "type": "string"
+                },
+                "evidenceId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sourceType": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "summary": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "evidenceId",
+                "sourceType",
+                "summary",
+                "title"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "idempotencyKey": {
+            "description": "Optional stable idempotency key for safe retries.",
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "summary": {
+            "description": "Concise deliverable summary to publish on the project delivery card.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegationId",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "ProjectSpaceSubmitDeliverable"
+    },
     "QueryOutcomes": {
       "description": "Search native Outcomes across every kind (scheduled_once, todo, standard, tracked, explore_idea, note) with optional filtering by kinds, statuses, tags, or search string. Returns title, summary, full description (Markdown note body), tags, and libraryEntryId when linked to a note card. Read-only.",
       "inputSchema": {

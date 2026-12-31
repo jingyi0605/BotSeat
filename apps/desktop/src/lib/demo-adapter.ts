@@ -163,6 +163,7 @@ import type {
   WebToolStrategy,
   WireProductEvent,
   UserProfileView,
+  WorkspaceProjectTokenUsageView,
   WorkspaceTokenUsageView,
 } from "./types";
 
@@ -4619,6 +4620,27 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       inputTokens: 640_100,
       outputTokens: 202_200,
       updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getWorkspaceProjectTokenUsage(
+    window = "current_month",
+  ): Promise<WorkspaceProjectTokenUsageView> {
+    if (this.spaceKind !== "enterprise") {
+      return { status: "ready", window, projects: [] };
+    }
+    return {
+      status: "ready",
+      window,
+      projects: [
+        {
+          projectId: "demo-project-alpha",
+          projectName: "Alpha Launch",
+          inputTokens: 420_000,
+          outputTokens: 128_000,
+          totalTokens: 548_000,
+        },
+      ],
     };
   }
 

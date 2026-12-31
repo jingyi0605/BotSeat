@@ -1,3 +1,5 @@
+export * from "./projectSpaceTypes";
+
 /**
  * Normalized view types for the enterprise collaboration center (Spec 011.1).
  * The server serializes record-style rows in `snake_case` and Hub passthrough bodies in `camelCase`;

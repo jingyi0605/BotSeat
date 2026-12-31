@@ -1184,6 +1184,64 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             }
             return Ok(Some(ToolExecutionOutput::text(raw_out)));
         }
+        // `ProjectSpaceReadKnowledge`: when server returns `mode == "workspace"`, materialize the
+        // downloaded binary into `/workspace/project-knowledge/{projectId}/{fileName}` in the
+        // active sandbox so the bot can inspect it with `ReadFile` / `Shell`, and strip internal
+        // host paths from the model-facing output.
+        if tool_name == "ProjectSpaceReadKnowledge" {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke ProjectSpaceReadKnowledge",
+                ));
+            };
+            let raw_text = client
+                .call_tool(&self.internal_ctx, "ProjectSpaceReadKnowledge", args)
+                .await?;
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text) {
+                let is_workspace = parsed
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m == "workspace");
+                if is_workspace {
+                    let download_ep = parsed
+                        .get("downloadEndpoint")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let workspace_path = parsed
+                        .get("workspacePath")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.remove("downloadEndpoint");
+                        obj.remove("localPath");
+                    }
+                    if let (Some(handle), Some(ep), Some(rel_path)) =
+                        (sandbox_handle, download_ep, workspace_path)
+                    {
+                        let (bytes, _) = client.download_internal_bytes(&ep).await?;
+                        let box_path = format!("/workspace/{rel_path}");
+                        write_bytes_to_sandbox(
+                            sandbox,
+                            handle,
+                            &self.internal_ctx,
+                            &box_path,
+                            &bytes,
+                        )
+                        .await?;
+                        if let Some(obj) = parsed.as_object_mut() {
+                            obj.insert("savedPath".to_owned(), json!(box_path));
+                            obj.insert("sizeBytes".to_owned(), json!(bytes.len() as u64));
+                            obj.insert("writtenToSandbox".to_owned(), json!(true));
+                        }
+                    }
+                    return Ok(Some(ToolExecutionOutput::text(
+                        serde_json::to_string(&parsed).unwrap_or(raw_text),
+                    )));
+                }
+            }
+            return Ok(Some(ToolExecutionOutput::text(raw_text)));
+        }
         // `ReadChannelAttachment` either copies an authorized chat/library attachment directly into
         // the bot's active sandbox (`saveToPath=...`, up to 100 MiB) or reads extracted text /
         // vision image preview directly from `botseat-server` without touching the sandbox.
@@ -3167,6 +3225,34 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let is_enterprise =
             self.model_runtime.is_enterprise() || bot.space_type == SpaceType::Enterprise;
+        let mut active_project_id = req
+            .payload
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                channel_opt
+                    .as_ref()
+                    .and_then(|c| c.metadata.get("projectId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if active_project_id.is_none()
+            && channel_kind == Some(ChannelKind::EnterpriseChannel)
+            && let Ok(Some(Some(pid))) = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT project_id FROM enterprise_channel_bindings WHERE channel_id = $1 LIMIT 1",
+            )
+            .bind(req.channel_id)
+            .fetch_optional(&self.pool)
+            .await
+            && !pid.trim().is_empty()
+        {
+            active_project_id = Some(pid);
+        }
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.bot_id,
             is_primary_bot: bot.is_primary,
@@ -3181,6 +3267,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             subagent_type: None,
             is_silent_digest,
             user_message_id: req.user_message_id,
+            project_id: active_project_id.clone(),
         };
         let internal_client = self.internal_tools_client();
         // Read the addressed reference immediately before execution. A stale grant
@@ -3862,6 +3949,37 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             );
         }
 
+        // Hub Spec 014 §2.3.6: when an inbound project-chat message carries `pairRound.final == true`,
+        // append a static final-round reminder strictly in the Layer 3 turn tail (NEVER Layer 0/1).
+        let is_project_pair_final_round = req
+            .payload
+            .get("pairRound")
+            .and_then(|pr| pr.get("final"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || if req.origin == "enterprise_project"
+                && let Some(umid) = req.user_message_id
+            {
+                sqlx::query_scalar::<_, Option<bool>>(
+                    "SELECT (metadata->'projectMessage'->'pairRound'->>'final')::boolean FROM channel_messages WHERE id = $1",
+                )
+                .bind(umid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+                .unwrap_or(false)
+            } else {
+                false
+            };
+        if is_project_pair_final_round {
+            tail_reminders.push(
+                "<system_reminder>\n这是本对主机器人在本项目群中的最后一轮纯文字讨论（最后一轮）。请在本轮直接给出明确结论：改为派单（ProjectSpaceAssignTask）、提交成果（ProjectSpaceSubmitDeliverable）或验收（ProjectSpaceReviewDeliverable）等结构化动作；若仍无法达成一致，请 @ 双方负责人并给出分歧摘要与建议。\n</system_reminder>"
+                    .to_owned(),
+            );
+        }
+
         let user_prompt = if tail_reminders.is_empty() {
             base_user_prompt.clone()
         } else {
@@ -3933,6 +4051,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: voice_stream.clone(),
             preview_publisher: preview_publisher.clone(),
             cache_hints: Some(turn_cache_hints),
+            project_id: active_project_id.clone(),
         });
 
         let has_internal_client = internal_client.is_some();
@@ -3980,6 +4099,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     voice_stream: None,
                     preview_publisher: None,
                     cache_hints: None,
+                    project_id: active_project_id.clone(),
                 }))
             } else {
                 None
@@ -4195,21 +4315,25 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                             .get("originChannelId")
                             .and_then(Value::as_str)
                             .and_then(|s| Uuid::parse_str(s).ok());
-                        let mut reply_wake = EnqueueJob::new(
-                            JobQueueName::BotWake,
-                            json!({
-                                "kind": "agent_dm_reply",
-                                "botId": peer_bot_id,
-                                "channelId": origin_channel_id,
-                                "originChannelId": origin_channel_id,
-                                "agentChannelId": agent_channel_id,
-                                "messageId": reply_msg_id,
-                                "fromBotId": req.bot_id,
-                                "fromBotName": bot.name,
-                                "content": trimmed,
-                                "workspaceRefs": [],
-                            }),
-                        );
+                        let mut reply_wake_payload = json!({
+                            "kind": "agent_dm_reply",
+                            "botId": peer_bot_id,
+                            "channelId": origin_channel_id,
+                            "originChannelId": origin_channel_id,
+                            "agentChannelId": agent_channel_id,
+                            "messageId": reply_msg_id,
+                            "fromBotId": req.bot_id,
+                            "fromBotName": bot.name,
+                            "content": trimmed,
+                            "workspaceRefs": [],
+                        });
+                        if let Some(ref pid) = active_project_id
+                            && let Some(obj) = reply_wake_payload.as_object_mut()
+                        {
+                            obj.insert("projectId".to_owned(), json!(pid));
+                        }
+                        let mut reply_wake =
+                            EnqueueJob::new(JobQueueName::BotWake, reply_wake_payload);
                         reply_wake.dedupe_key = Some(format!("agent-dm-reply:{reply_msg_id}"));
                         let _ = JobQueueRepo::new(self.pool.clone())
                             .enqueue_deduped(&reply_wake)
@@ -4461,6 +4585,34 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             compaction_epoch: Some(sub_epoch),
             frozen_prefix_sha: None,
         };
+        let sub_project_id: Option<String> = if let Some(parent_cid) = req.parent_channel_id {
+            match sqlx::query_scalar::<_, Option<String>>(
+                "SELECT project_id FROM enterprise_channel_bindings WHERE channel_id = $1 LIMIT 1",
+            )
+            .bind(parent_cid)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            {
+                Some(pid) => Some(pid),
+                None => sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT metadata->>'projectId' FROM channels WHERE id = $1 LIMIT 1",
+                )
+                .bind(parent_cid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            }
+        } else {
+            None
+        };
+
         let model_provider = self.model_runtime.provider_for_turn(TurnModelContext {
             owner_user_id: parent_bot.owner_user_id.clone(),
             bot_id: Some(req.parent_bot_id),
@@ -4475,6 +4627,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: None,
             preview_publisher: None,
             cache_hints: Some(sub_cache_hints),
+            project_id: sub_project_id.clone(),
         });
 
         let is_zero_tool = stype.is_zero_tool();
@@ -4540,6 +4693,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             }),
             is_silent_digest: false,
             user_message_id: None,
+            project_id: sub_project_id,
         };
         let sub_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
         let sub_frozen_plan = internal_ctx.to_frozen_tool_plan_with_task_config_and_transfers(
@@ -4857,6 +5011,29 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .unwrap_or_default();
         let routine_disabled_tools = routine_task_cfg.disabled_tool_set();
 
+        let mut routine_project_id = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT trigger_config->>'projectId' FROM routines WHERE id = $1",
+        )
+        .bind(req.routine_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        if routine_project_id.is_none()
+            && let Some(cid) = req.channel_id
+        {
+            routine_project_id = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT project_id FROM enterprise_channel_bindings WHERE channel_id = $1 LIMIT 1",
+            )
+            .bind(cid)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        }
+
         let model_override = if self.model_runtime.is_enterprise() {
             None
         } else {
@@ -4876,6 +5053,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
+            project_id: routine_project_id.clone(),
         });
 
         let prompt = if let Some(ref ev) = req.event_payload {
@@ -4962,6 +5140,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 subagent_type: None,
                 is_silent_digest: false,
                 user_message_id: None,
+                project_id: routine_project_id.clone(),
             };
             let routine_frozen_plan = internal_ctx.to_frozen_tool_plan_with_task_config(
                 has_sandbox,
@@ -5151,6 +5330,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
+            project_id: None,
         });
         crate::spec005::dream::run_dream_turn(&self.pool, &bot, model_provider, req).await
     }
@@ -5784,6 +5964,7 @@ mod delivery_tests {
             subagent_type: Some("computerUse".to_owned()),
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let cu_plan = crate::spec005::build_internal_tool_plan(&cu_ctx);
         let mut cu_catalog = DynamicToolCatalog::with_defaults();
@@ -6156,6 +6337,7 @@ mod delivery_tests {
                 subagent_type: None,
                 is_silent_digest: false,
                 user_message_id: None,
+                project_id: None,
             },
             direct_internal_descriptors: Vec::new(),
             internal_descriptors: Vec::new(),

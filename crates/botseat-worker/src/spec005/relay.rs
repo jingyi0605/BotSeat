@@ -101,6 +101,92 @@ pub struct BotWakeQueueHandler {
     voice_callback_url: Option<String>,
     voice_callback_token: Option<String>,
     external_outbound_transport: Option<Arc<dyn crate::plugins::OutboundTransport>>,
+    project_reply_relay: Option<Arc<dyn ProjectReplyRelay>>,
+}
+
+/// Relay hook forwarding a primary bot's completed reply in a local project-space channel
+/// to Hub `POST /api/v1/projects/{id}/messages` (`Hub Spec 014` §2.3.3).
+#[async_trait]
+pub trait ProjectReplyRelay: Send + Sync {
+    async fn relay_primary_bot_reply(
+        &self,
+        project_id: &str,
+        bot_id: Uuid,
+        channel_id: Uuid,
+        local_message_id: Option<Uuid>,
+        run_id: Uuid,
+        content: &str,
+    ) -> Result<(), String>;
+}
+
+/// Default HTTP relay calling local `botseat-server` `POST /api/internal/enterprise/projects/{id}/relay-reply`.
+#[derive(Debug, Clone)]
+pub struct HttpProjectReplyRelay {
+    internal_server_url: String,
+    control_token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl HttpProjectReplyRelay {
+    pub fn new(internal_server_url: String, control_token: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            internal_server_url,
+            control_token,
+            http,
+        }
+    }
+}
+
+#[async_trait]
+impl ProjectReplyRelay for HttpProjectReplyRelay {
+    async fn relay_primary_bot_reply(
+        &self,
+        project_id: &str,
+        bot_id: Uuid,
+        channel_id: Uuid,
+        local_message_id: Option<Uuid>,
+        run_id: Uuid,
+        content: &str,
+    ) -> Result<(), String> {
+        let base = self.internal_server_url.trim_end_matches('/');
+        let url = format!("{base}/api/internal/enterprise/projects/{project_id}/relay-reply");
+        let client_request_id = match local_message_id {
+            Some(mid) => format!("run:{run_id}:{mid}"),
+            None => format!("run:{run_id}"),
+        };
+        let mut req = self.http.post(&url).json(&json!({
+            "botId": bot_id,
+            "channelId": channel_id,
+            "localMessageId": local_message_id,
+            "runId": run_id,
+            "content": content,
+            "clientRequestId": client_request_id,
+        }));
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("project reply relay HTTP error: {e}"))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            Err(format!("project reply relay HTTP {status}: {text}"))
+        }
+    }
 }
 
 impl BotWakeQueueHandler {
@@ -114,7 +200,13 @@ impl BotWakeQueueHandler {
             voice_callback_url: None,
             voice_callback_token: None,
             external_outbound_transport: None,
+            project_reply_relay: None,
         }
+    }
+
+    pub fn with_project_reply_relay(mut self, relay: Arc<dyn ProjectReplyRelay>) -> Self {
+        self.project_reply_relay = Some(relay);
+        self
     }
 
     pub fn with_external_outbound_transport(
@@ -275,6 +367,26 @@ impl BotWakeQueueHandler {
                     obj.entry("voiceCallbackToken".to_owned())
                         .or_insert_with(|| json!(cb_tok));
                 }
+            }
+
+            let trigger_project_id: Option<String> = sqlx::query_scalar(
+                r#"
+                SELECT m.metadata->>'projectId'
+                FROM channel_rounds r
+                JOIN channel_messages m ON m.id = r.trigger_message_id
+                WHERE r.id = $1
+                "#,
+            )
+            .bind(round_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .filter(|s: &String| !s.trim().is_empty());
+            if let Some(pid) = trigger_project_id
+                && let Some(obj) = turn_payload.as_object_mut()
+            {
+                obj.insert("projectId".to_owned(), json!(pid));
             }
 
             let exec_res = execute_until_cancelled(
@@ -658,6 +770,17 @@ impl BotWakeQueueHandler {
             None
         };
 
+        let project_reply_id = if origin == "enterprise_project" {
+            payload
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+
         let exec_res = execute_until_cancelled(
             &self.pool,
             run_id,
@@ -841,6 +964,73 @@ impl BotWakeQueueHandler {
                                     "Failed delivering Bot reply back to external messaging peer"
                                 );
                             }
+                        }
+                    }
+                }
+
+                // Enterprise Project Space primary-bot reply relay (`Hub Spec 014` §2.3.3):
+                // forward the primary bot's non-empty text reply to Hub `POST /api/v1/projects/{id}/messages`.
+                if origin == "enterprise_project" {
+                    let effective_project_id = match project_reply_id {
+                        Some(pid) => Some(pid),
+                        None => sqlx::query_scalar::<_, Option<String>>(
+                            "SELECT project_id FROM enterprise_channel_bindings WHERE channel_id = $1 LIMIT 1",
+                        )
+                        .bind(channel_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten(),
+                    };
+                    let relay_impl: Option<Arc<dyn ProjectReplyRelay>> =
+                        self.project_reply_relay.clone().or_else(|| {
+                            self.voice_callback_url.as_ref().map(|url| {
+                                Arc::new(HttpProjectReplyRelay::new(
+                                    url.clone(),
+                                    self.voice_callback_token.clone(),
+                                )) as Arc<dyn ProjectReplyRelay>
+                            })
+                        });
+                    if let (Some(pid), Some(relay)) = (effective_project_id, relay_impl) {
+                        let pub_row = sqlx::query(
+                            "SELECT id, content FROM channel_messages WHERE source_run_id = $1 AND sender_kind = 'agent' ORDER BY created_at DESC LIMIT 1",
+                        )
+                        .bind(run_id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                        let (msg_uuid_opt, text_opt) = match pub_row {
+                            Some(r) => (
+                                Some(r.try_get::<Uuid, _>("id")?),
+                                Some(r.try_get::<String, _>("content")?),
+                            ),
+                            None => (
+                                None,
+                                extract_agent_reply_text(result_summary.as_ref())
+                                    .map(str::to_owned),
+                            ),
+                        };
+                        if let Some(reply_text) = text_opt
+                            .map(|t| t.trim().to_owned())
+                            .filter(|t| !t.is_empty() && t != "(pass)")
+                            && let Err(err) = relay
+                                .relay_primary_bot_reply(
+                                    &pid,
+                                    bot_id,
+                                    channel_id,
+                                    msg_uuid_opt,
+                                    run_id,
+                                    &reply_text,
+                                )
+                                .await
+                        {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                project_id = %pid,
+                                bot_id = %bot_id,
+                                error = %err,
+                                "Failed relaying primary bot reply to Hub project space (fail-closed)"
+                            );
                         }
                     }
                 }
@@ -1832,6 +2022,36 @@ impl JobHandler for BotWakeQueueHandler {
                 if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
                     let _ = self
                         .process_direct_bot_turn(bid, cid, user_msg_id, job.payload.clone())
+                        .await?;
+                }
+            }
+            "enterprise_project_turn" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let channel_id = job
+                    .payload
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let user_msg_id = job
+                    .payload
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
+                    let project_scope = format!("enterprise-project:{cid}");
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            user_msg_id,
+                            project_scope,
+                            "enterprise_project",
+                            job.payload.clone(),
+                        )
                         .await?;
                 }
             }

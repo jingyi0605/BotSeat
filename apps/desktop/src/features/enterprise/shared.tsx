@@ -47,7 +47,24 @@ export function errorText(err: unknown, t: EntT): string {
     case "delegation_acceptance_forbidden":
       return t("errNotParty");
     case "guest_action_forbidden":
+    case "guest_cannot_hold_seat":
       return t("errGuest");
+    case "seat_not_authorized":
+      return t("errSeatNotAuthorized");
+    case "primary_bot_required":
+      return t("errPrimaryBotRequired");
+    case "project_archived":
+      return t("errProjectArchived");
+    case "project_access_forbidden":
+      return t("errProjectAccessForbidden");
+    case "pair_decision_required":
+      return t("errPairDecisionRequired");
+    case "mention_target_not_found":
+      return t("errMentionTargetNotFound");
+    case "admin_cannot_post":
+      return t("errAdminCannotPost");
+    case "enterprise_session_required":
+      return t("errEnterpriseSessionRequired");
     case "enterprise_auto_accept_disabled":
       return t("errAutoAcceptDisabled");
     case "template_reauth_required":
@@ -62,10 +79,30 @@ export function errorText(err: unknown, t: EntT): string {
       return t("errSkillSha");
     case "knowledge_file_sha256_mismatch":
       return t("errKnowledgeSha");
+    case "project_storage_not_configured":
+      return t("projectKnowledgeStorageNotConfigured");
+    case "project_knowledge_too_large":
+    case "file_too_large":
+    case "payload_too_large":
+      return t("errProjectKnowledgeTooLarge");
+    case "project_storage_unavailable":
+    case "storage_unavailable":
+      return t("errProjectStorageUnavailable");
+    case "project_knowledge_delete_forbidden":
+      return t("errProjectKnowledgeDeleteForbidden");
+    case "delivery_knowledge_forbidden":
+      return t("errDeliveryKnowledgeForbidden");
+    case "delivery_not_accepted":
+      return t("errDeliveryNotAccepted");
+    case "project_seat_not_found":
+      return t("errProjectSeatNotFound");
+    case "project_channel_not_linked":
+      return t("errProjectChannelNotLinked");
     case "network_unreachable":
     case "hub_unreachable":
       return t("errHubUnreachable");
     default:
+      if (err.status === 413) return t("errProjectKnowledgeTooLarge");
       if (err.status >= 500) return `${t("errHubUnreachable")}${detail}`;
       return err.message || t("errGeneric");
   }

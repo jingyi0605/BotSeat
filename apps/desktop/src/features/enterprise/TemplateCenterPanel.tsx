@@ -3,6 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { Badge, Banner, Button, Card, Input, Modal, SearchInput, SegmentedControl, Select, Switch } from "../../components/ui";
 import type { Locale } from "../../lib/theme";
 import type { EnterpriseClient } from "./client";
+import { ProjectPicker } from "./ProjectPicker";
 import {
   EmptyState,
   ErrorBar,
@@ -208,7 +209,14 @@ function UseTemplateForm({
             <Switch checked={approved} onCheckedChange={setApproved} ariaLabel={t("reauthConfirm")} size="sm" />
             {t("reauthConfirm")}
           </label>
-          <Input label={t("projectId")} value={projectId} onChange={(e) => setProjectId(e.target.value)} />
+          <ProjectPicker
+            client={client}
+            t={t}
+            label={t("projectId")}
+            value={projectId}
+            onChange={setProjectId}
+            disabled={paused}
+          />
           <Input
             label={t("executionEnvironmentId")}
             value={environmentId}
