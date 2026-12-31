@@ -3,6 +3,8 @@ import java.awt.Font
 import java.awt.RenderingHints
 import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
+import java.io.FileInputStream
+import java.util.Properties
 import javax.imageio.ImageIO
 
 plugins {
@@ -80,6 +82,86 @@ android {
         versionName = flutter.versionName
     }
 
+    val envStorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+    val envStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim().orEmpty()
+    val envKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim().orEmpty()
+    val envKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.trim().orEmpty()
+    val hasAnyEnvSigning = listOf(envStorePath, envStorePassword, envKeyAlias, envKeyPassword).any { it.isNotEmpty() }
+
+    val keyPropertiesFile = rootProject.file("key.properties")
+    val requireReleaseSigning = System.getenv("ANDROID_REQUIRE_RELEASE_SIGNING") == "1" ||
+        project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true
+
+    data class ReleaseSigningParams(
+        val storeFile: File,
+        val storePassword: String,
+        val keyAlias: String,
+        val keyPassword: String,
+    )
+
+    val releaseSigningParams: ReleaseSigningParams? = when {
+        hasAnyEnvSigning -> {
+            if (envStorePath.isEmpty() || envStorePassword.isEmpty() || envKeyAlias.isEmpty() || envKeyPassword.isEmpty()) {
+                throw GradleException(
+                    "Incomplete Android release signing environment variables: " +
+                        "ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD must all be set."
+                )
+            }
+            val keystoreFile = rootProject.file(envStorePath)
+            if (!keystoreFile.isFile) {
+                throw GradleException("Android release keystore not found at ANDROID_KEYSTORE_PATH: ${keystoreFile.absolutePath}")
+            }
+            ReleaseSigningParams(
+                storeFile = keystoreFile,
+                storePassword = envStorePassword,
+                keyAlias = envKeyAlias,
+                keyPassword = envKeyPassword,
+            )
+        }
+        keyPropertiesFile.isFile -> {
+            val props = Properties().apply {
+                FileInputStream(keyPropertiesFile).use { load(it) }
+            }
+            val storeFileProp = props.getProperty("storeFile")?.trim().orEmpty()
+            val storePasswordProp = props.getProperty("storePassword")?.trim().orEmpty()
+            val keyAliasProp = props.getProperty("keyAlias")?.trim().orEmpty()
+            val keyPasswordProp = props.getProperty("keyPassword")?.trim().orEmpty()
+            if (storeFileProp.isEmpty() || storePasswordProp.isEmpty() || keyAliasProp.isEmpty() || keyPasswordProp.isEmpty()) {
+                throw GradleException(
+                    "Incomplete ${keyPropertiesFile.name}: storeFile, storePassword, keyAlias, and keyPassword must all be set."
+                )
+            }
+            val keystoreFile = rootProject.file(storeFileProp)
+            if (!keystoreFile.isFile) {
+                throw GradleException("Android release keystore not found at ${keystoreFile.absolutePath}")
+            }
+            ReleaseSigningParams(
+                storeFile = keystoreFile,
+                storePassword = storePasswordProp,
+                keyAlias = keyAliasProp,
+                keyPassword = keyPasswordProp,
+            )
+        }
+        requireReleaseSigning -> {
+            throw GradleException(
+                "Android release signing is required (ANDROID_REQUIRE_RELEASE_SIGNING=1), " +
+                    "but neither ANDROID_KEYSTORE_* environment variables nor android/key.properties are configured."
+            )
+        }
+        else -> null
+    }
+
+    if (releaseSigningParams != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = releaseSigningParams.storeFile
+                storePassword = releaseSigningParams.storePassword
+                keyAlias = releaseSigningParams.keyAlias
+                keyPassword = releaseSigningParams.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         debug {
             // `com.botseat.android.debug`: installs side by side with the release app `com.botseat.android`.
@@ -91,8 +173,13 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         release {
-            // Signing with debug keys until release keystore is configured.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (releaseSigningParams != null) {
+                signingConfigs.getByName("release")
+            } else {
+                // Local / cache-warmup fallback when no release keystore is provided.
+                // Tag releases enforce ANDROID_REQUIRE_RELEASE_SIGNING=1 in CI.
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
