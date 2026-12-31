@@ -295,6 +295,7 @@ pub async fn import_openapi_connector(
             },
             oauth: None,
             endpoint: Some(parsed.base_url.clone()),
+            headers: Default::default(),
             command: None,
             args: Vec::new(),
             cwd: None,
@@ -492,6 +493,9 @@ pub async fn get_managed_catalog_config(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageManagedCatalog)?;
     let pd = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
     let comp = resolve_effective_composio_config(&state, &auth.user_id).await?;
     Ok(Json(managed_catalog_config_json(&pd, &comp)))
@@ -644,6 +648,9 @@ pub async fn list_pipedream_apps(
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<ManagedAppsQuery>,
 ) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageManagedCatalog)?;
     let (cfg_opt, _) = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
     let cfg = cfg_opt.ok_or_else(|| {
         ApiError::bad_request(
@@ -715,6 +722,9 @@ pub async fn list_composio_apps(
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<ManagedAppsQuery>,
 ) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageManagedCatalog)?;
     let (cfg_opt, _) = resolve_effective_composio_config(&state, &auth.user_id).await?;
     let cfg = cfg_opt.ok_or_else(|| {
         ApiError::bad_request(
@@ -923,6 +933,7 @@ pub async fn connect_pipedream_app(
             auth: ConnectorAuth::Token,
             oauth: None,
             endpoint: Some(cfg.remote_mcp_url.clone()),
+            headers: Default::default(),
             command: None,
             args: Vec::new(),
             cwd: None,
@@ -1119,6 +1130,7 @@ pub async fn connect_composio_app(
             auth: ConnectorAuth::Token,
             oauth: None,
             endpoint: Some(cfg.mcp_url.clone()),
+            headers: Default::default(),
             command: None,
             args: Vec::new(),
             cwd: None,

@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
+use botseat_core::PluginPolicyAction;
 use botseat_core::enums::SettingsNamespace;
 use botseat_db::IdentityRepo;
 use chrono::{DateTime, Utc};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use crate::auth::AuthContext;
 use crate::error::ApiResult;
 use crate::plugins::managed_snapshot::{self, Vendor};
 use crate::plugins::online_github;
@@ -176,7 +178,13 @@ async fn load(pool: &PgPool, key: &str) -> Stats {
 ///
 /// Always answers from the cache. `refreshing` tells the client that numbers are being
 /// recomputed in the background and a later call will return fresher ones.
-pub async fn get_online_directory_stats(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn get_online_directory_stats(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
     let key = source_key();
     let mut stats = load(&state.pool, &key).await;
     if stats.needs_refresh(Utc::now()) && start_refresh(&state.pool, &key) {

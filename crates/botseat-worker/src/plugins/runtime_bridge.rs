@@ -252,21 +252,7 @@ fn build_http_mcp_client_for_connection(
         return Ok(None);
     };
 
-    let mut headers = BTreeMap::new();
-    if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
-        for (k, v) in hdrs {
-            if let Some(s) = v.as_str() {
-                headers.insert(k.clone(), s.to_owned());
-            }
-        }
-    }
-    if !headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("authorization"))
-        && let Some(tok) = resolve_worker_bearer_token(secrets)
-    {
-        headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
-    }
+    let headers = botseat_plugins::build_http_mcp_headers(conn_def, &conn.config, secrets);
 
     let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
         .map_err(|e| e.to_core_error())?;
@@ -1342,14 +1328,18 @@ impl Spec010BackgroundCoordinator {
         let endpoint_uses_template = conn_def
             .and_then(|d| d.endpoint.as_deref())
             .is_some_and(|ep| ep.contains("${"));
-        let has_headers = secrets
-            .get("headers")
-            .and_then(Value::as_object)
-            .is_some_and(|h| !h.is_empty());
+        let effective_headers =
+            botseat_plugins::build_http_mcp_headers(conn_def, &conn.config, secrets);
+        let static_header_count = conn_def.map(|d| d.headers.len()).unwrap_or(0);
+        let has_dynamic_auth_headers = effective_headers.len() > static_header_count
+            || secrets
+                .get("headers")
+                .and_then(Value::as_object)
+                .is_some_and(|h| !h.is_empty());
         if requires_auth
             && !endpoint_uses_template
             && resolve_worker_bearer_token(secrets).is_none()
-            && !has_headers
+            && !has_dynamic_auth_headers
         {
             self.clear_connection_runtime_caches(conn.id);
             mark_connection_runtime_degraded(

@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use botseat_core::CoreError;
 use botseat_core::enterprise::{
     EnterprisePluginPolicyStatus, is_default_blocked_enterprise_plugin,
-    normalize_enterprise_plugin_key, synthesize_enterprise_mcp_definition,
+    normalize_enterprise_plugin_key,
 };
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
@@ -100,9 +100,18 @@ pub async fn get_plugin_catalog(
         if !item.enabled {
             continue;
         }
-        if item.source_origin == "enterprise_mcp" {
-            if let Ok(synth) = synthesize_enterprise_mcp_definition(item) {
-                plugins.push(serde_json::to_value(synth).unwrap_or_else(|_| json!({})));
+        if matches!(item.source_origin.as_str(), "enterprise_mcp" | "online_mcp") {
+            if let Ok(synth_manifest) = botseat_plugins::synthesize_enterprise_plugin_manifest(item)
+            {
+                let mut val = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("canUninstall".to_owned(), Value::Bool(true));
+                    obj.insert(
+                        "manifest".to_owned(),
+                        serde_json::to_value(&synth_manifest).unwrap_or_else(|_| json!({})),
+                    );
+                }
+                plugins.push(val);
             }
         } else {
             let mut val = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
@@ -206,9 +215,34 @@ pub async fn post_install_plugin(
         };
 
         if let Some(item) = effective_item {
+            // Spec 014 (R1 #6): Converge `enterprise_mcp` / `online_mcp` / `online_package` onto the
+            // unified Spec 010 installer so connections, encrypted `sharedHeaders`, and `ready` auto-probe
+            // behave identically on both `/api/plugins/install` and `/api/plugins/{key}/install`.
+            if matches!(
+                item.source_origin.as_str(),
+                "enterprise_mcp" | "online_mcp" | "online_package"
+            ) {
+                let (status, Json(mut body_val)) =
+                    crate::plugins::lifecycle::install_plugin_with_archive(
+                        state,
+                        auth,
+                        crate::plugins::lifecycle::InstallPluginRequest {
+                            plugin_key: Some(plugin_key),
+                            manifest: None,
+                            source_id: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                if let Some(obj) = body_val.as_object_mut() {
+                    obj.insert("canUninstall".to_owned(), Value::Bool(true));
+                }
+                return Ok((status, Json(body_val)).into_response());
+            }
+
             match item.source_origin.as_str() {
                 "enterprise_custom" => {
-                    // Pathway 3: Download private .zip and enforce strict SHA-256 + path traversal guard
+                    // Pathway 3 private package: Download `.zip` with strict SHA-256 + path traversal guard
                     let dl_path = item.package_download_path.as_deref().ok_or_else(|| {
                         ApiError::bad_request(
                             "plugin_package_invalid",
@@ -227,6 +261,7 @@ pub async fn post_install_plugin(
                         .plugin_policy
                         .download_private_package(
                             &hub_cfg,
+                            &auth.user_id,
                             &plugin_key,
                             dl_path,
                             expected_sha,
@@ -240,22 +275,6 @@ pub async fn post_install_plugin(
                         pkg.install_path,
                         pkg.sha256,
                         Some(pkg.archive_bytes),
-                    )
-                }
-                "enterprise_mcp" => {
-                    // Pathway 4: Synthesize intranet HTTP-MCP PluginDefinition
-                    let synth = synthesize_enterprise_mcp_definition(&item)?;
-                    let digest = botseat_core::sha256_hex(
-                        serde_json::to_vec(&synth.manifest)
-                            .unwrap_or_default()
-                            .as_slice(),
-                    );
-                    (
-                        synth.version,
-                        synth.manifest,
-                        format!("enterprise-mcp://{plugin_key}"),
-                        digest,
-                        None,
                     )
                 }
                 _ => {
@@ -687,13 +706,17 @@ pub async fn post_invoke_plugin_tool(
     // and auto-refresh/re-materialize from verified archive or Hub if missing/updated (fail-closed on tamper).
     let mut verified_enterprise_custom = false;
     if let Some(ref item) = allowed_item
-        && item.source_origin == "enterprise_custom"
+        && matches!(
+            item.source_origin.as_str(),
+            "enterprise_custom" | "online_package"
+        )
     {
         match ensure_enterprise_custom_package_verified(
             &state,
             &repo,
             &s10_repo,
             &hub_cfg,
+            &auth.user_id,
             &plugin_key,
             item.package_download_path.as_deref(),
             item.package_sha256.as_deref(),
@@ -1380,6 +1403,10 @@ fn parse_lightweight_connector_def(obj: &Value) -> Option<PluginConnectorDef> {
             .get("oauth")
             .and_then(|v| serde_json::from_value(v.clone()).ok()),
         endpoint,
+        headers: obj
+            .get("headers")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
         command,
         args,
         cwd,
@@ -1448,6 +1475,7 @@ async fn ensure_enterprise_custom_package_verified(
     repo: &Spec011PluginRepo,
     s10_repo: &Spec010PluginRepo,
     hub_cfg: &botseat_plugins::EnterprisePluginHubConfig,
+    member_id: &str,
     plugin_key: &str,
     package_download_path: Option<&str>,
     expected_sha256: Option<&str>,
@@ -1503,7 +1531,14 @@ async fn ensure_enterprise_custom_package_verified(
         let pkg = state
             .enterprise
             .plugin_policy
-            .download_private_package(hub_cfg, plugin_key, dl_path, expected_sha, &cache_root)
+            .download_private_package(
+                hub_cfg,
+                member_id,
+                plugin_key,
+                dl_path,
+                expected_sha,
+                &cache_root,
+            )
             .await?;
         let stamped = stamp_enterprise_custom_manifest(pkg.manifest);
         let updated = repo

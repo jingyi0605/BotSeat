@@ -824,7 +824,17 @@ pub async fn connect_connection(
             .and_then(Value::as_object)
             .is_some_and(|h| !h.is_empty());
         let has_token = resolve_bearer_token(&secrets).is_some();
-        if def.auth == ConnectorAuth::Token && !has_token && !has_headers {
+        let effective_headers = build_http_mcp_headers_with_def(Some(def), &cfg, &secrets);
+        let has_guided_headers = def.setup.as_ref().is_some_and(|setup| {
+            setup.fields.iter().any(|f| {
+                f.header_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|hn| effective_headers.contains_key(hn))
+            })
+        });
+        if def.auth == ConnectorAuth::Token && !has_token && !has_headers && !has_guided_headers {
             let msg = "Add a token or request headers first.";
             repo.update_connection_state(
                 id,
@@ -978,7 +988,7 @@ pub async fn connect_connection(
     if let Some(endpoint) =
         resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
-        let headers = build_http_mcp_headers(&secrets);
+        let headers = build_http_mcp_headers_with_def(conn_def.as_ref(), &cfg, &secrets);
         let probe_res: Result<Vec<DiscoveredMcpTool>, botseat_core::CoreError> = async {
             let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
                 .map_err(|e| e.to_core_error())?;
@@ -994,10 +1004,8 @@ pub async fn connect_connection(
             }
             Err(err) => {
                 let raw_msg = err.message().to_owned();
-                let mut secret_vals: Vec<&str> = Vec::new();
-                if let Some(tok) = resolve_bearer_token(&secrets) {
-                    secret_vals.push(tok);
-                }
+                let owned_secrets = botseat_plugins::collect_secret_values(&secrets);
+                let secret_vals: Vec<&str> = owned_secrets.iter().map(String::as_str).collect();
                 let safe_msg = redact_text(&raw_msg, &secret_vals);
                 let lower = safe_msg.to_ascii_lowercase();
                 let is_auth_failure = conn_def
@@ -1574,15 +1582,13 @@ pub async fn test_connection(
     } && let Some(endpoint) =
         resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
-        let headers = build_http_mcp_headers(&secrets);
+        let headers = build_http_mcp_headers_with_def(conn_def.as_ref(), &conn.config, &secrets);
         let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
             .map_err(|e| ApiError::from(e.to_core_error()))?;
         if let Err(e) = client.initialize().await {
             let core_err = e.to_core_error();
-            let mut secret_vals: Vec<&str> = Vec::new();
-            if let Some(tok) = resolve_bearer_token(&secrets) {
-                secret_vals.push(tok);
-            }
+            let owned_secrets = botseat_plugins::collect_secret_values(&secrets);
+            let secret_vals: Vec<&str> = owned_secrets.iter().map(String::as_str).collect();
             let safe_msg = redact_text(core_err.message(), &secret_vals);
             let _ = repo
                 .update_connection_state(
@@ -1733,7 +1739,7 @@ pub async fn delete_connection_account(
     state.plugins.check_policy(
         &auth,
         Some(&existing.plugin_key),
-        PluginPolicyAction::ConfigureConnection,
+        PluginPolicyAction::Disconnect,
     )?;
     // Spec 010.5 (`FP-101`): For persistent supervised connectors, stop the process and
     // permanently delete its private per-account state directory before removing the DB row.
@@ -2332,7 +2338,7 @@ pub async fn invoke_plugin_tool(
     } && let Some(endpoint) =
         resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
-        let headers = build_http_mcp_headers(&secrets);
+        let headers = build_http_mcp_headers_with_def(conn_def.as_ref(), &conn.config, &secrets);
         let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
             .map_err(|e| ApiError::from(e.to_core_error()))?;
         let safe_args =
@@ -2926,7 +2932,8 @@ pub async fn test_notification_subscription(
         } && let Some(endpoint) =
             resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
         {
-            let headers = build_http_mcp_headers(&secrets);
+            let headers =
+                build_http_mcp_headers_with_def(conn_def.as_ref(), &conn.config, &secrets);
             let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
                 .map_err(|e| ApiError::from(e.to_core_error()))?;
             client
@@ -3062,23 +3069,18 @@ async fn refresh_http_oauth_secrets_if_needed(
     }
 }
 
-pub(crate) fn build_http_mcp_headers(secrets: &Value) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::new();
-    if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
-        for (k, v) in hdrs {
-            if let Some(s) = v.as_str() {
-                headers.insert(k.clone(), s.to_owned());
-            }
-        }
-    }
-    if !headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("authorization"))
-        && let Some(tok) = resolve_bearer_token(secrets)
-    {
-        headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
-    }
-    headers
+/// Build effective HTTP MCP request headers in deterministic precedence order (Spec 014 H3):
+/// 1. Non-sensitive static `connector.headers` from `PluginManifest`
+/// 2. Guided personal `connector.setup.fields` with `header_name` rendered via `value_template`
+///    from `secrets.values` / top-level `secrets`
+/// 3. Explicit `secrets.headers` (e.g. enterprise-shared encrypted headers or online installs)
+/// 4. Fallback `Authorization: Bearer <token>` when no Authorization header is present.
+pub(crate) fn build_http_mcp_headers_with_def(
+    conn_def: Option<&PluginConnectorDef>,
+    config: &Value,
+    secrets: &Value,
+) -> BTreeMap<String, String> {
+    botseat_plugins::build_http_mcp_headers(conn_def, config, secrets)
 }
 
 fn collect_secret_values(secrets: &Value) -> Vec<&str> {

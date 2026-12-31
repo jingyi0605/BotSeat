@@ -196,6 +196,10 @@ pub async fn get_online_directory(
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<OnlineDirectoryQuery>,
 ) -> ApiResult<Json<Value>> {
+    // Spec 014 (H5): Enterprise online directory browsing is gated by `allowCustomPluginSources`.
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
     let q_trimmed = query
         .q
         .as_deref()
@@ -387,8 +391,12 @@ pub struct OnlineDirectoryAppQuery {
 /// list card into a fully guided app (install kind, endpoint / package URL / command & form fields).
 pub async fn get_online_directory_app(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(query): Query<OnlineDirectoryAppQuery>,
 ) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
     let id = query.id.trim();
     let repo = Spec010PluginRepo::new(state.pool.clone());
     if let Some(raw_repo) = id.strip_prefix("github:") {
@@ -1339,9 +1347,10 @@ pub async fn install_online_directory_app(
         .await;
     }
 
+    // Spec 014 (A1 / H5): Public online directory installation is unified under `allowCustomPluginSources`.
     state
         .plugins
-        .check_policy(&auth, None, PluginPolicyAction::ImportCustomMcp)?;
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
 
     // Validate required guided fields
     for f in &app.fields {
@@ -1415,6 +1424,7 @@ pub async fn install_online_directory_app(
                     },
                     oauth: None,
                     endpoint: Some(endpoint.clone()),
+                    headers: Default::default(),
                     command: None,
                     args: Vec::new(),
                     cwd: None,
@@ -1596,6 +1606,7 @@ pub async fn install_online_directory_app(
                     auth: ConnectorAuth::None,
                     oauth: None,
                     endpoint: None,
+                    headers: Default::default(),
                     command: Some(cmd.clone()),
                     args: app.package_args.clone(),
                     cwd: None,

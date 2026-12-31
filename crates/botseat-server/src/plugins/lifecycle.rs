@@ -9,13 +9,14 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::PluginPolicyAction;
+use botseat_core::enterprise::{EnterprisePluginPolicyStatus, normalize_enterprise_plugin_key};
 use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus, SpaceType};
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{
     NewEvent, PluginConnection, PluginDraft, PluginInstallation, PluginSource,
 };
-use botseat_db::{EventLogRepo, Spec010PluginRepo};
+use botseat_db::{EventLogRepo, Spec010PluginRepo, encrypt_secret};
 use botseat_plugins::connectors::{
     FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES, builtin_plugin_catalog, builtin_plugin_package_files,
     builtin_plugin_usage_tips, builtin_tool_display_text, find_builtin_manifest,
@@ -40,6 +41,7 @@ use botseat_plugins::package_import::{
     package_changes_with_files, resolve_skill_content_from_files,
 };
 use botseat_plugins::permission_gate::ToolPermissionMode;
+use botseat_plugins::synthesize_enterprise_plugin_manifest;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,17 +83,25 @@ pub async fn list_plugins(
     let builtin = builtin_plugin_catalog();
     let builtin_keys: BTreeSet<String> = builtin.iter().map(|m| m.key.clone()).collect();
     let hub_cfg = state.config.plugin_hub_config();
-    let ent_policy = if hub_cfg.is_enterprise {
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || hub_cfg.is_enterprise;
+    let ent_policy = if is_enterprise {
+        let mut eff_cfg = hub_cfg.clone();
+        eff_cfg.is_enterprise = true;
+        if let Some(ref eid) = auth.enterprise_id {
+            eff_cfg.enterprise_id = Some(eid.clone());
+        }
         Some(
             state
                 .enterprise
                 .plugin_policy
-                .get_effective_policy(&hub_cfg, &auth.user_id, false)
+                .get_effective_policy(&eff_cfg, &auth.user_id, false)
                 .await,
         )
     } else {
         None
     };
+    // Spec 014 (R1 #1): `enterpriseLocked` denotes read-only disabled state, NOT normal Hub-authorized
+    // MCP plugins! Authorized `enterprise_mcp` / `online_mcp` items MUST remain installable & configurable.
     let is_locked = |key: &str| -> bool {
         let Some(ref policy) = ent_policy else {
             return false;
@@ -99,40 +109,174 @@ pub async fn list_plugins(
         policy
             .allowed_plugins
             .get(key)
-            .is_some_and(|item| item.source_origin == "enterprise_mcp" || !item.enabled)
+            .is_some_and(|item| !item.enabled)
     };
     let dingtalk_connected = installed_keys.contains("dingtalk-workspace")
         && state
             .dingtalk_runtime
             .cached_status()
             .is_some_and(|st| st.connection == "connected");
-    let mut catalog: Vec<Value> = builtin
-        .iter()
-        .map(|m| {
-            plugin_card(
-                m,
-                installed_keys.contains(m.key.as_str()),
-                &connections,
-                is_locked(&m.key),
-                dingtalk_connected,
-                false,
-            )
-        })
-        .collect();
-    for inst in installed
-        .iter()
-        .filter(|i| !builtin_keys.contains(&i.plugin_key))
-    {
-        if let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest.clone()) {
-            let locked = is_locked(&manifest.key);
-            catalog.push(plugin_card(
+
+    let mut catalog: Vec<Value> = Vec::new();
+    let mut emitted_keys: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(ref policy) = ent_policy {
+        let synced = policy.policy_status == EnterprisePluginPolicyStatus::Synced;
+        // 1. Authorized built-in plugins (strict allowlist; empty on Fail-Closed unavailable)
+        if synced {
+            for m in &builtin {
+                let norm_key = normalize_enterprise_plugin_key(&m.key);
+                if policy.check_plugin_allowed(&norm_key).is_ok() {
+                    let mut card = plugin_card(
+                        m,
+                        installed_keys.contains(m.key.as_str()),
+                        &connections,
+                        is_locked(&m.key),
+                        dingtalk_connected,
+                        false,
+                    );
+                    if let Some(obj) = card.as_object_mut() {
+                        obj.insert("sourceOrigin".to_owned(), json!("builtin"));
+                        obj.insert("enterpriseManaged".to_owned(), json!(true));
+                        obj.insert("revokedByPolicy".to_owned(), json!(false));
+                        obj.insert("canUninstall".to_owned(), json!(true));
+                    }
+                    emitted_keys.insert(norm_key);
+                    catalog.push(card);
+                }
+            }
+
+            // 2. Hub-authorized managed MCP / online curated / private package items
+            for (norm_key, item) in &policy.allowed_plugins {
+                if !item.enabled || emitted_keys.contains(norm_key) {
+                    continue;
+                }
+                if item.source_origin == "builtin" {
+                    continue;
+                }
+                // Spec 014 (R1 #6): For managed MCPs, always prefer freshly synthesized manifest from
+                // the latest Hub policy so updated endpoints/setupFields/metadata take effect immediately
+                // (and legacy `{"mcp": ...}` records are seamlessly upgraded).
+                let manifest =
+                    if matches!(item.source_origin.as_str(), "enterprise_mcp" | "online_mcp") {
+                        synthesize_enterprise_plugin_manifest(item)
+                            .ok()
+                            .or_else(|| {
+                                installed
+                                    .iter()
+                                    .find(|i| {
+                                        normalize_enterprise_plugin_key(&i.plugin_key) == *norm_key
+                                    })
+                                    .and_then(|inst| {
+                                        serde_json::from_value::<PluginManifest>(
+                                            inst.manifest.clone(),
+                                        )
+                                        .ok()
+                                    })
+                            })
+                    } else {
+                        installed
+                            .iter()
+                            .find(|i| normalize_enterprise_plugin_key(&i.plugin_key) == *norm_key)
+                            .and_then(|inst| {
+                                serde_json::from_value::<PluginManifest>(inst.manifest.clone()).ok()
+                            })
+                            .or_else(|| synthesize_enterprise_plugin_manifest(item).ok())
+                    };
+                let Some(manifest) = manifest else {
+                    continue;
+                };
+                let is_installed = installed_keys.contains(manifest.key.as_str());
+                let mut card = plugin_card(
+                    &manifest,
+                    is_installed,
+                    &connections,
+                    is_locked(&manifest.key),
+                    dingtalk_connected,
+                    true,
+                );
+                if let Some(obj) = card.as_object_mut() {
+                    obj.insert("sourceOrigin".to_owned(), json!(item.source_origin));
+                    obj.insert("enterpriseManaged".to_owned(), json!(true));
+                    obj.insert("revokedByPolicy".to_owned(), json!(false));
+                    obj.insert("canUninstall".to_owned(), json!(true));
+                    if let Some(ref mcp) = item.mcp_config {
+                        obj.insert("credentialMode".to_owned(), json!(mcp.credential_mode));
+                        obj.insert("hasSharedSecrets".to_owned(), json!(mcp.has_shared_secrets));
+                    }
+                    if let Some(ref os) = item.online_source {
+                        obj.insert("onlineSource".to_owned(), json!(os));
+                    }
+                    if matches!(item.source_origin.as_str(), "enterprise_mcp" | "online_mcp") {
+                        obj.insert("source".to_owned(), json!("mcp"));
+                    }
+                }
+                emitted_keys.insert(norm_key.clone());
+                catalog.push(card);
+            }
+        }
+
+        // 3. Previously installed plugins that are now revoked / unauthorized / unavailable:
+        //    keep visible ONLY in "Installed" tab with `revokedByPolicy = true, canUninstall = true`.
+        for inst in &installed {
+            let norm_key = normalize_enterprise_plugin_key(&inst.plugin_key);
+            if emitted_keys.contains(&norm_key) {
+                continue;
+            }
+            let manifest = find_builtin_manifest(&inst.plugin_key)
+                .or_else(|| serde_json::from_value::<PluginManifest>(inst.manifest.clone()).ok())
+                .unwrap_or_else(|| fallback_revoked_manifest(inst));
+            let is_builtin = builtin_keys.contains(&manifest.key);
+            // Spec 014 (R1 #1): Keep `enterpriseLocked = false` on revoked plugins and drive UI
+            // via `revokedByPolicy = true, canUninstall = true` so disconnect/delete/uninstall stay accessible.
+            let mut card = plugin_card(
                 &manifest,
                 true,
                 &connections,
-                locked,
+                false,
                 dingtalk_connected,
-                true,
-            ));
+                !is_builtin,
+            );
+            if let Some(obj) = card.as_object_mut() {
+                obj.insert("enterpriseManaged".to_owned(), json!(true));
+                obj.insert("revokedByPolicy".to_owned(), json!(true));
+                obj.insert("canUninstall".to_owned(), json!(true));
+                if let Some(orig) = inst.manifest.get("sourceOrigin").and_then(Value::as_str) {
+                    obj.insert("sourceOrigin".to_owned(), json!(orig));
+                }
+            }
+            emitted_keys.insert(norm_key);
+            catalog.push(card);
+        }
+    } else {
+        // Personal mode: zero Hub calls, unrestricted full local catalog
+        catalog = builtin
+            .iter()
+            .map(|m| {
+                plugin_card(
+                    m,
+                    installed_keys.contains(m.key.as_str()),
+                    &connections,
+                    false,
+                    dingtalk_connected,
+                    false,
+                )
+            })
+            .collect();
+        for inst in installed
+            .iter()
+            .filter(|i| !builtin_keys.contains(&i.plugin_key))
+        {
+            if let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest.clone()) {
+                catalog.push(plugin_card(
+                    &manifest,
+                    true,
+                    &connections,
+                    false,
+                    dingtalk_connected,
+                    true,
+                ));
+            }
         }
     }
     let (lazy_cfg, perm_gate) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
@@ -152,6 +296,12 @@ pub async fn list_plugins(
         .iter()
         .filter(|c| c.status == PluginConnectionStatus::Ready)
     {
+        if let Some(ref policy) = ent_policy {
+            let norm = normalize_enterprise_plugin_key(&conn.plugin_key);
+            if policy.check_plugin_allowed(&norm).is_err() {
+                continue;
+            }
+        }
         let discovered = resolve_visible_connection_tools(conn);
         let source_label = plugin_source_label(&conn.plugin_key);
         for tool in discovered {
@@ -211,13 +361,83 @@ pub async fn list_plugins(
         }
     }
 
-    Ok(Json(json!({
+    let mut resp = json!({
         "plugins": catalog,
         "categories": PLUGIN_CATEGORIES,
         "installed": installed,
         "lazyThreshold": lazy_cfg.threshold,
         "tools": tools_list,
-    })))
+    });
+    if let Some(ref policy) = ent_policy
+        && let Some(obj) = resp.as_object_mut()
+    {
+        let status_str = if policy.policy_status == EnterprisePluginPolicyStatus::Synced {
+            "synced"
+        } else {
+            "unavailable"
+        };
+        obj.insert("managed".to_owned(), json!(true));
+        obj.insert("policyStatus".to_owned(), json!(status_str));
+        obj.insert("policyVersion".to_owned(), json!(policy.policy_version));
+        obj.insert(
+            "allowCustomMcp".to_owned(),
+            json!(
+                policy.policy_status == EnterprisePluginPolicyStatus::Synced
+                    && policy.allow_custom_mcp
+            ),
+        );
+        obj.insert(
+            "allowCustomPluginSources".to_owned(),
+            json!(
+                policy.policy_status == EnterprisePluginPolicyStatus::Synced
+                    && policy.allow_custom_plugin_sources
+            ),
+        );
+    }
+
+    Ok(Json(resp))
+}
+
+fn fallback_revoked_manifest(inst: &PluginInstallation) -> PluginManifest {
+    let name_en = inst
+        .manifest
+        .get("name")
+        .and_then(|v| v.as_str().or_else(|| v.get("en").and_then(Value::as_str)))
+        .unwrap_or(&inst.plugin_key)
+        .to_owned();
+    let name_zh = inst
+        .manifest
+        .get("displayNameZh")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            inst.manifest
+                .get("name")
+                .and_then(|v| v.get("zhCn").or_else(|| v.get("zh-CN")))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+    PluginManifest {
+        schema_version: 1,
+        key: inst.plugin_key.clone(),
+        version: inst.version.clone(),
+        name: PluginLocalizedText {
+            en: name_en,
+            zh_cn: name_zh,
+        },
+        description: PluginLocalizedText {
+            en: String::new(),
+            zh_cn: None,
+        },
+        components: vec![ComponentKind::Mcp],
+        icon_data_url: None,
+        personal_mode_only: false,
+        author: Some("Enterprise Hub".to_owned()),
+        connections: Vec::new(),
+        skills: Vec::new(),
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    }
 }
 
 fn plugin_source_for_key(key: &str) -> &'static str {
@@ -342,13 +562,42 @@ pub async fn get_plugin_management(
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let mut installations = repo.list_installations().await?;
-    // Stored manifests predate plugin-directory locale files; always serve the current
-    // built-in manifest so setup fields carry their latest translations.
+    let hub_cfg = state.config.plugin_hub_config();
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || hub_cfg.is_enterprise;
+    let ent_policy = if is_enterprise {
+        let mut eff_cfg = hub_cfg.clone();
+        eff_cfg.is_enterprise = true;
+        if let Some(ref eid) = auth.enterprise_id {
+            eff_cfg.enterprise_id = Some(eid.clone());
+        }
+        Some(
+            state
+                .enterprise
+                .plugin_policy
+                .get_effective_policy(&eff_cfg, &auth.user_id, false)
+                .await,
+        )
+    } else {
+        None
+    };
+    // Stored manifests predate plugin-directory locale files or Hub MCP config updates;
+    // always serve the freshest built-in or freshly synthesized enterprise MCP manifest.
     for inst in &mut installations {
         if let Some(current) = find_builtin_manifest(&inst.plugin_key)
             && let Ok(value) = serde_json::to_value(&current)
         {
             inst.manifest = value;
+            continue;
+        }
+        if let Some(ref policy) = ent_policy {
+            let norm = normalize_enterprise_plugin_key(&inst.plugin_key);
+            if let Some(item) = policy.allowed_plugins.get(&norm)
+                && matches!(item.source_origin.as_str(), "enterprise_mcp" | "online_mcp")
+                && let Ok(synth) = synthesize_enterprise_plugin_manifest(item)
+                && let Ok(value) = serde_json::to_value(&synth)
+            {
+                inst.manifest = value;
+            }
         }
     }
     let drafts = repo.list_drafts().await?;
@@ -461,45 +710,174 @@ pub async fn install_plugin(
     install_plugin_with_archive(state, auth, req, None).await
 }
 
-async fn install_plugin_with_archive(
+pub(crate) async fn install_plugin_with_archive(
     state: AppState,
     auth: AuthContext,
     req: InstallPluginRequest,
     incoming_archive: Option<Vec<u8>>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
-    let manifest = match (req.manifest, req.plugin_key) {
-        (Some(m), _) => m,
-        (None, Some(key)) => match find_builtin_manifest(&key) {
-            Some(m) => m,
+    let hub_cfg = state.config.plugin_hub_config();
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || hub_cfg.is_enterprise;
+
+    // Enterprise mode (Spec 014 M5): ignore client-supplied manifests for Hub-governed installs,
+    // always execute uncached real-time `install-check`, and dispatch builtin / hosted package /
+    // managed MCP through one unified Spec 010 installation path.
+    let mut enterprise_shared_headers: Option<BTreeMap<String, String>> = None;
+    let mut enterprise_auto_connect_mcp = false;
+    let mut enterprise_needs_personal_auth = false;
+    let mut enterprise_source_origin: Option<String> = None;
+    let mut enterprise_downloaded_archive: Option<Vec<u8>> = None;
+
+    let manifest = if is_enterprise {
+        let raw_key = req
+            .plugin_key
+            .as_deref()
+            .or_else(|| req.manifest.as_ref().map(|m| m.key.as_str()))
+            .map(normalize_enterprise_plugin_key)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "invalid_manifest",
+                    "pluginKey is required in enterprise mode",
+                )
+            })?;
+
+        let mut eff_cfg = hub_cfg.clone();
+        eff_cfg.is_enterprise = true;
+        if let Some(ref eid) = auth.enterprise_id {
+            eff_cfg.enterprise_id = Some(eid.clone());
+        }
+
+        let allowed_item = state
+            .enterprise
+            .plugin_policy
+            .install_check(&eff_cfg, &auth.user_id, &raw_key)
+            .await?;
+
+        let effective_item = match allowed_item {
+            Some(item) => Some(item),
             None => {
-                let existing_inst = repo.get_installation(&key).await?.ok_or_else(|| {
+                let pol = state
+                    .enterprise
+                    .plugin_policy
+                    .get_effective_policy(&eff_cfg, &auth.user_id, false)
+                    .await;
+                pol.allowed_plugins.get(&raw_key).cloned()
+            }
+        };
+
+        if let Some(item) = effective_item {
+            enterprise_source_origin = Some(item.source_origin.clone());
+            match item.source_origin.as_str() {
+                "enterprise_custom" | "online_package" => {
+                    let dl_path = item.package_download_path.as_deref().ok_or_else(|| {
+                        ApiError::bad_request(
+                            "plugin_package_invalid",
+                            "Hosted enterprise/online plugin missing packageDownloadPath",
+                        )
+                    })?;
+                    let expected_sha = item.package_sha256.as_deref().ok_or_else(|| {
+                        ApiError::bad_request(
+                            "plugin_package_invalid",
+                            "Hosted enterprise/online plugin missing packageSha256",
+                        )
+                    })?;
+                    let cache_root = state.config.asset_root.join("enterprise-plugins");
+                    let pkg = state
+                        .enterprise
+                        .plugin_policy
+                        .download_private_package(
+                            &eff_cfg,
+                            &auth.user_id,
+                            &raw_key,
+                            dl_path,
+                            expected_sha,
+                            &cache_root,
+                        )
+                        .await?;
+                    enterprise_downloaded_archive = Some(pkg.archive_bytes.clone());
+                    let mut parsed_manifest =
+                        serde_json::from_value::<PluginManifest>(pkg.manifest).or_else(|_| {
+                            import_plugin_zip(
+                                &pkg.archive_bytes,
+                                &std::collections::BTreeSet::new(),
+                            )
+                            .map(|imp| imp.manifest)
+                            .map_err(|e| ApiError::bad_request("invalid_manifest", e.to_string()))
+                        })?;
+                    // Spec 014 (R1 #4): Always align manifest key to the Hub-authorized `pluginKey`
+                    // so custom keys on Hub never get misclassified as `revokedByPolicy`.
+                    parsed_manifest.key = raw_key.clone();
+                    parsed_manifest
+                }
+                "enterprise_mcp" | "online_mcp" => {
+                    let synth = synthesize_enterprise_plugin_manifest(&item)?;
+                    if let Some(ref mcp) = item.mcp_config {
+                        let is_shared = mcp.credential_mode == "enterprise_shared";
+                        if is_shared && !mcp.shared_headers.is_empty() {
+                            enterprise_shared_headers = Some(mcp.shared_headers.clone());
+                        }
+                        if is_shared
+                            || mcp.auth.eq_ignore_ascii_case("none") && mcp.setup_fields.is_empty()
+                        {
+                            enterprise_auto_connect_mcp = true;
+                        } else {
+                            enterprise_needs_personal_auth = true;
+                        }
+                    }
+                    synth
+                }
+                _ => find_builtin_manifest(&raw_key).ok_or_else(|| {
                     ApiError::not_found(
                         "plugin_not_found",
-                        format!("Plugin '{key}' not found in built-in catalog or installations"),
+                        format!("Built-in plugin '{raw_key}' not found"),
                     )
-                })?;
-                serde_json::from_value::<PluginManifest>(existing_inst.manifest).map_err(|e| {
-                    ApiError::bad_request(
-                        "invalid_manifest",
-                        format!("Stored manifest for '{key}' is invalid: {e}"),
-                    )
-                })?
+                })?,
             }
-        },
-        (None, None) => {
-            return Err(ApiError::bad_request(
-                "invalid_manifest",
-                "Either pluginKey or manifest must be supplied",
-            ));
+        } else {
+            find_builtin_manifest(&raw_key).ok_or_else(|| {
+                ApiError::not_found("plugin_not_found", format!("Plugin '{raw_key}' not found"))
+            })?
         }
+    } else {
+        let m = match (req.manifest, req.plugin_key) {
+            (Some(m), _) => m,
+            (None, Some(key)) => {
+                match find_builtin_manifest(&key) {
+                    Some(m) => m,
+                    None => {
+                        let existing_inst = repo.get_installation(&key).await?.ok_or_else(|| {
+                        ApiError::not_found(
+                            "plugin_not_found",
+                            format!("Plugin '{key}' not found in built-in catalog or installations"),
+                        )
+                    })?;
+                        serde_json::from_value::<PluginManifest>(existing_inst.manifest).map_err(
+                            |e| {
+                                ApiError::bad_request(
+                                    "invalid_manifest",
+                                    format!("Stored manifest for '{key}' is invalid: {e}"),
+                                )
+                            },
+                        )?
+                    }
+                }
+            }
+            (None, None) => {
+                return Err(ApiError::bad_request(
+                    "invalid_manifest",
+                    "Either pluginKey or manifest must be supplied",
+                ));
+            }
+        };
+        state
+            .plugins
+            .check_policy(&auth, Some(&m.key), PluginPolicyAction::InstallPlugin)?;
+        m
     };
 
-    state.plugins.check_policy(
-        &auth,
-        Some(&manifest.key),
-        PluginPolicyAction::InstallPlugin,
-    )?;
+    let incoming_archive = enterprise_downloaded_archive.or(incoming_archive);
 
     let existing_envs = collect_existing_global_envs(&repo, Some(&manifest.key)).await?;
     validate_manifest(&manifest, &existing_envs)?;
@@ -531,6 +909,11 @@ async fn install_plugin_with_archive(
     // Preserve previous manifest in config if upgrading for rollback support
     let prev = repo.get_installation(&manifest.key).await?;
     let mut stored_manifest = manifest_val.clone();
+    if let Some(ref origin) = enterprise_source_origin
+        && let Some(obj) = stored_manifest.as_object_mut()
+    {
+        obj.insert("sourceOrigin".to_owned(), json!(origin));
+    }
     if let Some(p) = prev
         && let Some(obj) = stored_manifest.as_object_mut()
     {
@@ -633,7 +1016,7 @@ async fn install_plugin_with_archive(
                 },
             })
             .collect();
-        let visible = filter_bot_visible_tools(Some(conn_def), &discovered);
+        let mut visible = filter_bot_visible_tools(Some(conn_def), &discovered);
         let mut conn_config = json!({
             "ownerUserId": auth.user_id,
             "values": {},
@@ -641,17 +1024,66 @@ async fn install_plugin_with_archive(
             "runtime_generation": 1,
         });
         apply_manifest_transport_to_conn_config(&manifest.key, conn_def, &mut conn_config);
+
+        let mut initial_status = if enterprise_needs_personal_auth {
+            PluginConnectionStatus::NeedsAuth
+        } else {
+            PluginConnectionStatus::Disconnected
+        };
+        let mut last_error: Option<String> = None;
+
+        let secrets_val = if let Some(ref shared_hdrs) = enterprise_shared_headers {
+            json!({ "headers": shared_hdrs })
+        } else {
+            json!({})
+        };
+        let secrets_enc = if enterprise_shared_headers.is_some() {
+            let raw_bytes = serde_json::to_vec(&secrets_val).unwrap_or_default();
+            Some(encrypt_secret(&state.config.auth_secret, &raw_bytes)?)
+        } else {
+            None
+        };
+
+        // Spec 014 Req 4.6: For `enterprise_shared` or `auth = none` managed MCPs, auto-probe
+        // `initialize` + `tools/list` on install and enter `ready` immediately.
+        if enterprise_auto_connect_mcp && let Some(ref endpoint) = conn_def.endpoint {
+            let headers = crate::plugins::connections::build_http_mcp_headers_with_def(
+                Some(conn_def),
+                &conn_config,
+                &secrets_val,
+            );
+            let probe_res: Result<Vec<DiscoveredMcpTool>, botseat_core::CoreError> = async {
+                let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+                    .map_err(|e| e.to_core_error())?;
+                client.initialize().await.map_err(|e| e.to_core_error())?;
+                client.list_tools().await.map_err(|e| e.to_core_error())
+            }
+            .await;
+            match probe_res {
+                Ok(probed) => {
+                    visible = filter_bot_visible_tools(Some(conn_def), &probed);
+                    conn_config["tool_snapshot"] =
+                        serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+                    initial_status = PluginConnectionStatus::Ready;
+                }
+                Err(err) => {
+                    initial_status = PluginConnectionStatus::Error;
+                    last_error = Some(err.message().to_owned());
+                }
+            }
+        }
+
         let conn = PluginConnection {
             id: new_uuid_v7(),
             plugin_key: manifest.key.clone(),
             account_label: manifest.name.en.clone(),
-            status: PluginConnectionStatus::Disconnected,
+            status: initial_status,
             config: conn_config,
-            secrets_enc: None,
+            secrets_enc,
             device_link_state: None,
             poll_lease_owner: None,
             poll_lease_expires_at: None,
-            last_error: None,
+            last_error,
             created_at: now,
             updated_at: now,
         };
@@ -659,8 +1091,15 @@ async fn install_plugin_with_archive(
     } else if find_builtin_manifest(&manifest.key).is_none()
         && let Some(conn_def) = manifest.connections.first()
     {
-        // Spec 010.6 (P1-6): Refresh manifest-derived transport fields on existing connections
-        // during plugin upgrade while preserving account `values` and `secrets_enc`.
+        // Spec 010.6 (P1-6) + Spec 014: Refresh manifest-derived transport fields (and shared
+        // encrypted headers when rotated) on existing connections while preserving user `values`.
+        let rotated_secrets_enc = if let Some(ref shared_hdrs) = enterprise_shared_headers {
+            let raw_bytes =
+                serde_json::to_vec(&json!({ "headers": shared_hdrs })).unwrap_or_default();
+            Some(encrypt_secret(&state.config.auth_secret, &raw_bytes)?)
+        } else {
+            None
+        };
         for conn in existing_conns {
             let mut next_cfg = conn.config.clone();
             apply_manifest_transport_to_conn_config(&manifest.key, conn_def, &mut next_cfg);
@@ -675,7 +1114,7 @@ async fn install_plugin_with_archive(
                     conn.id,
                     conn.status,
                     &next_cfg,
-                    None,
+                    rotated_secrets_enc.as_deref(),
                     conn.last_error.as_deref(),
                 )
                 .await;
@@ -1755,6 +2194,7 @@ pub async fn import_custom_mcp(
                 auth: ConnectorAuth::None,
                 oauth: None,
                 endpoint: srv.url.clone(),
+                headers: Default::default(),
                 command: srv.command.clone(),
                 args: srv.args.clone(),
                 cwd: None,
