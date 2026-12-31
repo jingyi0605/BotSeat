@@ -124,6 +124,7 @@ const seatsFixture = {
     { memberId: "mem-alice", displayName: "Alice", projectRole: "PROJECT_ADMIN" },
     { memberId: "mem-bob", displayName: "Bob", projectRole: "PROJECT_MEMBER" },
     { memberId: "mem-guest", displayName: "Guest User", projectRole: "GUEST" },
+    { memberId: "mem-carol", displayName: "Carol", projectRole: "PROJECT_MEMBER" },
   ],
 };
 
@@ -279,10 +280,16 @@ describe("Spec 024.1 Task 3.1 — ProjectMembersSection", () => {
     const mySeatRow = await within(members).findByTestId("project-member-seat-seat-a");
     const otherSeatRow = within(members).getByTestId("project-member-seat-seat-b");
 
-    // Seat details: bot name, @handle, owner, status badge, online indicator, and parsed botAvatarRef / fallback letter
-    expect(mySeatRow).toHaveTextContent("Jarvis");
+    // Seat details: merged "<bot>-<owner>" title, @handle + owner role, status badge, online
+    // indicator, and parsed botAvatarRef / fallback letter
+    expect(within(mySeatRow).getByTestId("project-seat-title-seat-a")).toHaveTextContent(
+      /^Jarvis-Alice$/,
+    );
+    expect(within(otherSeatRow).getByTestId("project-seat-title-seat-b")).toHaveTextContent(
+      /^Friday-Bob$/,
+    );
     expect(mySeatRow).toHaveTextContent("@Jarvis-Alice");
-    expect(mySeatRow).toHaveTextContent("Alice");
+    expect(mySeatRow).toHaveTextContent(T("projectRole_PROJECT_ADMIN"));
     expect(mySeatRow).toHaveTextContent(T("projectSeatStatus_PENDING_AUTHORIZATION"));
     expect(within(mySeatRow).getByTestId("project-seat-online-dot-seat-a")).toHaveAttribute(
       "data-online",
@@ -301,10 +308,15 @@ describe("Spec 024.1 Task 3.1 — ProjectMembersSection", () => {
     expect(within(members).queryByTestId("project-member-seat-seat-removed")).toBeNull();
     expect(within(members).queryByTestId("project-member-human-mem-guest")).toBeNull();
 
-    // Non-guest humans show name + role
-    const humanAlice = within(members).getByTestId("project-member-human-mem-alice");
-    expect(humanAlice).toHaveTextContent("Alice");
-    expect(humanAlice).toHaveTextContent(T("projectRole_PROJECT_ADMIN"));
+    // Seat owners are merged into their bot row; only seatless non-guest humans render as people
+    expect(within(members).queryByTestId("project-member-human-mem-alice")).toBeNull();
+    expect(within(members).queryByTestId("project-member-human-mem-bob")).toBeNull();
+    const humanCarol = within(members).getByTestId("project-member-human-mem-carol");
+    expect(humanCarol).toHaveTextContent("Carol");
+    expect(humanCarol).toHaveTextContent(T("projectRole_PROJECT_MEMBER"));
+    // No separate "bots" / "participants" group headers
+    expect(within(members).queryByText(T("projectInspectorBotsGroup"))).toBeNull();
+    expect(within(members).queryByText(T("projectInspectorHumansGroup"))).toBeNull();
 
     // Pending seat shows Authorize button
     fireEvent.click(within(mySeatRow).getByTestId("project-member-authorize-seat-a"));
@@ -320,8 +332,8 @@ describe("Spec 024.1 Task 3.1 — ProjectMembersSection", () => {
     expect(textarea.value).toContain("@Friday-Bob");
 
     // Clicking a human inserts @name into the composer
-    fireEvent.click(within(members).getByTestId("project-member-human-mem-bob").querySelector("button")!);
-    expect(textarea.value).toContain("@Bob");
+    fireEvent.click(within(members).getByTestId("project-member-human-mem-carol").querySelector("button")!);
+    expect(textarea.value).toContain("@Carol");
   });
 });
 
