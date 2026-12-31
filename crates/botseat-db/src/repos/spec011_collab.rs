@@ -632,6 +632,19 @@ impl Spec011CollabRepo {
         channel_id: Uuid,
         limit: i64,
     ) -> Result<Vec<Value>, DbError> {
+        self.list_recent_project_channel_messages_in_range(channel_id, None, None, limit)
+            .await
+    }
+
+    /// Return the latest `limit` synced Hub `projectMessage` payloads whose `hubSequence` falls
+    /// within the contiguous synced range `[min_sequence, max_sequence]`, ordered ascending.
+    pub async fn list_recent_project_channel_messages_in_range(
+        &self,
+        channel_id: Uuid,
+        min_sequence: Option<i64>,
+        max_sequence: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Value>, DbError> {
         let mut rows = sqlx::query_scalar::<_, Value>(
             r#"
             SELECT metadata->'projectMessage'
@@ -640,12 +653,16 @@ impl Spec011CollabRepo {
               AND client_id_scope = $2
               AND metadata ? 'projectMessage'
               AND (metadata->>'hubSequence') ~ '^[0-9]+$'
+              AND ($3::bigint IS NULL OR (metadata->>'hubSequence')::bigint >= $3)
+              AND ($4::bigint IS NULL OR (metadata->>'hubSequence')::bigint <= $4)
             ORDER BY (metadata->>'hubSequence')::bigint DESC, id DESC
-            LIMIT $3
+            LIMIT $5
             "#,
         )
         .bind(channel_id)
         .bind(PROJECT_MSG_HUB_SCOPE)
+        .bind(min_sequence)
+        .bind(max_sequence)
         .bind(limit.clamp(1, 500))
         .fetch_all(&self.pool)
         .await?;

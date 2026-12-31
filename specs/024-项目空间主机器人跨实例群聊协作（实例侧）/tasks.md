@@ -165,7 +165,7 @@
 ### 阶段检查
 
 - [ ] 2.6 实例侧与桌面端阶段检查点（对应 Hub Spec 014 任务 4.6）
-  - 状态：IN_PROGRESS（已完成第一轮独立复核整改：补齐员工按项目只读用量代理与桌面端展示、修复项目群首次回填游标与向后翻页/增量追加避免超过 200 条丢消息、以事务级预标记 `clientRequestId` + 频道顾问锁消除主机器人回复转发与入站推送竞态重复行、兼容 `WORKSPACE_ADMIN` 项目管理员角色展示；本地 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`check-tool-contracts.mjs`、PG17 集成测试与桌面端 `typecheck`/`vitest`/`build` 已全部通过；`sync-preview.sh` 与远端数字员工容器热更新待父 Agent / 用户确认后执行）
+  - 状态：IN_PROGRESS（已完成第一轮及第二轮独立复核整改：第一轮补齐员工按项目只读用量代理与桌面端展示、修复项目群首次回填游标与向后翻页/增量追加、以事务级预标记 `clientRequestId` + 频道顾问锁消除回复转发竞态重复行、兼容 `WORKSPACE_ADMIN` 展示；第二轮修复 `ProjectChatView` 尾部刷新前向分页追平与卡片回看合并、`handle_inbound_project_event` 首次推送游标为 0 时省略 `afterSequence` 拉取尾部并多页前向补拉且区间限定缓存读取防止断层、将 4 个项目协作工具 `tool_contracts.json` 中 `projectId` 移出 `required`；本地 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`check-tool-contracts.mjs`、PG17 集成测试与桌面端 `typecheck`/`vitest` 已全部通过；`sync-preview.sh` 与远端数字员工容器热更新待父 Agent / 用户确认后执行）
   - 这一步到底做什么：跑全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、相关 PG17 与桌面端测试；执行 `sync-preview.sh` 同步到主目录 `local/preview`；主动询问用户是否热更新远端数字员工容器。
   - 做完你能看到什么：实例侧与桌面端达到双仓端到端验收条件。
   - 先依赖什么：2.1 ～ 2.5

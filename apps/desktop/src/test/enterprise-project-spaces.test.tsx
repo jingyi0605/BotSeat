@@ -613,6 +613,118 @@ describe("ProjectChatView", () => {
     expect(screen.getByTestId("project-msg-m-207")).toBeVisible();
     expect(screen.queryByTestId("project-load-earlier-btn")).toBeNull();
   });
+
+  it("refreshes tail forward from lastSeq without truncating #501-#505 when 500 messages are loaded, while updating recent card state", async () => {
+    const makeMsg = (seq: number, over: Record<string, unknown> = {}) => ({
+      messageId: `m-${seq}`,
+      projectId: "proj-alpha",
+      sequence: seq,
+      senderKind: "HUMAN",
+      senderMemberId: "mem-alice",
+      senderDisplay: "Alice",
+      messageType: "text",
+      content: `Message #${seq}`,
+      mentions: [],
+      createdAt: "2026-12-31T08:00:00Z",
+      ...over,
+    });
+
+    const serverMessages: Array<Record<string, unknown>> = Array.from({ length: 500 }, (_, i) => {
+      const seq = i + 1;
+      if (seq === 498) {
+        return makeMsg(seq, {
+          senderKind: "PRIMARY_BOT",
+          senderMemberId: "mem-bob",
+          senderSeatId: "seat-b",
+          senderDisplay: "Friday",
+          ownerDisplay: "Bob",
+          messageType: "delivery_card",
+          content: "Deliverable #498",
+          cardRef: { delegationId: "del-498", deliveryId: "dlv-498", deliveryVersion: 1 },
+          cardStatus: "delivered",
+          metadata: { title: "Deliverable 498", summary: "Ready" },
+        });
+      }
+      return makeMsg(seq);
+    });
+
+    const fake = fakeEnterpriseApi({
+      "GET /api/enterprise/projects/proj-alpha/seats": seatsFixture,
+      "GET /api/enterprise/projects/proj-alpha/messages": ({ path }: { path: string }) => {
+        const qs = path.includes("?") ? new URLSearchParams(path.split("?")[1]) : new URLSearchParams();
+        const afterRaw = qs.get("afterSequence");
+        const limit = Number(qs.get("limit") ?? 200);
+        const latestSequence = serverMessages.reduce(
+          (max, m) => Math.max(max, Number(m.sequence)),
+          0,
+        );
+        if (afterRaw === null) {
+          const tail = serverMessages.slice(-limit);
+          return {
+            projectId: "proj-alpha",
+            channelId: "hub-chan-1",
+            afterSequence: 0,
+            latestSequence,
+            messages: tail,
+          };
+        }
+        const after = Number(afterRaw);
+        const page = serverMessages.filter((m) => Number(m.sequence) > after).slice(0, limit);
+        return {
+          projectId: "proj-alpha",
+          channelId: "hub-chan-1",
+          afterSequence: after,
+          latestSequence,
+          messages: page,
+        };
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+
+    render(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject()}
+          client={client}
+          locale="en-US"
+          paused={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+
+    // Initial load fetches #301..#500; load earlier twice so all 500 messages (#1..#500) are loaded
+    expect(await screen.findByTestId("project-msg-m-500")).toBeVisible();
+    expect(screen.getByTestId("project-msg-m-301")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("project-load-earlier-btn"));
+    expect(await screen.findByTestId("project-msg-m-101")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("project-load-earlier-btn"));
+    expect(await screen.findByTestId("project-msg-m-1")).toBeVisible();
+    expect(screen.queryByTestId("project-load-earlier-btn")).toBeNull();
+
+    // Server receives #501..#505 and updates card #498 to verified_accepted
+    serverMessages[497] = {
+      ...serverMessages[497],
+      cardStatus: "verified_accepted",
+    };
+    for (let seq = 501; seq <= 505; seq += 1) {
+      serverMessages.push(makeMsg(seq));
+    }
+
+    // Click refresh button -> must catch up forward (#501..#505) AND refresh card #498
+    fireEvent.click(screen.getByRole("button", { name: T("refresh") }));
+
+    expect(await screen.findByTestId("project-msg-m-505")).toBeVisible();
+    for (let seq = 501; seq <= 505; seq += 1) {
+      expect(screen.getByTestId(`project-msg-m-${seq}`)).toBeVisible();
+    }
+    expect(screen.getByTestId("project-msg-m-1")).toBeVisible();
+    expect(screen.getByTestId("project-delivery-card-m-498")).toHaveTextContent(
+      T("status_verified_accepted"),
+    );
+  });
 });
 
 describe("ProjectSpacesCenter & ProjectPicker", () => {

@@ -116,6 +116,28 @@ fn project_tools_stay_tier3_enterprise_primary_only_and_guidance_is_static() {
         .expect("managed channels skill");
     assert!(channels_skill.content.contains("5 rounds"));
     assert!(channels_skill.content.contains("ListProjectSeats"));
+
+    // 5. All 4 project tools keep `projectId` optional in inputSchema (inferred in project turns)
+    let registry = ToolContractRegistry::global();
+    for tool in project_tools {
+        let contract = registry
+            .contract(tool)
+            .unwrap_or_else(|| panic!("missing contract for {tool}"));
+        assert!(
+            contract.input_schema["properties"]
+                .get("projectId")
+                .is_some(),
+            "{tool} must declare projectId in inputSchema.properties"
+        );
+        let req_list = contract
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array);
+        assert!(
+            req_list.is_none_or(|arr| !arr.iter().any(|v| v.as_str() == Some("projectId"))),
+            "{tool} must NOT list projectId in inputSchema.required"
+        );
+    }
 }
 
 type CapturedRequest = (String, BTreeMap<String, String>, Value);

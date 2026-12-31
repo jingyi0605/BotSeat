@@ -257,38 +257,83 @@ async fn resolve_my_seat_for_project(
     (None, None, None)
 }
 
-/// Pull missing messages from Hub `GET /api/v1/projects/{id}/messages?afterSequence={after_seq}`
-/// and persist them deduplicated into the local project channel.
-///
-/// Returns `Ok(highest_sequence_seen)` when Hub responded cleanly, or `Err(ApiError)` on Hub failure.
-#[allow(clippy::too_many_arguments)]
-async fn backfill_project_messages(
+const MAX_BACKFILL_PAGES: usize = 10;
+const META_SYNCED_TAIL_START_SEQ: &str = "syncedTailStartSequence";
+
+struct BackfillPage {
+    hub_channel_id: Option<String>,
+    after_sequence: Option<i64>,
+    latest_sequence: i64,
+    min_sequence: Option<i64>,
+    max_sequence: i64,
+    messages: Vec<Value>,
+    inserted_watched_message: bool,
+}
+
+async fn read_synced_tail_start(repo: &Spec011CollabRepo, channel_id: Uuid) -> Option<i64> {
+    repo.get_channel_metadata(channel_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|meta| meta.get(META_SYNCED_TAIL_START_SEQ).and_then(Value::as_i64))
+        .filter(|&seq| seq > 0)
+}
+
+async fn write_synced_tail_start(repo: &Spec011CollabRepo, channel_id: Uuid, seq: i64) {
+    if seq > 0 {
+        let _ = repo
+            .merge_channel_metadata(channel_id, &json!({ META_SYNCED_TAIL_START_SEQ: seq }))
+            .await;
+    }
+}
+
+async fn fetch_hub_project_messages_raw(
     state: &AppState,
-    repo: &Spec011CollabRepo,
     member_id: &str,
     user_bearer: Option<&str>,
     project_id: &str,
-    hub_channel_id: &str,
-    local_channel_id: Uuid,
-    after_sequence: i64,
+    after_sequence: Option<i64>,
     limit: Option<i64>,
-    primary_bot_id: Option<Uuid>,
-) -> ApiResult<(i64, Vec<Value>)> {
-    let mut path = format!(
-        "{}?afterSequence={}",
-        hub_paths::project_messages(project_id),
-        after_sequence.max(0)
-    );
+) -> ApiResult<Value> {
+    let mut path = hub_paths::project_messages(project_id);
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(after) = after_sequence {
+        query_parts.push(format!("afterSequence={}", after.max(0)));
+    }
     if let Some(lim) = limit {
-        path.push_str(&format!("&limit={}", lim.clamp(1, 500)));
+        query_parts.push(format!("limit={}", lim.clamp(1, 500)));
+    }
+    if !query_parts.is_empty() {
+        path.push('?');
+        path.push_str(&query_parts.join("&"));
     }
 
-    let resp = state
+    state
         .enterprise
         .hub_client
         .get_project_json(&state.config, member_id, user_bearer, &path)
-        .await?;
+        .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn persist_hub_project_messages_page(
+    state: &AppState,
+    repo: &Spec011CollabRepo,
+    project_id: &str,
+    hub_channel_id: &str,
+    local_channel_id: Uuid,
+    primary_bot_id: Option<Uuid>,
+    resp: Value,
+    watch_hub_msg_id: Option<&str>,
+) -> ApiResult<BackfillPage> {
+    let resp_channel_id = resp
+        .get("channelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let effective_hub_channel_id = resp_channel_id.as_deref().unwrap_or(hub_channel_id);
+    let after_sequence = resp.get("afterSequence").and_then(Value::as_i64);
     let messages = resp
         .get("messages")
         .and_then(Value::as_array)
@@ -296,7 +341,10 @@ async fn backfill_project_messages(
         .unwrap_or_default();
 
     let my_inst = state.config.instance_id.as_deref();
-    let mut max_seq = after_sequence;
+    let mut min_seq: Option<i64> = None;
+    let mut max_seq: i64 = 0;
+    let mut inserted_watched_message = false;
+
     for msg in &messages {
         let Some(hub_msg_id) = msg
             .get("messageId")
@@ -325,9 +373,14 @@ async fn backfill_project_messages(
             my_inst,
             primary_bot_id,
         );
-        let meta =
-            build_local_message_metadata(project_id, hub_channel_id, hub_msg_id, seq, msg.clone());
-        let _ = repo
+        let meta = build_local_message_metadata(
+            project_id,
+            effective_hub_channel_id,
+            hub_msg_id,
+            seq,
+            msg.clone(),
+        );
+        let (_, was_inserted) = repo
             .upsert_project_channel_message(
                 local_channel_id,
                 hub_msg_id,
@@ -338,12 +391,69 @@ async fn backfill_project_messages(
                 &meta,
             )
             .await?;
-        if seq > max_seq {
-            max_seq = seq;
+        if was_inserted && watch_hub_msg_id == Some(hub_msg_id) {
+            inserted_watched_message = true;
+        }
+        if seq > 0 {
+            min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
+            if seq > max_seq {
+                max_seq = seq;
+            }
         }
     }
 
-    Ok((max_seq, messages))
+    let latest_sequence = resp
+        .get("latestSequence")
+        .and_then(Value::as_i64)
+        .unwrap_or(max_seq);
+
+    Ok(BackfillPage {
+        hub_channel_id: resp_channel_id,
+        after_sequence,
+        latest_sequence,
+        min_sequence: min_seq,
+        max_sequence: max_seq,
+        messages,
+        inserted_watched_message,
+    })
+}
+
+/// Pull messages from Hub `GET /api/v1/projects/{id}/messages` (omitting `afterSequence` when
+/// `None` so Hub returns the latest contiguous tail) and persist them deduplicated locally.
+#[allow(clippy::too_many_arguments)]
+async fn backfill_project_messages(
+    state: &AppState,
+    repo: &Spec011CollabRepo,
+    member_id: &str,
+    user_bearer: Option<&str>,
+    project_id: &str,
+    hub_channel_id: &str,
+    local_channel_id: Uuid,
+    after_sequence: Option<i64>,
+    limit: Option<i64>,
+    primary_bot_id: Option<Uuid>,
+    watch_hub_msg_id: Option<&str>,
+) -> ApiResult<BackfillPage> {
+    let resp = fetch_hub_project_messages_raw(
+        state,
+        member_id,
+        user_bearer,
+        project_id,
+        after_sequence,
+        limit,
+    )
+    .await?;
+    persist_hub_project_messages_page(
+        state,
+        repo,
+        project_id,
+        hub_channel_id,
+        local_channel_id,
+        primary_bot_id,
+        resp,
+        watch_hub_msg_id,
+    )
+    .await
 }
 
 fn mentions_contain_seat(mentions: &[Value], my_seat_id: &str) -> bool {
@@ -488,43 +598,193 @@ pub async fn handle_inbound_project_event(
                 )
                 .await?;
 
-            // Gap detection & backfill via `GET /api/v1/projects/{id}/messages?afterSequence=`
-            let has_gap = (binding.last_synced_sequence > 0
-                && sequence > binding.last_synced_sequence + 1)
-                || (binding.last_synced_sequence == 0 && sequence > 1);
+            // Gap detection & backfill:
+            // - When cursor == 0 and sequence > 1 (push-before-first-open), omit `afterSequence`
+            //   so Hub returns the latest contiguous tail instead of #1..#200.
+            // - When cursor > 0 and the gap spans multiple pages, page forward until caught up
+            //   (falling back to a tail pull if the gap exceeds `MAX_BACKFILL_PAGES`).
+            // Never advance `last_synced_sequence` across an unfilled hole.
+            let synced_cursor = binding.last_synced_sequence.max(binding.after_sequence);
+            let has_gap = (synced_cursor > 0 && sequence > synced_cursor + 1)
+                || (synced_cursor == 0 && sequence > 1);
             let mut gap_resolved = !has_gap;
-            let mut highest_contiguous = binding.last_synced_sequence;
+            let mut highest_contiguous = synced_cursor;
+            let mut inserted_by_backfill = false;
+            let mut new_tail_start: Option<i64> = None;
+
             if has_gap {
-                match backfill_project_messages(
-                    state,
-                    &repo,
-                    primary_owner_id,
-                    None,
-                    &project_id,
-                    &hub_channel_id,
-                    binding.channel_id,
-                    binding.last_synced_sequence,
-                    None,
-                    primary_bot_id,
-                )
-                .await
-                {
-                    Ok((pulled_max, _)) => {
-                        if pulled_max > highest_contiguous {
-                            highest_contiguous = pulled_max;
+                if synced_cursor == 0 {
+                    match backfill_project_messages(
+                        state,
+                        &repo,
+                        primary_owner_id,
+                        None,
+                        &project_id,
+                        &hub_channel_id,
+                        binding.channel_id,
+                        None,
+                        None,
+                        primary_bot_id,
+                        Some(hub_message_id),
+                    )
+                    .await
+                    {
+                        Ok(page) => {
+                            inserted_by_backfill |= page.inserted_watched_message;
+                            if let Some(min_s) = page.min_sequence {
+                                new_tail_start = Some(min_s);
+                            }
+                            if page.max_sequence > highest_contiguous {
+                                highest_contiguous = page.max_sequence;
+                            }
+                            // If Hub's tail ended slightly before `sequence - 1`, page forward.
+                            let mut pages_used = 1usize;
+                            while highest_contiguous > 0
+                                && highest_contiguous < sequence - 1
+                                && pages_used < MAX_BACKFILL_PAGES
+                            {
+                                pages_used += 1;
+                                match backfill_project_messages(
+                                    state,
+                                    &repo,
+                                    primary_owner_id,
+                                    None,
+                                    &project_id,
+                                    &hub_channel_id,
+                                    binding.channel_id,
+                                    Some(highest_contiguous),
+                                    None,
+                                    primary_bot_id,
+                                    Some(hub_message_id),
+                                )
+                                .await
+                                {
+                                    Ok(next_page) => {
+                                        inserted_by_backfill |= next_page.inserted_watched_message;
+                                        if next_page.messages.is_empty()
+                                            || next_page.max_sequence <= highest_contiguous
+                                        {
+                                            break;
+                                        }
+                                        highest_contiguous = next_page.max_sequence;
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            project_id = %project_id,
+                                            after_sequence = highest_contiguous,
+                                            incoming_sequence = sequence,
+                                            error = ?err,
+                                            "Project message forward catch-up after initial tail backfill failed"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            if highest_contiguous >= sequence - 1 {
+                                gap_resolved = true;
+                            }
                         }
-                        if highest_contiguous >= sequence - 1 {
-                            gap_resolved = true;
+                        Err(err) => {
+                            warn!(
+                                project_id = %project_id,
+                                incoming_sequence = sequence,
+                                error = ?err,
+                                "Initial tail backfill failed for pushed project message; preserving cursor at 0"
+                            );
                         }
                     }
-                    Err(err) => {
-                        warn!(
-                            project_id = %project_id,
-                            after_sequence = binding.last_synced_sequence,
-                            incoming_sequence = sequence,
-                            error = ?err,
-                            "Project message gap backfill failed; preserving cursor for retry"
-                        );
+                } else {
+                    let mut forward_failed = false;
+                    let mut pages_used = 0usize;
+                    while highest_contiguous < sequence - 1 && pages_used < MAX_BACKFILL_PAGES {
+                        pages_used += 1;
+                        match backfill_project_messages(
+                            state,
+                            &repo,
+                            primary_owner_id,
+                            None,
+                            &project_id,
+                            &hub_channel_id,
+                            binding.channel_id,
+                            Some(highest_contiguous),
+                            None,
+                            primary_bot_id,
+                            Some(hub_message_id),
+                        )
+                        .await
+                        {
+                            Ok(page) => {
+                                inserted_by_backfill |= page.inserted_watched_message;
+                                if page.messages.is_empty()
+                                    || page.max_sequence <= highest_contiguous
+                                {
+                                    break;
+                                }
+                                highest_contiguous = page.max_sequence;
+                                if highest_contiguous >= sequence - 1 {
+                                    gap_resolved = true;
+                                    break;
+                                }
+                                if page.latest_sequence > 0
+                                    && highest_contiguous >= page.latest_sequence
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                forward_failed = true;
+                                warn!(
+                                    project_id = %project_id,
+                                    after_sequence = highest_contiguous,
+                                    incoming_sequence = sequence,
+                                    error = ?err,
+                                    "Project message gap backfill failed; preserving cursor for retry"
+                                );
+                                break;
+                            }
+                        }
+                    }
+
+                    if !gap_resolved && !forward_failed && pages_used >= MAX_BACKFILL_PAGES {
+                        match backfill_project_messages(
+                            state,
+                            &repo,
+                            primary_owner_id,
+                            None,
+                            &project_id,
+                            &hub_channel_id,
+                            binding.channel_id,
+                            None,
+                            None,
+                            primary_bot_id,
+                            Some(hub_message_id),
+                        )
+                        .await
+                        {
+                            Ok(tail) => {
+                                inserted_by_backfill |= tail.inserted_watched_message;
+                                if let Some(min_s) = tail.min_sequence
+                                    && min_s > highest_contiguous + 1
+                                {
+                                    new_tail_start = Some(min_s);
+                                }
+                                if tail.max_sequence > highest_contiguous {
+                                    highest_contiguous = tail.max_sequence;
+                                }
+                                if highest_contiguous >= sequence - 1 {
+                                    gap_resolved = true;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    project_id = %project_id,
+                                    after_sequence = highest_contiguous,
+                                    incoming_sequence = sequence,
+                                    error = ?err,
+                                    "Tail fallback backfill failed after large gap; preserving cursor"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -544,7 +804,7 @@ pub async fn handle_inbound_project_event(
                 sequence,
                 item.payload.clone(),
             );
-            let (local_msg_id, was_inserted) = repo
+            let (local_msg_id, was_inserted_direct) = repo
                 .upsert_project_channel_message(
                     binding.channel_id,
                     hub_message_id,
@@ -555,11 +815,18 @@ pub async fn handle_inbound_project_event(
                     &msg_meta,
                 )
                 .await?;
+            let was_inserted = was_inserted_direct || inserted_by_backfill;
 
+            if synced_cursor == 0 && sequence == 1 && new_tail_start.is_none() {
+                new_tail_start = Some(1);
+            }
+            if let Some(tail_start) = new_tail_start {
+                write_synced_tail_start(&repo, binding.channel_id, tail_start).await;
+            }
             if gap_resolved && sequence > highest_contiguous {
                 highest_contiguous = sequence;
             }
-            if highest_contiguous > binding.last_synced_sequence {
+            if highest_contiguous > synced_cursor {
                 let _ = repo
                     .advance_channel_sync_cursor(binding.id, highest_contiguous)
                     .await?;
@@ -1205,142 +1472,256 @@ pub async fn get_project_messages(
         .as_ref()
         .map_or(0, |b| b.last_synced_sequence.max(b.after_sequence));
 
-    // When the caller omitted `afterSequence` and the local binding has never synced (cursor 0),
-    // call Hub WITHOUT `afterSequence` so Hub returns the latest `history_backfill_limit` messages.
-    let hub_after_seq = match q.after_sequence {
-        Some(seq) => Some(seq.max(0)),
-        None if synced_cursor > 0 => Some(synced_cursor),
-        None => None,
-    };
-
-    let mut path = hub_paths::project_messages(&project_id);
-    let mut query_parts: Vec<String> = Vec::new();
-    if let Some(after) = hub_after_seq {
-        query_parts.push(format!("afterSequence={after}"));
-    }
-    if let Some(lim) = q.limit {
-        query_parts.push(format!("limit={}", lim.clamp(1, 500)));
-    }
-    if !query_parts.is_empty() {
-        path.push('?');
-        path.push_str(&query_parts.join("&"));
-    }
-
-    let resp = state
-        .enterprise
-        .hub_client
-        .get_project_json(&state.config, &auth.user_id, user_bearer.as_deref(), &path)
-        .await?;
-
-    let hub_channel_id = resp
-        .get("channelId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| existing_binding.as_ref().map(|b| b.hub_channel_id.clone()))
-        .unwrap_or_else(|| format!("project:{project_id}"));
-
-    let binding = repo
-        .ensure_project_channel_binding(
-            &ent_id,
-            &hub_channel_id,
+    // Case 1: Explicit `afterSequence` (incremental refresh, look-back refresh, or "load earlier").
+    // Forward directly to Hub; only advance the sync cursor when the requested window overlaps
+    // or continues from the current contiguous cursor.
+    if let Some(raw_after) = q.after_sequence {
+        let req_after = raw_after.max(0);
+        let resp = fetch_hub_project_messages_raw(
+            &state,
+            &auth.user_id,
+            user_bearer.as_deref(),
             &project_id,
-            "",
-            "member",
-            &json!({ "channelKind": "project" }),
+            Some(req_after),
+            q.limit,
+        )
+        .await?;
+        let hub_channel_id = resp
+            .get("channelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| existing_binding.as_ref().map(|b| b.hub_channel_id.clone()))
+            .unwrap_or_else(|| format!("project:{project_id}"));
+        let binding = repo
+            .ensure_project_channel_binding(
+                &ent_id,
+                &hub_channel_id,
+                &project_id,
+                "",
+                "member",
+                &json!({ "channelKind": "project" }),
+                primary_bot_id,
+                None,
+            )
+            .await?;
+        let page = persist_hub_project_messages_page(
+            &state,
+            &repo,
+            &project_id,
+            &hub_channel_id,
+            binding.channel_id,
             primary_bot_id,
+            resp,
             None,
         )
         .await?;
 
-    let messages = resp
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        let binding_cursor = binding.last_synced_sequence.max(binding.after_sequence);
+        if req_after <= binding_cursor && page.max_sequence > binding_cursor {
+            let _ = repo
+                .advance_channel_sync_cursor(binding.id, page.max_sequence)
+                .await?;
+        }
+        if let Some(min_s) = page.min_sequence {
+            if let Some(existing_tail_start) =
+                read_synced_tail_start(&repo, binding.channel_id).await
+            {
+                if min_s < existing_tail_start && page.max_sequence >= existing_tail_start - 1 {
+                    write_synced_tail_start(&repo, binding.channel_id, min_s).await;
+                }
+            } else if req_after == 0 && binding_cursor == 0 {
+                write_synced_tail_start(&repo, binding.channel_id, min_s).await;
+            }
+        }
 
-    let my_inst = state.config.instance_id.as_deref();
-    let mut max_seq = binding.last_synced_sequence;
-    for msg in &messages {
-        let Some(hub_msg_id) = msg
-            .get("messageId")
+        return Ok(Json(json!({
+            "projectId": project_id,
+            "channelId": hub_channel_id,
+            "localChannelId": binding.channel_id,
+            "afterSequence": page.after_sequence.unwrap_or(req_after),
+            "latestSequence": page.latest_sequence,
+            "messages": page.messages,
+        })));
+    }
+
+    // Case 2: Omitted `afterSequence` on an unsynced binding (cursor == 0).
+    // Call Hub WITHOUT `afterSequence` so Hub returns its latest contiguous tail.
+    if synced_cursor == 0 {
+        let resp = fetch_hub_project_messages_raw(
+            &state,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            &project_id,
+            None,
+            q.limit,
+        )
+        .await?;
+        let hub_channel_id = resp
+            .get("channelId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let seq = msg.get("sequence").and_then(Value::as_i64).unwrap_or(0);
-        let sender_kind = msg
-            .get("senderKind")
-            .and_then(Value::as_str)
-            .unwrap_or("HUMAN");
-        let sender_inst = msg.get("senderInstanceId").and_then(Value::as_str);
-        let sender_bot = msg.get("senderBotId").and_then(Value::as_str);
-        let client_req_id = msg.get("clientRequestId").and_then(Value::as_str);
-        let content = msg
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let (local_sk, local_bot) = local_sender_for_project_message(
-            sender_kind,
-            sender_inst,
-            sender_bot,
-            my_inst,
-            primary_bot_id,
-        );
-        let meta = build_local_message_metadata(
-            &project_id,
-            &hub_channel_id,
-            hub_msg_id,
-            seq,
-            msg.clone(),
-        );
-        let _ = repo
-            .upsert_project_channel_message(
-                binding.channel_id,
-                hub_msg_id,
-                client_req_id,
-                local_sk,
-                local_bot,
-                content,
-                &meta,
+            .map(str::to_owned)
+            .or_else(|| existing_binding.as_ref().map(|b| b.hub_channel_id.clone()))
+            .unwrap_or_else(|| format!("project:{project_id}"));
+        let binding = repo
+            .ensure_project_channel_binding(
+                &ent_id,
+                &hub_channel_id,
+                &project_id,
+                "",
+                "member",
+                &json!({ "channelKind": "project" }),
+                primary_bot_id,
+                None,
             )
             .await?;
-        if seq > max_seq {
-            max_seq = seq;
+        let page = persist_hub_project_messages_page(
+            &state,
+            &repo,
+            &project_id,
+            &hub_channel_id,
+            binding.channel_id,
+            primary_bot_id,
+            resp,
+            None,
+        )
+        .await?;
+
+        if let Some(min_s) = page.min_sequence {
+            write_synced_tail_start(&repo, binding.channel_id, min_s).await;
+        }
+        let binding_cursor = binding.last_synced_sequence.max(binding.after_sequence);
+        if page.max_sequence > binding_cursor {
+            let _ = repo
+                .advance_channel_sync_cursor(binding.id, page.max_sequence)
+                .await?;
+        }
+
+        return Ok(Json(json!({
+            "projectId": project_id,
+            "channelId": hub_channel_id,
+            "localChannelId": binding.channel_id,
+            "afterSequence": page.after_sequence.unwrap_or(0),
+            "latestSequence": page.latest_sequence,
+            "messages": page.messages,
+        })));
+    }
+
+    // Case 3: Omitted `afterSequence` on an already-synced binding (re-open or first open after
+    // inbound push). Page forward from `synced_cursor` until caught up to Hub's `latestSequence`
+    // (falling back to a tail pull on very large offline gaps), then return a contiguous local
+    // tail bounded to `[syncedTailStartSequence, cursor]` so no hole can ever appear.
+    let binding = existing_binding.expect("synced_cursor > 0 requires existing_binding");
+    let mut hub_channel_id = binding.hub_channel_id.clone();
+    let mut cursor = synced_cursor;
+    let mut latest_sequence = synced_cursor;
+    let mut last_after_seq = synced_cursor;
+    let mut last_page_messages = Vec::new();
+    let mut fell_back_to_tail = false;
+
+    for _ in 0..MAX_BACKFILL_PAGES {
+        let prev_cursor = cursor;
+        let page = backfill_project_messages(
+            &state,
+            &repo,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            &project_id,
+            &hub_channel_id,
+            binding.channel_id,
+            Some(cursor),
+            q.limit,
+            primary_bot_id,
+            None,
+        )
+        .await?;
+        if let Some(cid) = page.hub_channel_id {
+            hub_channel_id = cid;
+        }
+        if let Some(after) = page.after_sequence {
+            last_after_seq = after;
+        }
+        if page.latest_sequence > latest_sequence {
+            latest_sequence = page.latest_sequence;
+        }
+        if page.max_sequence > cursor {
+            cursor = page.max_sequence;
+        }
+        last_page_messages = page.messages;
+        if last_page_messages.is_empty() || cursor <= prev_cursor {
+            break;
+        }
+        if page.latest_sequence > 0 && cursor >= page.latest_sequence {
+            break;
         }
     }
 
-    if max_seq > binding.last_synced_sequence {
-        let _ = repo
-            .advance_channel_sync_cursor(binding.id, max_seq)
-            .await?;
+    if latest_sequence > cursor {
+        let tail = backfill_project_messages(
+            &state,
+            &repo,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            &project_id,
+            &hub_channel_id,
+            binding.channel_id,
+            None,
+            q.limit,
+            primary_bot_id,
+            None,
+        )
+        .await?;
+        if let Some(cid) = tail.hub_channel_id {
+            hub_channel_id = cid;
+        }
+        if let Some(min_s) = tail.min_sequence
+            && min_s > cursor + 1
+        {
+            write_synced_tail_start(&repo, binding.channel_id, min_s).await;
+        }
+        if tail.max_sequence > cursor {
+            cursor = tail.max_sequence;
+        }
+        if tail.latest_sequence > latest_sequence {
+            latest_sequence = tail.latest_sequence;
+        }
+        last_after_seq = tail.after_sequence.unwrap_or(0);
+        last_page_messages = tail.messages;
+        fell_back_to_tail = true;
     }
 
-    // When the caller omitted `afterSequence` on an already-synced binding (e.g. re-opening
-    // ProjectChatView after SSE pushed messages), return the recent synced history from local DB
-    // after pulling any tail updates from Hub above.
-    let response_messages = if q.after_sequence.is_none() && synced_cursor > 0 {
+    if cursor > synced_cursor {
+        let _ = repo.advance_channel_sync_cursor(binding.id, cursor).await?;
+    }
+
+    let response_messages = if fell_back_to_tail {
+        last_page_messages
+    } else {
+        let tail_start = read_synced_tail_start(&repo, binding.channel_id).await;
         let local_recent = repo
-            .list_recent_project_channel_messages(binding.channel_id, q.limit.unwrap_or(200))
+            .list_recent_project_channel_messages_in_range(
+                binding.channel_id,
+                tail_start,
+                Some(cursor),
+                q.limit.unwrap_or(200),
+            )
             .await?;
         if local_recent.is_empty() {
-            messages
+            last_page_messages
         } else {
             local_recent
         }
-    } else {
-        messages
     };
 
     Ok(Json(json!({
         "projectId": project_id,
         "channelId": hub_channel_id,
         "localChannelId": binding.channel_id,
-        "afterSequence": resp.get("afterSequence").cloned().unwrap_or_else(|| json!(hub_after_seq.unwrap_or(0))),
-        "latestSequence": resp.get("latestSequence").cloned().unwrap_or_else(|| json!(max_seq)),
+        "afterSequence": last_after_seq,
+        "latestSequence": latest_sequence,
         "messages": response_messages,
     })))
 }

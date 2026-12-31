@@ -134,7 +134,6 @@
         },
         "required": [
           "instructions",
-          "projectId",
           "title"
         ],
         "type": "object"
@@ -1790,9 +1789,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId"
-        ],
         "type": "object"
       },
       "name": "ListProjectSeats"
@@ -2629,8 +2625,7 @@
         },
         "required": [
           "decision",
-          "deliveryId",
-          "projectId"
+          "deliveryId"
         ],
         "type": "object"
       },
@@ -3131,7 +3126,6 @@
         },
         "required": [
           "delegationId",
-          "projectId",
           "summary"
         ],
         "type": "object"

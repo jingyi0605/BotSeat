@@ -554,6 +554,8 @@ function DecisionRequestCardBlock({
 }
 
 const MESSAGE_PAGE_SIZE = 200;
+const CARD_REFRESH_LOOKBACK = 50;
+const MAX_CATCHUP_PAGES = 25;
 
 function mergeProjectMessages(
   existing: ProjectMessageView[],
@@ -608,6 +610,32 @@ export function ProjectChatView({
   const earliestLoadedSeqRef = useRef<number | null>(null);
   const lastHandledRefreshSeqRef = useRef(refreshSeq);
 
+  const catchUpForward = useCallback(
+    async (startAfter: number, gen: number) => {
+      let cursor = startAfter;
+      let localChannelId: string | null = null;
+      const collected: ProjectMessageView[] = [];
+      for (let page = 0; page < MAX_CATCHUP_PAGES; page += 1) {
+        const res = await client.listProjectMessages(project.projectId, {
+          afterSequence: cursor,
+          limit: MESSAGE_PAGE_SIZE,
+        });
+        if (loadGen.current !== gen) return null;
+        if (res.localChannelId) localChannelId = res.localChannelId;
+        const batch = res.messages;
+        if (batch.length === 0) break;
+        collected.push(...batch);
+        const batchMax = batch.reduce((max, m) => Math.max(max, m.sequence), cursor);
+        if (batchMax <= cursor) break;
+        cursor = batchMax;
+        if (res.latestSequence > 0 && cursor >= res.latestSequence) break;
+        if (batch.length < MESSAGE_PAGE_SIZE && res.latestSequence <= cursor) break;
+      }
+      return { messages: collected, localChannelId };
+    },
+    [client, project.projectId],
+  );
+
   const loadData = useCallback(
     async (opts?: { silent?: boolean; mode?: "initial" | "incremental" | "refresh_tail" }) => {
       const gen = ++loadGen.current;
@@ -615,18 +643,51 @@ export function ProjectChatView({
       if (!opts?.silent) setLoading(true);
       try {
         const lastSeq = lastLoadedSeqRef.current;
-        const msgOpts =
-          mode === "incremental" && lastSeq > 0
-            ? { afterSequence: lastSeq, limit: MESSAGE_PAGE_SIZE }
-            : mode === "refresh_tail" && lastSeq > 0
-              ? { afterSequence: Math.max(0, lastSeq - MESSAGE_PAGE_SIZE), limit: MESSAGE_PAGE_SIZE }
-              : { limit: MESSAGE_PAGE_SIZE };
-        const [msgRes, seatRes] = await Promise.all([
-          client.listProjectMessages(project.projectId, msgOpts),
-          client.listProjectSeats(project.projectId),
-        ]);
-        if (loadGen.current !== gen) return;
-        const incoming = msgRes.messages;
+        let incoming: ProjectMessageView[];
+        let localChannelId: string | null = null;
+        let seatRes;
+
+        if (mode === "refresh_tail" && lastSeq > 0) {
+          // 1. Catch up forward from `lastSeq` first so newer messages are never truncated.
+          const [forwardRes, seatsData] = await Promise.all([
+            catchUpForward(lastSeq, gen),
+            client.listProjectSeats(project.projectId),
+          ]);
+          if (loadGen.current !== gen || !forwardRes) return;
+          seatRes = seatsData;
+          localChannelId = forwardRes.localChannelId;
+
+          // 2. Refresh recent card statuses with a bounded look-back window merged by messageId.
+          const lookbackAfter = Math.max(0, lastSeq - CARD_REFRESH_LOOKBACK);
+          const lookbackRes = await client.listProjectMessages(project.projectId, {
+            afterSequence: lookbackAfter,
+            limit: CARD_REFRESH_LOOKBACK,
+          });
+          if (loadGen.current !== gen) return;
+          if (!localChannelId && lookbackRes.localChannelId) {
+            localChannelId = lookbackRes.localChannelId;
+          }
+          incoming = [...lookbackRes.messages, ...forwardRes.messages];
+        } else if (mode === "incremental" && lastSeq > 0) {
+          const [forwardRes, seatsData] = await Promise.all([
+            catchUpForward(lastSeq, gen),
+            client.listProjectSeats(project.projectId),
+          ]);
+          if (loadGen.current !== gen || !forwardRes) return;
+          seatRes = seatsData;
+          localChannelId = forwardRes.localChannelId;
+          incoming = forwardRes.messages;
+        } else {
+          const [msgRes, seatsData] = await Promise.all([
+            client.listProjectMessages(project.projectId, { limit: MESSAGE_PAGE_SIZE }),
+            client.listProjectSeats(project.projectId),
+          ]);
+          if (loadGen.current !== gen) return;
+          seatRes = seatsData;
+          localChannelId = msgRes.localChannelId;
+          incoming = msgRes.messages;
+        }
+
         if (mode === "initial") {
           const sorted = mergeProjectMessages([], incoming);
           setMessages(sorted);
@@ -650,7 +711,7 @@ export function ProjectChatView({
         setSeats(seatRes.seats);
         setParticipants(seatRes.participants);
         setError(null);
-        const localCid = msgRes.localChannelId ?? project.localChannelId;
+        const localCid = localChannelId ?? project.localChannelId;
         if (localCid) onMarkRead?.(localCid);
       } catch (err) {
         if (loadGen.current === gen) setError(err);
@@ -658,7 +719,7 @@ export function ProjectChatView({
         if (loadGen.current === gen) setLoading(false);
       }
     },
-    [client, project.projectId, project.localChannelId, onMarkRead],
+    [catchUpForward, client, project.projectId, project.localChannelId, onMarkRead],
   );
 
   const loadEarlierMessages = useCallback(async () => {

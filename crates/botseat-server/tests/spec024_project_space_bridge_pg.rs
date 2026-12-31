@@ -58,10 +58,20 @@ struct RelayRaceGate {
     fixed_sequence: i64,
 }
 
+struct PaginatedHubMessages {
+    messages: Vec<Value>,
+    history_backfill_limit: usize,
+    default_page_limit: usize,
+}
+
 #[derive(Default)]
 struct MockHubState {
     requests: Mutex<Vec<RecordedHubRequest>>,
     backfill_messages: Mutex<Vec<Value>>,
+    /// Optional realistic Hub pagination store (keyed by projectId):
+    /// with `afterSequence` returns `sequence > after ORDER BY sequence ASC LIMIT limit`;
+    /// without `afterSequence` returns the tail of length `limit.unwrap_or(history_backfill_limit)`.
+    paginated_messages: Mutex<BTreeMap<String, PaginatedHubMessages>>,
     seats_response: Mutex<Vec<Value>>,
     participants_response: Mutex<Vec<Value>>,
     project_token_usage: Mutex<Option<Value>>,
@@ -198,6 +208,67 @@ async fn mock_hub_handler(
     }
 
     if method == Method::GET && path.ends_with("/messages") {
+        let project_id = path
+            .strip_prefix("/api/v1/projects/")
+            .and_then(|rest| rest.strip_suffix("/messages"))
+            .unwrap_or("proj-1")
+            .to_owned();
+        if let Some(paged) = state
+            .paginated_messages
+            .lock()
+            .unwrap()
+            .get(&project_id)
+            .map(|p| {
+                (
+                    p.messages.clone(),
+                    p.history_backfill_limit,
+                    p.default_page_limit,
+                )
+            })
+        {
+            let (all_msgs, tail_limit, page_limit) = paged;
+            let mut after_seq: Option<i64> = None;
+            let mut limit_param: Option<usize> = None;
+            if let Some(q) = query.as_deref() {
+                for pair in q.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "afterSequence" => after_seq = v.parse::<i64>().ok(),
+                            "limit" => limit_param = v.parse::<usize>().ok(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let latest = all_msgs
+                .iter()
+                .filter_map(|m| m.get("sequence").and_then(Value::as_i64))
+                .max()
+                .unwrap_or(0);
+            let selected: Vec<Value> = if let Some(after) = after_seq {
+                let lim = limit_param.unwrap_or(page_limit);
+                all_msgs
+                    .into_iter()
+                    .filter(|m| m.get("sequence").and_then(Value::as_i64).unwrap_or(0) > after)
+                    .take(lim)
+                    .collect()
+            } else {
+                let lim = limit_param.unwrap_or(tail_limit);
+                let skip = all_msgs.len().saturating_sub(lim);
+                all_msgs.into_iter().skip(skip).collect()
+            };
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "projectId": project_id,
+                    "channelId": format!("hub-ch-{project_id}"),
+                    "afterSequence": after_seq.unwrap_or(0),
+                    "latestSequence": latest,
+                    "messages": selected
+                })),
+            );
+        }
+
         let msgs = state.backfill_messages.lock().unwrap().clone();
         let latest = msgs
             .iter()
@@ -207,8 +278,8 @@ async fn mock_hub_handler(
         return (
             StatusCode::OK,
             Json(json!({
-                "projectId": "proj-1",
-                "channelId": "hub-ch-proj-1",
+                "projectId": project_id,
+                "channelId": format!("hub-ch-{project_id}"),
                 "afterSequence": 0,
                 "latestSequence": latest,
                 "messages": msgs
@@ -1093,6 +1164,24 @@ async fn tier3_project_tools_enforce_primary_bot_and_forward_headers() {
         }
     }
 
+    // 3. Omitting projectId outside a project channel still fails cleanly with `missing_project_id`
+    let missing_pid_resp = app
+        .send(internal_post(
+            "/api/internal/tools/call",
+            json!({
+                "toolName": "ListProjectSeats",
+                "botId": primary.id,
+                "arguments": {}
+            }),
+        ))
+        .await;
+    assert_eq!(missing_pid_resp.status(), StatusCode::BAD_REQUEST);
+    let missing_pid_body = response_json(missing_pid_resp).await;
+    assert_eq!(
+        missing_pid_body["error"]["code"],
+        json!("missing_project_id")
+    );
+
     hub_handle.abort();
 }
 
@@ -1505,6 +1594,204 @@ async fn project_messages_initial_backfill_omits_after_sequence_seats_pass_parti
         personal_body["error"]["code"],
         json!("enterprise_collab_disabled")
     );
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn push_before_first_open_backfills_tail_without_gap_and_load_earlier_reaches_older_history()
+{
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, token) = new_enterprise_app_with_hub(hub_url).await;
+    let (_primary, _) = seed_enterprise_bots(&app.pool).await;
+
+    let make_hub_msg = |project_id: &str, seq: i64| {
+        json!({
+            "messageId": format!("hub-{project_id}-msg-{seq}"),
+            "projectId": project_id,
+            "channelId": format!("hub-ch-{project_id}"),
+            "sequence": seq,
+            "senderKind": "HUMAN",
+            "senderMemberId": "member-bob",
+            "senderDisplay": "Bob",
+            "messageType": "text",
+            "content": format!("Project message #{seq}"),
+            "mentions": [],
+            "createdAt": Utc::now().to_rfc3339()
+        })
+    };
+
+    // 1. Seed fake Hub with 500 messages (#1..#500) for `proj-tail` (tail limit 100, page limit 200)
+    let all_500: Vec<Value> = (1..=500).map(|s| make_hub_msg("proj-tail", s)).collect();
+    hub_state.paginated_messages.lock().unwrap().insert(
+        "proj-tail".to_owned(),
+        PaginatedHubMessages {
+            messages: all_500,
+            history_backfill_limit: 100,
+            default_page_limit: 200,
+        },
+    );
+
+    // 2. Push of #501 arrives while local cursor is 0 (before first open)
+    let push_501 = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-proj-tail-501",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-tail",
+                "payload": make_hub_msg("proj-tail", 501)
+            }),
+        ))
+        .await;
+    assert_eq!(push_501.status(), StatusCode::OK);
+
+    // Verify initial backfill on cursor 0 omitted `afterSequence` so Hub returned the tail (#401..#500)
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let backfill_req = reqs
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/api/v1/projects/proj-tail/messages")
+            .expect("push-before-first-open backfill request recorded");
+        assert!(
+            backfill_req
+                .query
+                .as_deref()
+                .is_none_or(|q| !q.contains("afterSequence=")),
+            "cursor-0 push backfill must omit afterSequence so Hub returns the tail, got {:?}",
+            backfill_req.query
+        );
+    }
+
+    let cursor_after_push: i64 = sqlx::query_scalar(
+        "SELECT last_synced_sequence FROM enterprise_channel_bindings WHERE project_id = 'proj-tail'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(cursor_after_push, 501);
+
+    // 3. First open WITHOUT afterSequence must return a contiguous tail ending at #501 (#401..#501)
+    let open_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-tail/messages?limit=200",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(open_resp.status(), StatusCode::OK);
+    let open_body = response_json(open_resp).await;
+    let seqs: Vec<i64> = open_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["sequence"].as_i64().unwrap())
+        .collect();
+    let expected_tail: Vec<i64> = (401..=501).collect();
+    assert_eq!(
+        seqs, expected_tail,
+        "first open after push-before-first-open must return contiguous #401..#501 with no gap"
+    );
+
+    // 4. "Load earlier" backwards paging still reaches messages older than the tail (#201..#400, #1..#200)
+    let earlier_1 = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-tail/messages?afterSequence=200&limit=200",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(earlier_1.status(), StatusCode::OK);
+    let earlier_1_body = response_json(earlier_1).await;
+    let earlier_1_seqs: Vec<i64> = earlier_1_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["sequence"].as_i64().unwrap())
+        .collect();
+    assert_eq!(earlier_1_seqs, (201..=400).collect::<Vec<i64>>());
+
+    let earlier_2 = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-tail/messages?afterSequence=0&limit=200",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(earlier_2.status(), StatusCode::OK);
+    let earlier_2_body = response_json(earlier_2).await;
+    let earlier_2_seqs: Vec<i64> = earlier_2_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["sequence"].as_i64().unwrap())
+        .collect();
+    assert_eq!(earlier_2_seqs, (1..=200).collect::<Vec<i64>>());
+
+    // 5. Multi-page gap backfill when cursor > 0 (cursor = 1, push #501 arrives -> pages forward to #501)
+    let all_500_p2: Vec<Value> = (1..=500).map(|s| make_hub_msg("proj-gap", s)).collect();
+    hub_state.paginated_messages.lock().unwrap().insert(
+        "proj-gap".to_owned(),
+        PaginatedHubMessages {
+            messages: all_500_p2,
+            history_backfill_limit: 100,
+            default_page_limit: 200,
+        },
+    );
+    let push_1 = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-proj-gap-1",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-gap",
+                "payload": make_hub_msg("proj-gap", 1)
+            }),
+        ))
+        .await;
+    assert_eq!(push_1.status(), StatusCode::OK);
+
+    let push_gap_501 = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-proj-gap-501",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-gap",
+                "payload": make_hub_msg("proj-gap", 501)
+            }),
+        ))
+        .await;
+    assert_eq!(push_gap_501.status(), StatusCode::OK);
+
+    let gap_cursor: i64 = sqlx::query_scalar(
+        "SELECT last_synced_sequence FROM enterprise_channel_bindings WHERE project_id = 'proj-gap'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(gap_cursor, 501);
+
+    let gap_open = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-gap/messages?limit=200",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(gap_open.status(), StatusCode::OK);
+    let gap_open_body = response_json(gap_open).await;
+    let gap_open_seqs: Vec<i64> = gap_open_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["sequence"].as_i64().unwrap())
+        .collect();
+    assert_eq!(gap_open_seqs, (302..=501).collect::<Vec<i64>>());
 
     hub_handle.abort();
 }
