@@ -50,6 +50,11 @@ pub enum DeepLinkRoute {
         error_description: Option<String>,
         iss: Option<String>,
     },
+    EnterpriseConnect {
+        hub_url: String,
+        enterprise_slug: Option<String>,
+        enterprise_name: Option<String>,
+    },
 }
 
 /// Buffers a cold-start deep link so the main renderer never misses events fired before
@@ -235,6 +240,71 @@ pub fn parse_deep_link(raw_url: &str) -> DesktopResult<DeepLinkRoute> {
                 iss,
             })
         }
+        "/v1/enterprise/connect" => {
+            let raw_hub = params
+                .get("hubUrl")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DesktopError::new(
+                        "INVALID_DEEP_LINK",
+                        "Enterprise connect deep link requires a hubUrl parameter",
+                    )
+                })?;
+            if raw_hub.len() > 512 {
+                return Err(DesktopError::new(
+                    "INVALID_DEEP_LINK",
+                    "Enterprise hubUrl exceeds length limit",
+                ));
+            }
+            let parsed_hub = Url::parse(raw_hub).map_err(|e| {
+                DesktopError::new("INVALID_DEEP_LINK", format!("Malformed hubUrl: {e}"))
+            })?;
+            if !matches!(parsed_hub.scheme(), "http" | "https") || parsed_hub.host_str().is_none() {
+                return Err(DesktopError::new(
+                    "INVALID_DEEP_LINK",
+                    "Enterprise hubUrl must use http:// or https:// with a valid host",
+                ));
+            }
+            if !parsed_hub.username().is_empty() || parsed_hub.password().is_some() {
+                return Err(DesktopError::new(
+                    "INVALID_DEEP_LINK",
+                    "Enterprise hubUrl must not contain embedded credentials",
+                ));
+            }
+            let hub_url = raw_hub.trim_end_matches('/').to_string();
+
+            let enterprise_slug = params
+                .get("enterpriseSlug")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref slug) = enterprise_slug {
+                if !is_safe_identifier(slug) {
+                    return Err(DesktopError::new(
+                        "INVALID_DEEP_LINK",
+                        "Invalid enterpriseSlug",
+                    ));
+                }
+            }
+            let enterprise_name = params
+                .get("enterpriseName")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref name) = enterprise_name {
+                if name.len() > 120 || name.chars().any(|c| c.is_control()) {
+                    return Err(DesktopError::new(
+                        "INVALID_DEEP_LINK",
+                        "Invalid enterpriseName",
+                    ));
+                }
+            }
+
+            Ok(DeepLinkRoute::EnterpriseConnect {
+                hub_url,
+                enterprise_slug,
+                enterprise_name,
+            })
+        }
         other => Err(DesktopError::new(
             "INVALID_DEEP_LINK",
             format!("Deep link route '{other}' is not allowlisted"),
@@ -334,6 +404,10 @@ mod tests {
             "botseat://app/v1/oauth/callback?state=s1",
             "botseat://app/v1/oauth/callback?state=s1&code=c1&error=access_denied",
             "botseat://app/v1/oauth/callback?state=s1&code=c1&code=c2",
+            "botseat://app/v1/enterprise/connect",
+            "botseat://app/v1/enterprise/connect?hubUrl=javascript:alert(1)",
+            "botseat://app/v1/enterprise/connect?hubUrl=https://user:pass@hub.acme.local",
+            "botseat://app/v1/enterprise/connect?hubUrl=https://hub.acme.local&enterpriseSlug=../bad",
         ] {
             let err = parse_deep_link(bad).unwrap_err();
             assert_eq!(err.code, "INVALID_DEEP_LINK");
@@ -357,5 +431,26 @@ mod tests {
                 iss: Some("https://auth.example".into()),
             }
         );
+    }
+
+    #[test]
+    fn parses_valid_enterprise_connect_deep_link() {
+        let parsed = parse_deep_link(
+            "botseat://app/v1/enterprise/connect?hubUrl=https%3A%2F%2Fhub.acme.local%2F&enterpriseSlug=acme&enterpriseName=%E6%98%9F%E8%BE%B0%E7%A7%91%E6%8A%80",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            DeepLinkRoute::EnterpriseConnect {
+                hub_url: "https://hub.acme.local".into(),
+                enterprise_slug: Some("acme".into()),
+                enterprise_name: Some("星辰科技".into()),
+            }
+        );
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json["route"], "enterpriseConnect");
+        assert_eq!(json["hubUrl"], "https://hub.acme.local");
+        assert_eq!(json["enterpriseSlug"], "acme");
+        assert_eq!(json["enterpriseName"], "星辰科技");
     }
 }
