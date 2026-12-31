@@ -39,8 +39,8 @@ function ChannelRoom({
   // Start from 0 so re-entering a room replays its history instead of the server's stored cursor.
   const cursor = useRef<number | undefined>(0);
 
-  const sync = useCallback(async () => {
-    setLoading(true);
+  const sync = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await client.syncChannel(channel.hubChannelId, cursor.current);
       setError(null);
@@ -56,13 +56,13 @@ function ChannelRoom({
     } catch (err) {
       setError(err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [client, channel.hubChannelId]);
 
   useEffect(() => {
-    void sync();
-    const id = window.setInterval(() => void sync(), POLL_MS);
+    void sync(false);
+    const id = window.setInterval(() => void sync(true), POLL_MS);
     return () => window.clearInterval(id);
   }, [sync]);
 

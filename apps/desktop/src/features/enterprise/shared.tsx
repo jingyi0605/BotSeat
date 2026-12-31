@@ -69,6 +69,8 @@ export interface LoadState<T> {
 /**
  * Loads once when `enabled`, again whenever `deps` change or `reload()` is called.
  * Keeps the previously loaded data on failure so a Hub hiccup never blanks the list.
+ * Background `deps` refreshes (e.g. SSE events / reconnects) run silently once initial
+ * data is present; only initial load and explicit `reload()` show foreground `loading`.
  */
 export function useLoad<T>(
   loader: () => Promise<T>,
@@ -80,16 +82,23 @@ export function useLoad<T>(
   const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
   const generation = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const manualReloadRef = useRef(false);
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
 
   useEffect(() => {
     if (!enabled) return;
     const mine = ++generation.current;
-    setLoading(true);
+    const foreground = !hasLoadedRef.current || manualReloadRef.current;
+    manualReloadRef.current = false;
+    if (foreground) {
+      setLoading(true);
+    }
     loaderRef.current()
       .then((value) => {
         if (generation.current !== mine) return;
+        hasLoadedRef.current = true;
         setDataState(value);
         setError(null);
       })
@@ -105,7 +114,10 @@ export function useLoad<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, tick, ...deps]);
 
-  const reload = useCallback(() => setTick((n) => n + 1), []);
+  const reload = useCallback(() => {
+    manualReloadRef.current = true;
+    setTick((n) => n + 1);
+  }, []);
   const setData = useCallback(
     (updater: (prev: T | undefined) => T | undefined) => setDataState((prev) => updater(prev)),
     [],
@@ -167,12 +179,17 @@ export function PanelHeader({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-2">
-        {loading ? <Spinner size={14} /> : null}
+        {loading && !onRefresh ? <Spinner size={14} /> : null}
         {onRefresh ? (
           <Button
             size="xs"
             variant="ghost"
-            leftIcon={<RefreshCw strokeWidth={1.75} className="size-3.5" />}
+            leftIcon={
+              <RefreshCw
+                strokeWidth={1.75}
+                className={loading ? "size-3.5 animate-spin" : "size-3.5"}
+              />
+            }
             onClick={onRefresh}
           >
             {t("refresh")}

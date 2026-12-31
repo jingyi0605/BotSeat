@@ -254,6 +254,53 @@ describe("DelegationsPanel", () => {
     await waitFor(() => expect(calls).toBe(2));
   });
 
+  it("refreshes silently on background refreshSeq without flashing a spinner, and spins only on manual refresh", async () => {
+    const pending: { resolve: ((v: unknown) => void) | null } = { resolve: null };
+    let calls = 0;
+    const fake = fakeEnterpriseApi({
+      [`GET ${BASE}`]: () => {
+        calls += 1;
+        if (calls === 1) return { delegations: [inboundPending] };
+        return new Promise((resolve) => {
+          pending.resolve = resolve;
+        });
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+    const ui = (seq: number) => (
+      <TooltipProvider>
+        <DelegationsPanel
+          client={client}
+          t={(k, v) => entTranslate("en-US", k, v)}
+          locale="en-US"
+          bots={[]}
+          paused={false}
+          refreshSeq={seq}
+          composeFor={null}
+          onComposeHandled={() => {}}
+          onChanged={() => {}}
+        />
+      </TooltipProvider>
+    );
+    const view = render(ui(0));
+    await screen.findByTestId("delegation-d-1");
+    const refreshBtn = screen.getByRole("button", { name: T("refresh") });
+    expect(view.container.querySelector(".animate-spin")).toBeNull();
+
+    // Background refreshSeq change fetches silently without flashing any spinner.
+    view.rerender(ui(1));
+    await waitFor(() => expect(calls).toBe(2));
+    expect(view.container.querySelector(".animate-spin")).toBeNull();
+    pending.resolve?.({ delegations: [inboundPending] });
+
+    // Explicit manual refresh spins the refresh button icon until complete.
+    fireEvent.click(refreshBtn);
+    await waitFor(() => expect(calls).toBe(3));
+    expect(refreshBtn.querySelector(".animate-spin")).not.toBeNull();
+    pending.resolve?.({ delegations: [inboundPending] });
+    await waitFor(() => expect(refreshBtn.querySelector(".animate-spin")).toBeNull());
+  });
+
   it("disables every write while enterprise access is paused", async () => {
     mount({ [`GET ${BASE}`]: { delegations: [inboundPending] } }, { paused: true });
     const card = await screen.findByTestId("delegation-d-1");
