@@ -17,6 +17,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Notify;
+
 use axum::body::Body;
 use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
@@ -49,11 +51,22 @@ struct RecordedHubRequest {
     body: Value,
 }
 
+struct RelayRaceGate {
+    hit_hub: Arc<Notify>,
+    allow_resp: Arc<Notify>,
+    fixed_hub_msg_id: String,
+    fixed_sequence: i64,
+}
+
 #[derive(Default)]
 struct MockHubState {
     requests: Mutex<Vec<RecordedHubRequest>>,
     backfill_messages: Mutex<Vec<Value>>,
     seats_response: Mutex<Vec<Value>>,
+    participants_response: Mutex<Vec<Value>>,
+    project_token_usage: Mutex<Option<Value>>,
+    /// Optional deterministic barrier for testing the relay-vs-push race.
+    relay_race_gate: Mutex<Option<RelayRaceGate>>,
 }
 
 async fn mock_hub_handler(
@@ -128,13 +141,30 @@ async fn mock_hub_handler(
         );
     }
 
+    if method == Method::GET && path == "/api/v1/me/token-usage/projects" {
+        let payload = state
+            .project_token_usage
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                json!({
+                    "window": "current_month",
+                    "projects": []
+                })
+            });
+        return (StatusCode::OK, Json(payload));
+    }
+
     if method == Method::GET && path.ends_with("/seats") {
         let seats = state.seats_response.lock().unwrap().clone();
+        let participants = state.participants_response.lock().unwrap().clone();
         return (
             StatusCode::OK,
             Json(json!({
                 "projectId": "proj-1",
                 "seats": seats,
+                "participants": participants,
             })),
         );
     }
@@ -193,7 +223,14 @@ async fn mock_hub_handler(
         } else {
             "HUMAN"
         };
-        let msg_id = format!("hub-msg-{}", new_uuid_v7());
+        let gate = state.relay_race_gate.lock().unwrap().take();
+        let (msg_id, seq) = if let Some(g) = gate {
+            g.hit_hub.notify_one();
+            g.allow_resp.notified().await;
+            (g.fixed_hub_msg_id, g.fixed_sequence)
+        } else {
+            (format!("hub-msg-{}", new_uuid_v7()), 7)
+        };
         return (
             StatusCode::CREATED,
             Json(json!({
@@ -202,7 +239,7 @@ async fn mock_hub_handler(
                     "messageId": msg_id,
                     "projectId": "proj-1",
                     "channelId": "hub-ch-proj-1",
-                    "sequence": 7,
+                    "sequence": seq,
                     "senderKind": sender_kind,
                     "senderMemberId": "member-alice",
                     "senderSeatId": if is_primary_bot { json!("seat-alice") } else { Value::Null },
@@ -1055,6 +1092,419 @@ async fn tier3_project_tools_enforce_primary_bot_and_forward_headers() {
             );
         }
     }
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn primary_bot_relay_race_push_before_http_201_stores_single_local_row() {
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, _token) = new_enterprise_app_with_hub(hub_url).await;
+    let (primary, _) = seed_enterprise_bots(&app.pool).await;
+
+    // 1. Create local project channel binding via seat_changed event
+    let seat_ev = json!({
+        "hubEventId": "ev-race-seat-1",
+        "eventType": "project.seat_changed",
+        "hubChannelId": "hub-ch-proj-1",
+        "payload": {
+            "projectId": "proj-1",
+            "seatId": "seat-alice",
+            "instanceId": "inst-alpha",
+            "ownerMemberId": "member-alice",
+            "status": "AUTHORIZED",
+            "mentionHandle": "Jarvis-Alice"
+        }
+    });
+    let resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            seat_ev,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let channel_id: Uuid = sqlx::query_scalar(
+        "SELECT channel_id FROM enterprise_channel_bindings WHERE project_id = 'proj-1'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    // 2. Seed a local primary-bot reply row exactly as `daemon_executor` persists it before relay
+    let local_reply_id = new_uuid_v7();
+    let run_id = new_uuid_v7();
+    let client_req_id = format!("run:{run_id}");
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (
+            id, channel_id, sender_kind, sender_bot_id, source_run_id,
+            conversation_source, message_status, client_id, client_id_scope,
+            content, metadata, created_at, updated_at
+        )
+        VALUES (
+            $1, $2, 'agent', $3, $4,
+            'channel', 'completed', NULL, NULL,
+            'Race test reply from Jarvis', '{}'::jsonb, now(), now()
+        )
+        "#,
+    )
+    .bind(local_reply_id)
+    .bind(channel_id)
+    .bind(primary.id)
+    .bind(run_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    // 3. Arm deterministic race gate so Hub pauses before returning HTTP 201
+    let hit_hub = Arc::new(Notify::new());
+    let allow_resp = Arc::new(Notify::new());
+    *hub_state.relay_race_gate.lock().unwrap() = Some(RelayRaceGate {
+        hit_hub: Arc::clone(&hit_hub),
+        allow_resp: Arc::clone(&allow_resp),
+        fixed_hub_msg_id: "hub-msg-race-1".to_owned(),
+        fixed_sequence: 1,
+    });
+
+    let relay_req = internal_post(
+        "/api/internal/enterprise/projects/proj-1/relay-reply",
+        json!({
+            "botId": primary.id,
+            "channelId": channel_id,
+            "localMessageId": local_reply_id,
+            "runId": run_id,
+            "content": "Race test reply from Jarvis",
+            "clientRequestId": client_req_id,
+        }),
+    );
+    let relay_state = app.state.clone();
+    let relay_task = tokio::spawn(async move {
+        use tower::ServiceExt;
+        botseat_server::build_app(relay_state)
+            .oneshot(relay_req)
+            .await
+            .unwrap()
+    });
+
+    // Wait until relay-reply has stamped local_reply_id and hit Hub
+    hit_hub.notified().await;
+
+    // Verify local row was stamped with pending scope & clientRequestId BEFORE Hub responded
+    let pre_push_row =
+        sqlx::query("SELECT client_id_scope, client_id FROM channel_messages WHERE id = $1")
+            .bind(local_reply_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pre_push_row
+            .try_get::<Option<String>, _>("client_id_scope")
+            .unwrap()
+            .as_deref(),
+        Some("hub_project_relay_pending")
+    );
+    assert_eq!(
+        pre_push_row
+            .try_get::<Option<String>, _>("client_id")
+            .unwrap()
+            .as_deref(),
+        Some(client_req_id.as_str())
+    );
+
+    // 4. Inbound `project.message_posted` push arrives BEFORE Hub's HTTP 201 returns
+    let push_resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-race-push-1",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "messageId": "hub-msg-race-1",
+                    "sequence": 1,
+                    "clientRequestId": client_req_id,
+                    "senderKind": "PRIMARY_BOT",
+                    "senderMemberId": "member-alice",
+                    "senderSeatId": "seat-alice",
+                    "senderInstanceId": "inst-alpha",
+                    "senderBotId": primary.id.to_string(),
+                    "senderDisplay": "Jarvis",
+                    "messageType": "text",
+                    "content": "Race test reply from Jarvis",
+                    "mentions": []
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(push_resp.status(), StatusCode::OK);
+
+    // 5. Release Hub HTTP 201 response to `internal_relay_project_reply`
+    allow_resp.notify_one();
+    let relay_resp = relay_task.await.unwrap();
+    assert_eq!(relay_resp.status(), StatusCode::OK);
+    let relay_body = response_json(relay_resp).await;
+    assert_eq!(relay_body["relayed"], json!(true));
+
+    // 6. Assert strictly ONE local row exists, with the original `local_reply_id` finalized to `hub-msg-race-1`
+    let rows = sqlx::query(
+        "SELECT id, client_id_scope, client_id, upstream_item_id, metadata FROM channel_messages WHERE channel_id = $1",
+    )
+    .bind(channel_id)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "relay-vs-push race must reconcile into strictly one local channel_messages row"
+    );
+    assert_eq!(rows[0].try_get::<Uuid, _>("id").unwrap(), local_reply_id);
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<String>, _>("client_id_scope")
+            .unwrap()
+            .as_deref(),
+        Some("hub_project_msg")
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<String>, _>("client_id")
+            .unwrap()
+            .as_deref(),
+        Some("hub-msg-race-1")
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<String>, _>("upstream_item_id")
+            .unwrap()
+            .as_deref(),
+        Some("hub-msg-race-1")
+    );
+    let meta: Value = rows[0].try_get("metadata").unwrap();
+    assert_eq!(meta["relayStatus"], json!("relayed"));
+    assert_eq!(meta["hubMessageId"], json!("hub-msg-race-1"));
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn project_messages_initial_backfill_omits_after_sequence_seats_pass_participants_and_project_usage_proxy()
+ {
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, token) = new_enterprise_app_with_hub(hub_url).await;
+    let (_primary, _) = seed_enterprise_bots(&app.pool).await;
+
+    // 1. Initial GET /api/enterprise/projects/{id}/messages WITHOUT afterSequence on cursor 0
+    //    must call Hub WITHOUT afterSequence so Hub returns latest `history_backfill_limit` messages.
+    *hub_state.backfill_messages.lock().unwrap() = vec![
+        json!({
+            "messageId": "hub-msg-201",
+            "projectId": "proj-1",
+            "channelId": "hub-ch-proj-1",
+            "sequence": 201,
+            "senderKind": "HUMAN",
+            "senderMemberId": "member-alice",
+            "senderDisplay": "Alice",
+            "messageType": "text",
+            "content": "Latest window message 201",
+            "mentions": [],
+            "createdAt": Utc::now().to_rfc3339()
+        }),
+        json!({
+            "messageId": "hub-msg-202",
+            "projectId": "proj-1",
+            "channelId": "hub-ch-proj-1",
+            "sequence": 202,
+            "senderKind": "HUMAN",
+            "senderMemberId": "member-bob",
+            "senderDisplay": "Bob",
+            "messageType": "text",
+            "content": "Latest window message 202",
+            "mentions": [],
+            "createdAt": Utc::now().to_rfc3339()
+        }),
+    ];
+
+    let initial_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-1/messages?limit=200",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(initial_resp.status(), StatusCode::OK);
+    let initial_body = response_json(initial_resp).await;
+    assert_eq!(initial_body["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(initial_body["messages"][0]["sequence"], json!(201));
+    assert_eq!(initial_body["messages"][1]["sequence"], json!(202));
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let first_msg_req = reqs
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/api/v1/projects/proj-1/messages")
+            .expect("initial message pull recorded");
+        assert_eq!(
+            first_msg_req.query.as_deref(),
+            Some("limit=200"),
+            "initial unsynced pull must NOT pass afterSequence to Hub"
+        );
+    }
+
+    // 2. Subsequent GET WITHOUT afterSequence on an already-synced binding pulls tail with
+    //    afterSequence=202 AND still returns local synced history (never empty!)
+    hub_state.backfill_messages.lock().unwrap().clear();
+    let reopen_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-1/messages?limit=200",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(reopen_resp.status(), StatusCode::OK);
+    let reopen_body = response_json(reopen_resp).await;
+    assert_eq!(reopen_body["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(reopen_body["messages"][0]["sequence"], json!(201));
+    assert_eq!(reopen_body["messages"][1]["sequence"], json!(202));
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let last_msg_req = reqs
+            .iter()
+            .rev()
+            .find(|r| r.method == "GET" && r.path == "/api/v1/projects/proj-1/messages")
+            .expect("reopen message pull recorded");
+        assert_eq!(
+            last_msg_req.query.as_deref(),
+            Some("afterSequence=202&limit=200")
+        );
+    }
+
+    // 3. GET /api/enterprise/projects/{id}/seats passes `participants` through verbatim
+    *hub_state.seats_response.lock().unwrap() = vec![json!({
+        "seatId": "seat-alice",
+        "projectId": "proj-1",
+        "instanceId": "inst-alpha",
+        "ownerMemberId": "member-alice",
+        "mentionHandle": "Jarvis-Alice",
+        "status": "AUTHORIZED"
+    })];
+    *hub_state.participants_response.lock().unwrap() = vec![
+        json!({
+            "memberId": "member-alice",
+            "displayName": "Alice",
+            "projectRole": "WORKSPACE_ADMIN"
+        }),
+        json!({
+            "memberId": "member-carol",
+            "displayName": "Carol",
+            "projectRole": "MEMBER"
+        }),
+    ];
+    let seats_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-1/seats",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(seats_resp.status(), StatusCode::OK);
+    let seats_body = response_json(seats_resp).await;
+    assert_eq!(seats_body["participants"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        seats_body["participants"][0]["projectRole"],
+        json!("WORKSPACE_ADMIN")
+    );
+    assert_eq!(
+        seats_body["participants"][1]["memberId"],
+        json!("member-carol")
+    );
+
+    // 4. GET /api/v0/workspace/token-usage/projects proxies Hub `/api/v1/me/token-usage/projects`
+    *hub_state.project_token_usage.lock().unwrap() = Some(json!({
+        "window": "current_month",
+        "projects": [
+            {
+                "projectId": "proj-1",
+                "projectName": "Alpha Project",
+                "inputTokens": 12000,
+                "outputTokens": 3400,
+                "totalTokens": 15400,
+                "providerSecret": "should_be_stripped"
+            }
+        ]
+    }));
+    let usage_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/v0/workspace/token-usage/projects?window=current_month",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(usage_resp.status(), StatusCode::OK);
+    let usage_body = response_json(usage_resp).await;
+    assert_eq!(usage_body["status"], json!("ready"));
+    assert_eq!(usage_body["window"], json!("current_month"));
+    assert_eq!(usage_body["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(usage_body["projects"][0]["projectId"], json!("proj-1"));
+    assert_eq!(
+        usage_body["projects"][0]["projectName"],
+        json!("Alpha Project")
+    );
+    assert_eq!(usage_body["projects"][0]["inputTokens"], json!(12000));
+    assert_eq!(usage_body["projects"][0]["outputTokens"], json!(3400));
+    assert_eq!(usage_body["projects"][0]["totalTokens"], json!(15400));
+    assert!(
+        usage_body["projects"][0].get("providerSecret").is_none(),
+        "unknown/sensitive fields must be stripped by sanitizer"
+    );
+
+    // 5. Personal space MUST reject `/api/v0/workspace/token-usage/projects` with 403
+    let personal_app = TestApp::new_personal().await;
+    let personal_token = "personal-user-session-token-123";
+    let personal_hash = botseat_core::ids::sha256_hex(personal_token.as_bytes());
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, username, display_name, password_hash, password_algo, is_shadow, created_at, updated_at)
+        VALUES ('personal-owner', 'owner', 'Owner', 'x', 'scrypt', false, now(), now())
+        ON CONFLICT (id) DO NOTHING
+        "#,
+    )
+    .execute(&personal_app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO sessions (id, user_id, token_hash, source, expires_at, created_at)
+        VALUES ($1, 'personal-owner', $2, 'local', now() + interval '1 day', now())
+        "#,
+    )
+    .bind(new_uuid_v7().to_string())
+    .bind(&personal_hash)
+    .execute(&personal_app.pool)
+    .await
+    .unwrap();
+    let personal_resp = personal_app
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/workspace/token-usage/projects?window=current_month")
+                .header("authorization", format!("Bearer {personal_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(personal_resp.status(), StatusCode::FORBIDDEN);
+    let personal_body = response_json(personal_resp).await;
+    assert_eq!(
+        personal_body["error"]["code"],
+        json!("enterprise_collab_disabled")
+    );
 
     hub_handle.abort();
 }

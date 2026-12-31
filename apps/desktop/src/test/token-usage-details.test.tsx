@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ModelSection } from "../features/settings/ModelSection";
+import { EnterpriseUsageSection, ModelSection } from "../features/settings/ModelSection";
 import {
   TokenUsageDetailsModal,
   formatUsageBucketAxisLabel,
@@ -471,5 +471,74 @@ describe("ModelSection usage request & summary card", () => {
     const reasoningModal = screen.getByTestId("usage-modal-reasoning-rate");
     expect(reasoningModal).toHaveTextContent("53.0%");
     expect(reasoningModal).toHaveAttribute("title", "推理 206.7K / 389.8K");
+  });
+});
+
+describe("EnterpriseUsageSection per-project read-only token usage (Hub Spec 014 Req 10.3)", () => {
+  it("fetches and renders caller's own per-project token usage rows read-only in zh-CN and en-US", async () => {
+    const getWorkspaceTokenUsage = vi.fn().mockResolvedValue({
+      status: "ready",
+      windowLabel: "current_month",
+      totalTokens: 150_000,
+      inputTokens: 110_000,
+      outputTokens: 40_000,
+      updatedAt: "2026-12-31T10:00:00Z",
+    });
+    const getWorkspaceProjectTokenUsage = vi.fn().mockResolvedValue({
+      status: "ready",
+      window: "current_month",
+      projects: [
+        {
+          projectId: "proj-alpha",
+          projectName: "Alpha Launch",
+          inputTokens: 80_000,
+          outputTokens: 20_000,
+          totalTokens: 100_000,
+        },
+        {
+          projectId: "proj-beta",
+          projectName: "Beta Ops",
+          inputTokens: 30_000,
+          outputTokens: 20_000,
+          totalTokens: 50_000,
+        },
+      ],
+    });
+    const mockApi = {
+      getWorkspaceTokenUsage,
+      getWorkspaceProjectTokenUsage,
+    } as unknown as WorkspaceApi;
+
+    const { rerender } = render(
+      <EnterpriseUsageSection
+        api={mockApi}
+        locale="zh-CN"
+        settings={null}
+        policyState="active"
+      />,
+    );
+
+    const container = await screen.findByTestId("enterprise-readonly-usage");
+    expect(await screen.findByTestId("enterprise-project-usage-row-proj-alpha")).toHaveTextContent(
+      "100K",
+    );
+    expect(screen.getByTestId("enterprise-project-usage-row-proj-beta")).toHaveTextContent("50K");
+    expect(container).toHaveTextContent("按项目拆分用量");
+    expect(container).toHaveTextContent("Alpha Launch");
+    expect(container).toHaveTextContent("Beta Ops");
+    expect(getWorkspaceProjectTokenUsage).toHaveBeenCalledWith("current_month");
+    // Strictly read-only: no text inputs, selects, or model configuration controls
+    expect(within(container).queryByRole("textbox")).toBeNull();
+    expect(within(container).queryByRole("combobox")).toBeNull();
+
+    rerender(
+      <EnterpriseUsageSection
+        api={mockApi}
+        locale="en-US"
+        settings={null}
+        policyState="active"
+      />,
+    );
+    expect(screen.getByTestId("enterprise-readonly-usage")).toHaveTextContent("Usage by project");
   });
 });

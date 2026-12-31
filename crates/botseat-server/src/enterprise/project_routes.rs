@@ -1201,17 +1201,29 @@ pub async fn get_project_messages(
     let existing_binding = repo
         .get_channel_binding_by_project_id(&ent_id, &project_id)
         .await?;
-    let after_seq = q
-        .after_sequence
-        .unwrap_or_else(|| existing_binding.as_ref().map_or(0, |b| b.after_sequence));
+    let synced_cursor = existing_binding
+        .as_ref()
+        .map_or(0, |b| b.last_synced_sequence.max(b.after_sequence));
 
-    let mut path = format!(
-        "{}?afterSequence={}",
-        hub_paths::project_messages(&project_id),
-        after_seq.max(0)
-    );
+    // When the caller omitted `afterSequence` and the local binding has never synced (cursor 0),
+    // call Hub WITHOUT `afterSequence` so Hub returns the latest `history_backfill_limit` messages.
+    let hub_after_seq = match q.after_sequence {
+        Some(seq) => Some(seq.max(0)),
+        None if synced_cursor > 0 => Some(synced_cursor),
+        None => None,
+    };
+
+    let mut path = hub_paths::project_messages(&project_id);
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(after) = hub_after_seq {
+        query_parts.push(format!("afterSequence={after}"));
+    }
     if let Some(lim) = q.limit {
-        path.push_str(&format!("&limit={}", lim.clamp(1, 500)));
+        query_parts.push(format!("limit={}", lim.clamp(1, 500)));
+    }
+    if !query_parts.is_empty() {
+        path.push('?');
+        path.push_str(&query_parts.join("&"));
     }
 
     let resp = state
@@ -1307,13 +1319,29 @@ pub async fn get_project_messages(
             .await?;
     }
 
+    // When the caller omitted `afterSequence` on an already-synced binding (e.g. re-opening
+    // ProjectChatView after SSE pushed messages), return the recent synced history from local DB
+    // after pulling any tail updates from Hub above.
+    let response_messages = if q.after_sequence.is_none() && synced_cursor > 0 {
+        let local_recent = repo
+            .list_recent_project_channel_messages(binding.channel_id, q.limit.unwrap_or(200))
+            .await?;
+        if local_recent.is_empty() {
+            messages
+        } else {
+            local_recent
+        }
+    } else {
+        messages
+    };
+
     Ok(Json(json!({
         "projectId": project_id,
         "channelId": hub_channel_id,
         "localChannelId": binding.channel_id,
-        "afterSequence": resp.get("afterSequence").cloned().unwrap_or_else(|| json!(after_seq)),
+        "afterSequence": resp.get("afterSequence").cloned().unwrap_or_else(|| json!(hub_after_seq.unwrap_or(0))),
         "latestSequence": resp.get("latestSequence").cloned().unwrap_or_else(|| json!(max_seq)),
-        "messages": messages,
+        "messages": response_messages,
     })))
 }
 
@@ -1575,6 +1603,15 @@ pub async fn internal_relay_project_reply(
         .or_else(|| req.run_id.map(|r| format!("run:{r}")))
         .unwrap_or_else(|| format!("bot-reply-{}", new_uuid_v7()));
 
+    let repo = Spec011CollabRepo::new(state.pool.clone());
+    // Stamp the local reply row with the pending relay `clientRequestId` BEFORE calling Hub so
+    // any concurrent inbound `project.message_posted` push carrying `clientRequestId` reconciles
+    // into this exact local row instead of inserting a duplicate (`Hub Spec 014` design §6.5).
+    if let Some(lmid) = req.local_message_id {
+        repo.stamp_project_reply_pending_relay(req.channel_id, lmid, &client_request_id)
+            .await?;
+    }
+
     let hub_req = PostProjectMessageRequest {
         client_request_id: client_request_id.clone(),
         content: trimmed.to_owned(),
@@ -1639,7 +1676,6 @@ pub async fn internal_relay_project_reply(
         }
     };
 
-    let repo = Spec011CollabRepo::new(state.pool.clone());
     if let Some(msg_val) = resp.get("message")
         && let Ok(parsed) = serde_json::from_value::<ProjectMessage>(msg_val.clone())
     {
@@ -1655,29 +1691,23 @@ pub async fn internal_relay_project_reply(
             msg_val.clone(),
         );
         if let Some(lmid) = req.local_message_id {
-            let _ = sqlx::query(
-                r#"
-                UPDATE channel_messages
-                SET client_id_scope = 'hub_project_msg',
-                    client_id = $2,
-                    upstream_item_id = $2,
-                    metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb || '{"relayStatus":"relayed"}'::jsonb,
-                    updated_at = now()
-                WHERE id = $1
-                "#,
-            )
-            .bind(lmid)
-            .bind(&parsed.message_id)
-            .bind(&meta)
-            .execute(&state.pool)
-            .await;
+            let canonical_msg_id = repo
+                .finalize_relayed_project_reply(
+                    req.channel_id,
+                    lmid,
+                    &parsed.message_id,
+                    Some(bot.id),
+                    &parsed.content,
+                    &meta,
+                )
+                .await?;
             let _ = EventLogRepo::new(state.pool.clone())
                 .append(&NewEvent {
                     topic: event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
-                    entity_id: Some(lmid.to_string()),
+                    entity_id: Some(canonical_msg_id.to_string()),
                     payload: json!({
                         "channelId": req.channel_id,
-                        "messageId": lmid,
+                        "messageId": canonical_msg_id,
                         "projectId": project_id,
                         "hubMessageId": parsed.message_id,
                         "sequence": parsed.sequence,
@@ -1696,7 +1726,7 @@ pub async fn internal_relay_project_reply(
                     &parsed.content,
                     &meta,
                 )
-                .await;
+                .await?;
         }
 
         if let Some(binding) = repo

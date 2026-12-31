@@ -34,6 +34,15 @@ pub struct Spec011CollabRepo {
     pool: PgPool,
 }
 
+/// Canonical `channel_messages.client_id_scope` for finalized Hub project messages (`client_id = hub_message_id`).
+pub const PROJECT_MSG_HUB_SCOPE: &str = "hub_project_msg";
+/// Pending `channel_messages.client_id_scope` stamped on a local primary-bot reply BEFORE calling Hub
+/// (`client_id = client_request_id`), allowing an inbound `project.message_posted` push arriving before
+/// Hub's HTTP 201 response to reconcile into the exact same local row without duplicating it.
+pub const PROJECT_MSG_PENDING_RELAY_SCOPE: &str = "hub_project_relay_pending";
+
+const PROJECT_MSG_LOCK_SEED: i64 = 24_014;
+
 impl Spec011CollabRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -405,9 +414,249 @@ impl Spec011CollabRepo {
         Ok(())
     }
 
+    /// Stamp an existing local primary-bot reply row with the relay `client_request_id`
+    /// (`client_id_scope = 'hub_project_relay_pending'`) BEFORE posting to Hub so that an inbound
+    /// `project.message_posted` event arriving before Hub's HTTP 201 response reconciles into
+    /// this exact row instead of inserting a duplicate.
+    ///
+    /// No-op if the row is already finalized (`client_id_scope = 'hub_project_msg'`).
+    pub async fn stamp_project_reply_pending_relay(
+        &self,
+        channel_id: Uuid,
+        local_message_id: Uuid,
+        client_request_id: &str,
+    ) -> Result<(), DbError> {
+        let crid = client_request_id.trim();
+        if crid.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))")
+            .bind(channel_id)
+            .bind(PROJECT_MSG_LOCK_SEED)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE channel_messages
+            SET client_id_scope = $3,
+                client_id = $4,
+                metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                    'relayStatus', 'relaying',
+                    'relayClientRequestId', $4
+                ),
+                updated_at = now()
+            WHERE id = $1
+              AND channel_id = $2
+              AND COALESCE(client_id_scope, '') <> $5
+            "#,
+        )
+        .bind(local_message_id)
+        .bind(channel_id)
+        .bind(PROJECT_MSG_PENDING_RELAY_SCOPE)
+        .bind(crid)
+        .bind(PROJECT_MSG_HUB_SCOPE)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Idempotently finalize a relayed local primary-bot reply row after Hub returns HTTP 201.
+    ///
+    /// Serialized per channel with `upsert_project_channel_message` via transaction advisory lock:
+    /// - If an inbound `project.message_posted` push already reconciled `local_message_id` to
+    ///   `('hub_project_msg', hub_message_id)`, merges metadata idempotently without unique errors.
+    /// - If a distinct row already holds `('hub_project_msg', hub_message_id)`, merges metadata
+    ///   and `source_run_id` onto that row and removes the redundant unfinalized local row so
+    ///   strictly one local row exists.
+    /// - Otherwise stamps `local_message_id` with `('hub_project_msg', hub_message_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_relayed_project_reply(
+        &self,
+        channel_id: Uuid,
+        local_message_id: Uuid,
+        hub_message_id: &str,
+        local_sender_bot_id: Option<Uuid>,
+        content: &str,
+        metadata: &Value,
+    ) -> Result<Uuid, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))")
+            .bind(channel_id)
+            .bind(PROJECT_MSG_LOCK_SEED)
+            .execute(&mut *tx)
+            .await?;
+
+        let existing_hub_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND client_id_scope = $2
+              AND client_id = $3
+            LIMIT 1
+            "#,
+        )
+        .bind(channel_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
+        .bind(hub_message_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(existing_id) = existing_hub_id {
+            if existing_id == local_message_id {
+                sqlx::query(
+                    r#"
+                    UPDATE channel_messages
+                    SET upstream_item_id = $2,
+                        metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb || '{"relayStatus":"relayed"}'::jsonb,
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(local_message_id)
+                .bind(hub_message_id)
+                .bind(metadata)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                // Defensive reconciliation when a push without `clientRequestId` inserted a row first:
+                // preserve `source_run_id` onto the canonical Hub row and remove the duplicate local row.
+                let local_run_id = sqlx::query_scalar::<_, Option<Uuid>>(
+                    "SELECT source_run_id FROM channel_messages WHERE id = $1 AND channel_id = $2",
+                )
+                .bind(local_message_id)
+                .bind(channel_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+
+                sqlx::query(
+                    r#"
+                    UPDATE channel_messages
+                    SET source_run_id = COALESCE(source_run_id, $2),
+                        sender_bot_id = COALESCE(sender_bot_id, $3),
+                        upstream_item_id = $4,
+                        metadata = COALESCE(metadata, '{}'::jsonb) || $5::jsonb || '{"relayStatus":"relayed"}'::jsonb,
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(existing_id)
+                .bind(local_run_id)
+                .bind(local_sender_bot_id)
+                .bind(hub_message_id)
+                .bind(metadata)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    r#"
+                    DELETE FROM channel_messages
+                    WHERE id = $1
+                      AND channel_id = $2
+                      AND COALESCE(client_id_scope, '') <> $3
+                    "#,
+                )
+                .bind(local_message_id)
+                .bind(channel_id)
+                .bind(PROJECT_MSG_HUB_SCOPE)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(existing_id);
+        }
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE channel_messages
+            SET client_id_scope = $2,
+                client_id = $3,
+                upstream_item_id = $3,
+                metadata = COALESCE(metadata, '{}'::jsonb) || $4::jsonb || '{"relayStatus":"relayed"}'::jsonb,
+                updated_at = now()
+            WHERE id = $1
+              AND channel_id = $5
+            "#,
+        )
+        .bind(local_message_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
+        .bind(hub_message_id)
+        .bind(metadata)
+        .bind(channel_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if updated.rows_affected() == 1 {
+            tx.commit().await?;
+            return Ok(local_message_id);
+        }
+
+        let new_id = new_uuid_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO channel_messages (
+                id, channel_id, sender_kind, sender_bot_id, source_run_id,
+                conversation_source, upstream_item_id, message_status,
+                client_id, client_id_scope, content, metadata, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, 'agent', $3, NULL,
+                'enterprise_project', $4, 'completed',
+                $4, $5, $6, $7::jsonb || '{"relayStatus":"relayed"}'::jsonb, now(), now()
+            )
+            "#,
+        )
+        .bind(new_id)
+        .bind(channel_id)
+        .bind(local_sender_bot_id)
+        .bind(hub_message_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
+        .bind(content)
+        .bind(metadata)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(new_id)
+    }
+
+    /// Return the latest `limit` synced Hub `projectMessage` payloads stored in local
+    /// `channel_messages` for a project channel, ordered ascending by `hubSequence`.
+    pub async fn list_recent_project_channel_messages(
+        &self,
+        channel_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<Value>, DbError> {
+        let mut rows = sqlx::query_scalar::<_, Value>(
+            r#"
+            SELECT metadata->'projectMessage'
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND client_id_scope = $2
+              AND metadata ? 'projectMessage'
+              AND (metadata->>'hubSequence') ~ '^[0-9]+$'
+            ORDER BY (metadata->>'hubSequence')::bigint DESC, id DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(channel_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// Upsert a Hub project chat message into local `channel_messages`, deduplicated strictly
-    /// by `hub_message_id` (`client_id_scope = 'hub_project_msg'`) and optionally reconciling an
-    /// already-saved local primary-bot reply matching `client_request_id`.
+    /// by `hub_message_id` (`client_id_scope = 'hub_project_msg'`) and reconciling an
+    /// already-saved local primary-bot reply matching `client_request_id`
+    /// (`client_id_scope = 'hub_project_relay_pending'` or non-Hub scope).
     ///
     /// Returns `(local_message_id, was_newly_inserted)`.
     #[allow(clippy::too_many_arguments)]
@@ -422,6 +671,11 @@ impl Spec011CollabRepo {
         metadata: &Value,
     ) -> Result<(Uuid, bool), DbError> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))")
+            .bind(channel_id)
+            .bind(PROJECT_MSG_LOCK_SEED)
+            .execute(&mut *tx)
+            .await?;
 
         // 1. Check exact Hub message ID deduplication first
         if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
@@ -429,12 +683,13 @@ impl Spec011CollabRepo {
             SELECT id
             FROM channel_messages
             WHERE channel_id = $1
-              AND client_id_scope = 'hub_project_msg'
-              AND client_id = $2
+              AND client_id_scope = $2
+              AND client_id = $3
             LIMIT 1
             "#,
         )
         .bind(channel_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
         .bind(hub_message_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -455,7 +710,7 @@ impl Spec011CollabRepo {
             return Ok((existing_id, false));
         }
 
-        // 2. Reconcile with a locally-written primary-bot reply if `client_request_id` matches
+        // 2. Reconcile with a locally-written primary-bot reply stamped with `client_request_id`
         if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty())
             && let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
                 r#"
@@ -463,26 +718,31 @@ impl Spec011CollabRepo {
                 FROM channel_messages
                 WHERE channel_id = $1
                   AND client_id = $2
+                  AND COALESCE(client_id_scope, '') <> $3
+                ORDER BY CASE WHEN client_id_scope = $4 THEN 0 ELSE 1 END, created_at ASC
                 LIMIT 1
                 "#,
             )
             .bind(channel_id)
             .bind(crid)
+            .bind(PROJECT_MSG_HUB_SCOPE)
+            .bind(PROJECT_MSG_PENDING_RELAY_SCOPE)
             .fetch_optional(&mut *tx)
             .await?
         {
             sqlx::query(
                 r#"
                 UPDATE channel_messages
-                SET client_id_scope = 'hub_project_msg',
-                    client_id = $2,
-                    upstream_item_id = $2,
-                    metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
+                SET client_id_scope = $2,
+                    client_id = $3,
+                    upstream_item_id = $3,
+                    metadata = COALESCE(metadata, '{}'::jsonb) || $4::jsonb || '{"relayStatus":"relayed"}'::jsonb,
                     updated_at = now()
                 WHERE id = $1
                 "#,
             )
             .bind(existing_id)
+            .bind(PROJECT_MSG_HUB_SCOPE)
             .bind(hub_message_id)
             .bind(metadata)
             .execute(&mut *tx)
@@ -503,7 +763,7 @@ impl Spec011CollabRepo {
             VALUES (
                 $1, $2, $3, $4, NULL,
                 'enterprise_project', $5, 'completed',
-                $5, 'hub_project_msg', $6, $7, now(), now()
+                $5, $6, $7, $8, now(), now()
             )
             ON CONFLICT (channel_id, client_id_scope, client_id) WHERE client_id IS NOT NULL
             DO NOTHING
@@ -515,6 +775,7 @@ impl Spec011CollabRepo {
         .bind(local_sender_kind)
         .bind(local_sender_bot_id)
         .bind(hub_message_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
         .bind(content)
         .bind(metadata)
         .fetch_optional(&mut *tx)
@@ -530,12 +791,13 @@ impl Spec011CollabRepo {
             SELECT id
             FROM channel_messages
             WHERE channel_id = $1
-              AND client_id_scope = 'hub_project_msg'
-              AND client_id = $2
+              AND client_id_scope = $2
+              AND client_id = $3
             LIMIT 1
             "#,
         )
         .bind(channel_id)
+        .bind(PROJECT_MSG_HUB_SCOPE)
         .bind(hub_message_id)
         .fetch_one(&mut *tx)
         .await?;

@@ -553,6 +553,20 @@ function DecisionRequestCardBlock({
   );
 }
 
+const MESSAGE_PAGE_SIZE = 200;
+
+function mergeProjectMessages(
+  existing: ProjectMessageView[],
+  incoming: ProjectMessageView[],
+): ProjectMessageView[] {
+  const byId = new Map<string, ProjectMessageView>();
+  for (const m of existing) byId.set(m.messageId, m);
+  for (const m of incoming) byId.set(m.messageId, m);
+  return Array.from(byId.values()).sort(
+    (a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId),
+  );
+}
+
 /**
  * Project space group chat timeline + composer (Hub Spec 014 Req 5, 6, 6A, 8 / Task 4.4).
  */
@@ -572,6 +586,8 @@ export function ProjectChatView({
   const [seats, setSeats] = useState<ProjectSeatView[]>([]);
   const [participants, setParticipants] = useState<ProjectParticipantView[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
   // Composer + @ mention picker state
@@ -588,21 +604,49 @@ export function ProjectChatView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const loadGen = useRef(0);
+  const lastLoadedSeqRef = useRef(0);
+  const earliestLoadedSeqRef = useRef<number | null>(null);
+  const lastHandledRefreshSeqRef = useRef(refreshSeq);
 
   const loadData = useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; mode?: "initial" | "incremental" | "refresh_tail" }) => {
       const gen = ++loadGen.current;
+      const mode = opts?.mode ?? "initial";
       if (!opts?.silent) setLoading(true);
       try {
+        const lastSeq = lastLoadedSeqRef.current;
+        const msgOpts =
+          mode === "incremental" && lastSeq > 0
+            ? { afterSequence: lastSeq, limit: MESSAGE_PAGE_SIZE }
+            : mode === "refresh_tail" && lastSeq > 0
+              ? { afterSequence: Math.max(0, lastSeq - MESSAGE_PAGE_SIZE), limit: MESSAGE_PAGE_SIZE }
+              : { limit: MESSAGE_PAGE_SIZE };
         const [msgRes, seatRes] = await Promise.all([
-          client.listProjectMessages(project.projectId, { afterSequence: 0, limit: 200 }),
+          client.listProjectMessages(project.projectId, msgOpts),
           client.listProjectSeats(project.projectId),
         ]);
         if (loadGen.current !== gen) return;
-        const sorted = [...msgRes.messages].sort(
-          (a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId),
-        );
-        setMessages(sorted);
+        const incoming = msgRes.messages;
+        if (mode === "initial") {
+          const sorted = mergeProjectMessages([], incoming);
+          setMessages(sorted);
+          const maxSeq = sorted.reduce((max, m) => Math.max(max, m.sequence), 0);
+          lastLoadedSeqRef.current = maxSeq;
+          const earliest = sorted.length > 0 ? sorted[0].sequence : null;
+          earliestLoadedSeqRef.current = earliest;
+          setHasOlderMessages(earliest !== null && earliest > 1);
+        } else {
+          setMessages((prev) => {
+            const merged = mergeProjectMessages(prev, incoming);
+            const maxSeq = merged.reduce((max, m) => Math.max(max, m.sequence), lastLoadedSeqRef.current);
+            lastLoadedSeqRef.current = maxSeq;
+            if (earliestLoadedSeqRef.current === null && merged.length > 0) {
+              earliestLoadedSeqRef.current = merged[0].sequence;
+              setHasOlderMessages(merged[0].sequence > 1);
+            }
+            return merged;
+          });
+        }
         setSeats(seatRes.seats);
         setParticipants(seatRes.participants);
         setError(null);
@@ -617,6 +661,53 @@ export function ProjectChatView({
     [client, project.projectId, project.localChannelId, onMarkRead],
   );
 
+  const loadEarlierMessages = useCallback(async () => {
+    const earliest = earliestLoadedSeqRef.current;
+    if (loadingEarlier || !hasOlderMessages || earliest === null || earliest <= 1) {
+      if (earliest !== null && earliest <= 1) setHasOlderMessages(false);
+      return;
+    }
+    const gen = loadGen.current;
+    setLoadingEarlier(true);
+    try {
+      const startAfter = Math.max(0, earliest - 1 - MESSAGE_PAGE_SIZE);
+      const fetchLimit = Math.min(MESSAGE_PAGE_SIZE, Math.max(1, earliest - 1 - startAfter));
+      const msgRes = await client.listProjectMessages(project.projectId, {
+        afterSequence: startAfter,
+        limit: fetchLimit,
+      });
+      if (loadGen.current !== gen) return;
+      const olderBatch = msgRes.messages.filter((m) => m.sequence < earliest);
+      if (msgRes.messages.length > 0) {
+        setMessages((prev) => {
+          const merged = mergeProjectMessages(prev, msgRes.messages);
+          const maxSeq = merged.reduce((max, m) => Math.max(max, m.sequence), lastLoadedSeqRef.current);
+          lastLoadedSeqRef.current = maxSeq;
+          return merged;
+        });
+      }
+      if (olderBatch.length > 0) {
+        const nextEarliest = olderBatch.reduce(
+          (min, m) => Math.min(min, m.sequence),
+          earliest,
+        );
+        earliestLoadedSeqRef.current = nextEarliest;
+        setHasOlderMessages(startAfter > 0 && nextEarliest > 1);
+      } else if (startAfter === 0) {
+        earliestLoadedSeqRef.current = 1;
+        setHasOlderMessages(false);
+      } else {
+        earliestLoadedSeqRef.current = startAfter + 1;
+        setHasOlderMessages(true);
+      }
+      setError(null);
+    } catch (err) {
+      if (loadGen.current === gen) setError(err);
+    } finally {
+      if (loadGen.current === gen) setLoadingEarlier(false);
+    }
+  }, [client, project.projectId, loadingEarlier, hasOlderMessages]);
+
   // Reset state when switching projects
   useEffect(() => {
     setMessages([]);
@@ -627,13 +718,20 @@ export function ProjectChatView({
     setMentionQuery(null);
     setMentionTriggerIndex(null);
     setSendError(null);
-    void loadData();
+    setHasOlderMessages(false);
+    setLoadingEarlier(false);
+    lastLoadedSeqRef.current = 0;
+    earliestLoadedSeqRef.current = null;
+    lastHandledRefreshSeqRef.current = refreshSeq;
+    void loadData({ mode: "initial" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `refreshSeq` is handled by the incremental SSE effect below
   }, [project.projectId, loadData]);
 
-  // Live refresh on SSE events (`enterprise.project.*`, `channel.message.*`)
+  // Live incremental refresh on SSE events (`enterprise.project.*`, `channel.message.*`)
   useEffect(() => {
-    if (refreshSeq <= 0) return;
-    void loadData({ silent: true });
+    if (refreshSeq <= 0 || refreshSeq === lastHandledRefreshSeqRef.current) return;
+    lastHandledRefreshSeqRef.current = refreshSeq;
+    void loadData({ silent: true, mode: "incremental" });
   }, [refreshSeq, loadData]);
 
   const archived = project.status === "ARCHIVED";
@@ -815,10 +913,13 @@ export function ProjectChatView({
         clientRequestId: generateUuidV4(),
       });
       setMessages((prev) => {
-        if (prev.some((m) => m.messageId === res.message.messageId)) return prev;
-        return [...prev, res.message].sort(
-          (a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId),
-        );
+        const merged = mergeProjectMessages(prev, [res.message]);
+        lastLoadedSeqRef.current = Math.max(lastLoadedSeqRef.current, res.message.sequence);
+        if (earliestLoadedSeqRef.current === null && merged.length > 0) {
+          earliestLoadedSeqRef.current = merged[0].sequence;
+          setHasOlderMessages(merged[0].sequence > 1);
+        }
+        return merged;
       });
       setDraft("");
       setSelectedMentions([]);
@@ -917,7 +1018,7 @@ export function ProjectChatView({
           <IconButton
             label={t("refresh")}
             size="sm"
-            onClick={() => void loadData()}
+            onClick={() => void loadData({ mode: "refresh_tail" })}
           >
             <RefreshCw className="size-3.5" strokeWidth={1.75} />
           </IconButton>
@@ -972,6 +1073,23 @@ export function ProjectChatView({
         className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3"
         aria-live="polite"
       >
+        {hasOlderMessages ? (
+          <div className="flex justify-center pb-1">
+            <Button
+              size="xs"
+              variant="secondary"
+              loading={loadingEarlier}
+              disabled={loadingEarlier}
+              data-testid="project-load-earlier-btn"
+              onClick={() => void loadEarlierMessages()}
+            >
+              {loadingEarlier
+                ? t("projectLoadingEarlierMessages")
+                : t("projectLoadEarlierMessages")}
+            </Button>
+          </div>
+        ) : null}
+
         {!loading && messages.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-10 text-center text-[13px] text-[var(--text-secondary)]">
             {t("emptyMessages")}
@@ -1023,7 +1141,7 @@ export function ProjectChatView({
                   client={client}
                   t={t}
                   onReviewed={() => {
-                    void loadData({ silent: true });
+                    void loadData({ silent: true, mode: "refresh_tail" });
                     onChanged?.();
                   }}
                 />

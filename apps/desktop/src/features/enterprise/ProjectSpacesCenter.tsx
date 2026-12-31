@@ -45,7 +45,9 @@ function seatStatusLabel(status: ProjectSeatStatus, t: EntT): string {
 function projectRoleLabel(role: string | null, t: EntT): string {
   if (!role) return t("projectRole_PROJECT_MEMBER");
   const upper = role.trim().toUpperCase();
-  if (upper === "PROJECT_ADMIN" || upper === "ADMIN") return t("projectRole_PROJECT_ADMIN");
+  if (upper === "PROJECT_ADMIN" || upper === "WORKSPACE_ADMIN" || upper === "ADMIN") {
+    return t("projectRole_PROJECT_ADMIN");
+  }
   if (upper === "PROJECT_MEMBER" || upper === "MEMBER") return t("projectRole_PROJECT_MEMBER");
   return role;
 }

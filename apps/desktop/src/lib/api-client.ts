@@ -221,6 +221,7 @@ import type {
   WebToolKind,
   WebToolStrategy,
   WireProductEvent,
+  WorkspaceProjectTokenUsageView,
   WorkspaceTokenUsageView,
 } from "./types";
 import { PLUGIN_CATEGORY_IDS } from "./types";
@@ -1415,6 +1416,7 @@ export interface WorkspaceApi {
   getFeatureSettings?(): Promise<FeatureSettingsView>;
   patchFeatureSettings?(patch: Record<string, unknown>): Promise<FeatureSettingsView>;
   getWorkspaceTokenUsage?(window?: string): Promise<WorkspaceTokenUsageView>;
+  getWorkspaceProjectTokenUsage?(window?: string): Promise<WorkspaceProjectTokenUsageView>;
   getPersonalTokenUsageDetails?(
     period: PersonalUsagePeriod,
     tzOffsetMinutes: number,
@@ -4640,6 +4642,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<WorkspaceTokenUsageView>(`/api/v0/workspace/token-usage${query}`, {
       method: "GET",
     });
+  }
+
+  async getWorkspaceProjectTokenUsage(
+    window = "current_month",
+  ): Promise<WorkspaceProjectTokenUsageView> {
+    const query = window ? `?window=${encodeURIComponent(window)}` : "";
+    return this.request<WorkspaceProjectTokenUsageView>(
+      `/api/v0/workspace/token-usage/projects${query}`,
+      {
+        method: "GET",
+      },
+    );
   }
 
   async getPersonalTokenUsageDetails(

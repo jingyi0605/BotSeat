@@ -508,6 +508,111 @@ describe("ProjectChatView", () => {
     expect(await screen.findByTestId("project-archived-banner")).toBeVisible();
     expect(screen.queryByLabelText(T("projectChatPlaceholder"))).toBeNull();
   });
+
+  it("omits afterSequence on initial load, appends SSE incremental refreshes beyond #200, and pages backwards on Load earlier messages", async () => {
+    const makeMsg = (seq: number) => ({
+      messageId: `m-${seq}`,
+      projectId: "proj-alpha",
+      sequence: seq,
+      senderKind: "HUMAN",
+      senderMemberId: "mem-alice",
+      senderDisplay: "Alice",
+      messageType: "text",
+      content: `Message #${seq}`,
+      mentions: [],
+      createdAt: "2026-12-31T08:00:00Z",
+    });
+
+    // Simulate a project with 205 messages: initial load returns latest 200 (seq 6..205)
+    const initialWindow = Array.from({ length: 200 }, (_, i) => makeMsg(i + 6));
+    const earlierWindow = Array.from({ length: 5 }, (_, i) => makeMsg(i + 1));
+    const sseTail = [makeMsg(205), makeMsg(206), makeMsg(207)]; // includes duplicate #205 to verify dedupe
+
+    const requestedPaths: string[] = [];
+    const fake = fakeEnterpriseApi({
+      "GET /api/enterprise/projects/proj-alpha/seats": seatsFixture,
+      "GET /api/enterprise/projects/proj-alpha/messages": ({ path }: { path: string }) => {
+        requestedPaths.push(path);
+        const qs = path.includes("?") ? new URLSearchParams(path.split("?")[1]) : new URLSearchParams();
+        const after = qs.get("afterSequence");
+        if (after === null) {
+          return {
+            projectId: "proj-alpha",
+            channelId: "hub-chan-1",
+            afterSequence: 0,
+            latestSequence: 205,
+            messages: initialWindow,
+          };
+        }
+        if (after === "205") {
+          return {
+            projectId: "proj-alpha",
+            channelId: "hub-chan-1",
+            afterSequence: 205,
+            latestSequence: 207,
+            messages: sseTail,
+          };
+        }
+        if (after === "0") {
+          return {
+            projectId: "proj-alpha",
+            channelId: "hub-chan-1",
+            afterSequence: 0,
+            latestSequence: 207,
+            messages: earlierWindow,
+          };
+        }
+        return { projectId: "proj-alpha", messages: [], latestSequence: 207 };
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject()}
+          client={client}
+          locale="en-US"
+          paused={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+
+    // 1. Initial load omitted afterSequence and rendered seq 6..205 + "Load earlier messages" button
+    expect(await screen.findByTestId("project-msg-m-6")).toBeVisible();
+    expect(screen.getByTestId("project-msg-m-205")).toBeVisible();
+    expect(requestedPaths[0]).toBe("/api/enterprise/projects/proj-alpha/messages?limit=200");
+    expect(screen.getByTestId("project-load-earlier-btn")).toBeVisible();
+
+    // 2. SSE refresh fetches afterSequence=205 and APPENDS #206 & #207 without losing #6..#205 or duplicating #205
+    rerender(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject()}
+          client={client}
+          locale="en-US"
+          paused={false}
+          refreshSeq={1}
+        />
+      </TooltipProvider>,
+    );
+    expect(await screen.findByTestId("project-msg-m-207")).toBeVisible();
+    expect(requestedPaths[1]).toBe(
+      "/api/enterprise/projects/proj-alpha/messages?afterSequence=205&limit=200",
+    );
+    expect(screen.getByTestId("project-msg-m-6")).toBeVisible();
+    expect(screen.getAllByTestId("project-msg-m-205")).toHaveLength(1);
+
+    // 3. Clicking "Load earlier messages" pages backwards (afterSequence=0&limit=5), prepends #1..#5, and hides button
+    fireEvent.click(screen.getByTestId("project-load-earlier-btn"));
+    expect(await screen.findByTestId("project-msg-m-1")).toBeVisible();
+    expect(requestedPaths[2]).toBe(
+      "/api/enterprise/projects/proj-alpha/messages?afterSequence=0&limit=5",
+    );
+    expect(screen.getByTestId("project-msg-m-207")).toBeVisible();
+    expect(screen.queryByTestId("project-load-earlier-btn")).toBeNull();
+  });
 });
 
 describe("ProjectSpacesCenter & ProjectPicker", () => {
@@ -516,7 +621,7 @@ describe("ProjectSpacesCenter & ProjectPicker", () => {
       projectId: "proj-1",
       name: "Apollo",
       description: "Apollo release",
-      myRole: "PROJECT_ADMIN",
+      myRole: "WORKSPACE_ADMIN",
       pendingTaskCount: 4,
       mySeats: [
         {

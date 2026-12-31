@@ -2336,6 +2336,20 @@ export interface WorkspaceTokenUsageView {
   updatedAt?: string | null;
 }
 
+export interface WorkspaceProjectTokenUsageItem {
+  projectId: string;
+  projectName: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface WorkspaceProjectTokenUsageView {
+  status?: "ready" | "unknown";
+  window: string;
+  projects: WorkspaceProjectTokenUsageItem[];
+}
+
 export interface PersonalUsagePeriodBucket {
   bucket: string;
   /** Legacy alias kept optional for backwards compatibility with older mocks. */
