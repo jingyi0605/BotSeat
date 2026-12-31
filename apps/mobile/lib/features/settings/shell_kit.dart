@@ -231,13 +231,13 @@ class ShellCard extends StatelessWidget {
   const ShellCard({
     super.key,
     required this.child,
-    this.padding = const EdgeInsets.all(14),
+    this.padding,
     this.margin = const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
     this.grouped = true,
   });
 
   final Widget child;
-  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry? padding;
   final EdgeInsetsGeometry margin;
 
   /// Uses the grouped surface color (settings pages) instead of `card`.
@@ -245,11 +245,12 @@ class ShellCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = BotSeatTheme.of(context).palette;
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
     return Padding(
       padding: margin,
       child: Container(
-        padding: padding,
+        padding: padding ?? EdgeInsets.all(theme.density.cardPadding),
         decoration: BoxDecoration(
           color: grouped ? p.settingsSurface : p.card,
           borderRadius: BorderRadius.circular(BotSeatMetrics.cardRadius),

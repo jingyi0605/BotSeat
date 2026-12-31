@@ -447,7 +447,7 @@ class _OverdueChip extends StatelessWidget {
           child: Center(
             widthFactor: 1,
             child: Container(
-              height: BotSeatMetrics.chipHeight,
+              height: theme.density.chipHeight,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               alignment: Alignment.center,
               decoration: BoxDecoration(

@@ -563,10 +563,12 @@ class AccountSpaceCard extends StatelessWidget {
 }
 
 /// Appearance & language rows shared by `/settings` and
-/// `/settings/appearance`: theme, accent, language, haptics, reduce glass.
+/// `/settings/appearance`: theme, accent, display mode, language, haptics,
+/// reduce glass.
 abstract final class AppearanceRows {
   static List<(String, Widget)> build(BuildContext context, AppController controller) {
     final s = S.of(context);
+    final d = BotSeatTheme.of(context).density;
     final live = controller.isLive ? LiveBackendService.maybeOf(controller) : null;
     void saveLocal() {
       if (live != null) unawaited(live.saveSetting(live.appearance.save));
@@ -584,7 +586,7 @@ abstract final class AppearanceRows {
           icon: BotSeatIcons.sun,
           title: s.theme,
           trailing: SizedBox(
-            width: 176,
+            width: d.isCompact ? 176 : 192,
             child: GlassSegmentedControl<ThemePreference>(
               key: const ValueKey<String>('settings-theme-seg'),
               selected: controller.themePreference,
@@ -619,12 +621,34 @@ abstract final class AppearanceRows {
         ),
       ),
       (
+        s.displayMode,
+        GroupedRow(
+          icon: BotSeatIcons.textSize,
+          title: s.displayMode,
+          trailing: SizedBox(
+            width: d.isCompact ? 148 : 160,
+            child: GlassSegmentedControl<DisplayMode>(
+              key: const ValueKey<String>('settings-display-mode-seg'),
+              selected: controller.displayMode,
+              segments: <GlassSegment<DisplayMode>>[
+                GlassSegment<DisplayMode>(value: DisplayMode.normal, label: s.displayModeNormal),
+                GlassSegment<DisplayMode>(value: DisplayMode.compact, label: s.displayModeCompact),
+              ],
+              onChanged: (v) {
+                controller.displayMode = v;
+                saveLocal();
+              },
+            ),
+          ),
+        ),
+      ),
+      (
         s.language,
         GroupedRow(
           icon: BotSeatIcons.globe,
           title: s.language,
           trailing: SizedBox(
-            width: 168,
+            width: d.isCompact ? 168 : 176,
             child: GlassSegmentedControl<AppLocale>(
               key: const ValueKey<String>('settings-language-seg'),
               selected: controller.locale,
@@ -923,7 +947,7 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
                 GroupedRow(
                   title: s.tr('运行模式', 'Realtime mode'),
                   trailing: SizedBox(
-                    width: 176,
+                    width: BotSeatTheme.of(context).density.isCompact ? 176 : 196,
                     child: GlassSegmentedControl<String>(
                       selected: realtimeMode,
                       segments: <GlassSegment<String>>[

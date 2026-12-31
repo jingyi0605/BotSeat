@@ -15,7 +15,7 @@ import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
-/// `/settings/appearance`: theme, accent, language, haptics, reduce glass.
+/// `/settings/appearance`: theme, accent, display mode, language, haptics, reduce glass.
 class AppearanceSettingsScreen extends StatelessWidget {
   const AppearanceSettingsScreen({super.key});
 

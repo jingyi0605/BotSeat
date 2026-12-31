@@ -2390,13 +2390,14 @@ class _ChatScreenState extends State<ChatScreen> {
           groupPosition: groupPos,
         ),
       ));
+      final d = BotSeatTheme.of(context).density;
       final double rowSpacing;
       if (msg.kind == ChatBlockKind.timeDivider) {
-        rowSpacing = 10;
+        rowSpacing = d.chatTimeDividerGap;
       } else if (continuesNext) {
-        rowSpacing = msg.role == ChatRole.assistant ? 16 : 6;
+        rowSpacing = msg.role == ChatRole.assistant ? d.chatSameAuthorAssistantGap : d.chatSameAuthorUserGap;
       } else {
-        rowSpacing = 20;
+        rowSpacing = d.chatMessageGap;
       }
       out.add(SizedBox(height: rowSpacing));
       i++;
