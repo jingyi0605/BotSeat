@@ -27,6 +27,37 @@ struct CachedPolicy {
     fetched_at: Instant,
 }
 
+/// Sanitized employee-only per-project token usage row (`Hub Spec 014` Req 10.3).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterpriseProjectTokenUsageItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+}
+
+/// Sanitized employee-only per-project token usage view returned by
+/// `GET /api/v0/workspace/token-usage/projects`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterpriseProjectTokenUsageView {
+    pub status: String,
+    pub window: String,
+    pub projects: Vec<EnterpriseProjectTokenUsageItem>,
+}
+
+impl EnterpriseProjectTokenUsageView {
+    pub fn unknown(window_label: &str) -> Self {
+        Self {
+            status: "unknown".to_owned(),
+            window: window_label.to_owned(),
+            projects: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct HubModelClient {
     client: reqwest::Client,
@@ -352,6 +383,46 @@ impl HubModelClient {
         }
     }
 
+    /// Fetch caller's own read-only per-project token usage from
+    /// `GET /api/v1/me/token-usage/projects?window=<label>` (`Hub Spec 014` Req 10.3).
+    /// Applies strict field sanitization and returns `status: "unknown", projects: []`
+    /// when Hub is unreachable.
+    pub async fn fetch_employee_project_token_usage(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        window_label: &str,
+    ) -> EnterpriseProjectTokenUsageView {
+        let Some(hub_url) = config.space_env.hub_url.as_deref() else {
+            return EnterpriseProjectTokenUsageView::unknown(window_label);
+        };
+
+        let url = format!(
+            "{}/api/v1/me/token-usage/projects",
+            hub_url.trim_end_matches('/')
+        );
+        let mut req = self
+            .client
+            .get(&url)
+            .query(&[("window", window_label), ("memberId", member_id)])
+            .timeout(Duration::from_secs(8));
+        if let Some(tok) = config.space_env.hub_instance_token.as_deref() {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(ent_id) = config.space_env.enterprise_id.as_deref() {
+            req = req.header("x-botseat-enterprise-id", ent_id);
+        }
+        req = req.header("x-botseat-member-id", member_id);
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(val) => sanitize_enterprise_project_token_usage_view(&val, window_label),
+                Err(_) => EnterpriseProjectTokenUsageView::unknown(window_label),
+            },
+            _ => EnterpriseProjectTokenUsageView::unknown(window_label),
+        }
+    }
+
     /// Batch-report enterprise usage records idempotently to `POST /api/v1/models/usage-reports`.
     /// Delegates to the single canonical `botseat_messaging::post_hub_usage_reports` implementation.
     pub async fn report_usage_batch(
@@ -376,6 +447,71 @@ impl HubModelClient {
         )
         .await
         .map_err(|e| ApiError::unavailable("hub_unreachable", e))
+    }
+}
+
+fn sanitize_enterprise_project_token_usage_view(
+    raw: &Value,
+    fallback_window: &str,
+) -> EnterpriseProjectTokenUsageView {
+    let window = raw
+        .get("window")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_window)
+        .to_owned();
+    let projects = raw
+        .get("projects")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let project_id = item
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let project_name = item
+                        .get("projectName")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| project_id.clone());
+                    let input_tokens = item
+                        .get("inputTokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let output_tokens = item
+                        .get("outputTokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let total_tokens = item
+                        .get("totalTokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(input_tokens.saturating_add(output_tokens))
+                        .max(0);
+                    Some(EnterpriseProjectTokenUsageItem {
+                        project_id,
+                        project_name,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    EnterpriseProjectTokenUsageView {
+        status: "ready".to_owned(),
+        window,
+        projects,
     }
 }
 

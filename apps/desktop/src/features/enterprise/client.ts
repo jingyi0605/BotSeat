@@ -1,4 +1,10 @@
-import type { WorkspaceApi } from "../../lib/api-client";
+import {
+  BotSeatApiError,
+  CLIENT_CAPABILITIES_HEADER,
+  DESKTOP_CLIENT_CAPABILITIES,
+  type WorkspaceApi,
+} from "../../lib/api-client";
+import type { RoutineExecutionView } from "../../lib/types";
 import type {
   AssetView,
   AutoAcceptRuleView,
@@ -19,6 +25,7 @@ import type {
   ImportBotInput,
   InstantiateOutcomeInput,
   OriginChainView,
+  PairRoundView,
   PendingVerificationView,
   PolicySyncResult,
   PreflightInput,
@@ -26,6 +33,29 @@ import type {
   ProjectWorkspace,
   ProjectScope,
   PreflightResult,
+  ProjectCardRefView,
+  ProjectKnowledgeItemView,
+  ProjectKnowledgeListResult,
+  ProjectKnowledgeStorageView,
+  ProjectKnowledgeTextContent,
+  ProjectKnowledgeUploaderView,
+  ProjectMentionTarget,
+  ProjectMessageType,
+  ProjectMessageView,
+  ProjectMessagesResult,
+  ProjectParticipantView,
+  ProjectParticipation,
+  ProjectScheduleDetailView,
+  ProjectScheduleKind,
+  ProjectScheduleMutationInput,
+  ProjectScheduleRunStatus,
+  ProjectScheduleStatus,
+  ProjectScheduleView,
+  ProjectSeatView,
+  ProjectSeatsResult,
+  ProjectSenderKind,
+  ProjectSummaryView,
+  ReviewProjectDeliverableInput,
   RuleInput,
   SanitizationBlocker,
   ScopeView,
@@ -326,6 +356,369 @@ export function normalizeManifest(raw: unknown): HandoverManifestView {
   };
 }
 
+function parseBotAvatarRef(raw: string | null): { icon: string | null; color: string | null } {
+  if (!raw) return { icon: null, color: null };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const rawIcon = optStr(obj.icon);
+      const icon =
+        rawIcon && !/^(?:https?:\/\/|data:|blob:|\/)/i.test(rawIcon) ? rawIcon : null;
+      const color = optStr(obj.color);
+      return { icon, color };
+    }
+  } catch {
+    /* ignore malformed botAvatarRef */
+  }
+  return { icon: null, color: null };
+}
+
+export function normalizeProjectSeat(raw: unknown): ProjectSeatView {
+  const o = rec(raw);
+  const rawStatus = str(pick(o, "status"), "PENDING_AUTHORIZATION").trim().toUpperCase();
+  const rawOnline = pick(o, "instanceOnline", "instance_online", "online", "isOnline", "is_online");
+  const botAvatarRef = optStr(pick(o, "botAvatarRef", "bot_avatar_ref"));
+  const parsedAvatar = parseBotAvatarRef(botAvatarRef);
+  const rawIcon = optStr(pick(o, "botIcon", "bot_icon", "icon"));
+  const safeDirectIcon =
+    rawIcon && !/^(?:https?:\/\/|data:|blob:|\/)/i.test(rawIcon) ? rawIcon : null;
+  return {
+    seatId: str(pick(o, "seatId", "seat_id", "id")),
+    projectId: str(pick(o, "projectId", "project_id")),
+    instanceId: str(pick(o, "instanceId", "instance_id")),
+    ownerMemberId: str(pick(o, "ownerMemberId", "owner_member_id")),
+    ownerDisplayName: optStr(pick(o, "ownerDisplayName", "owner_display_name")),
+    primaryBotId: optStr(pick(o, "primaryBotId", "primary_bot_id")),
+    ownershipEpoch:
+      pick(o, "ownershipEpoch", "ownership_epoch") !== undefined
+        ? num(pick(o, "ownershipEpoch", "ownership_epoch"))
+        : null,
+    botDisplayName: optStr(pick(o, "botDisplayName", "bot_display_name")),
+    mentionHandle: optStr(pick(o, "mentionHandle", "mention_handle")),
+    status: rawStatus || "PENDING_AUTHORIZATION",
+    authorizedAt: optStr(pick(o, "authorizedAt", "authorized_at")),
+    authorizedBy: optStr(pick(o, "authorizedBy", "authorized_by")),
+    revokedAt: optStr(pick(o, "revokedAt", "revoked_at")),
+    instanceHealth: optStr(pick(o, "instanceHealth", "instance_health")),
+    online: typeof rawOnline === "boolean" ? rawOnline : null,
+    botAvatarRef,
+    botIcon: parsedAvatar.icon ?? safeDirectIcon,
+    botColor: parsedAvatar.color ?? optStr(pick(o, "botColor", "bot_color", "color")),
+    createdAt: optStr(pick(o, "createdAt", "created_at")),
+    updatedAt: optStr(pick(o, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeProjectSummary(raw: unknown): ProjectSummaryView {
+  const o = rec(raw);
+  const rawPart = str(pick(o, "participation"), "member").trim().toLowerCase();
+  const participation: ProjectParticipation = rawPart === "discoverable" ? "discoverable" : "member";
+  const rawStatus = str(pick(o, "status"), "ACTIVE").trim().toUpperCase();
+  return {
+    projectId: str(pick(o, "projectId", "project_id", "id")),
+    enterpriseId: str(pick(o, "enterpriseId", "enterprise_id")),
+    name: str(pick(o, "name"), str(pick(o, "projectId", "project_id", "id"))),
+    description: optStr(pick(o, "description")),
+    status: rawStatus || "ACTIVE",
+    visibilityScope: optStr(pick(o, "visibilityScope", "visibility_scope")),
+    chatChannelId: optStr(pick(o, "chatChannelId", "chat_channel_id")),
+    localChannelId: optStr(pick(o, "localChannelId", "local_channel_id")),
+    participation,
+    myRole: optStr(pick(o, "myRole", "my_role")),
+    mySeats: arr(pick(o, "mySeats", "my_seats")).map(normalizeProjectSeat),
+    pendingTaskCount: num(pick(o, "pendingTaskCount", "pending_task_count"), 0),
+    seatCount: num(pick(o, "seatCount", "seat_count"), 0),
+    authorizedSeatCount: num(pick(o, "authorizedSeatCount", "authorized_seat_count"), 0),
+    unreadCount: num(pick(o, "unreadCount", "unread_count"), 0),
+    lastSyncedSequence: num(pick(o, "lastSyncedSequence", "last_synced_sequence"), 0),
+    pairRoundLimit:
+      pick(o, "pairRoundLimit", "pair_round_limit") !== undefined
+        ? num(pick(o, "pairRoundLimit", "pair_round_limit"))
+        : null,
+    seatTextLimit:
+      pick(o, "seatTextLimit", "seat_text_limit") !== undefined
+        ? num(pick(o, "seatTextLimit", "seat_text_limit"))
+        : null,
+    historyBackfillLimit:
+      pick(o, "historyBackfillLimit", "history_backfill_limit") !== undefined
+        ? num(pick(o, "historyBackfillLimit", "history_backfill_limit"))
+        : null,
+    updatedAt: optStr(pick(o, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeProjectParticipant(raw: unknown): ProjectParticipantView | null {
+  const o = rec(raw);
+  const memberId = str(pick(o, "memberId", "member_id", "userId", "user_id", "id"));
+  if (!memberId) return null;
+  const role = optStr(pick(o, "projectRole", "project_role", "role", "memberRole"));
+  // Guests never appear in project chat or mention pickers.
+  if (role && role.trim().toUpperCase() === "GUEST") return null;
+  return {
+    memberId,
+    displayName: str(pick(o, "displayName", "display_name", "name"), memberId),
+    projectRole: role,
+  };
+}
+
+export function normalizeProjectMention(raw: unknown): ProjectMentionTarget | null {
+  const o = rec(raw);
+  const kind = str(o.kind).trim().toLowerCase();
+  if (kind === "seat") {
+    const seatId = str(pick(o, "seatId", "seat_id"));
+    if (!seatId) return null;
+    return {
+      kind: "seat",
+      seatId,
+      handle: optStr(o.handle),
+      displayName: optStr(pick(o, "displayName", "display_name")),
+    };
+  }
+  if (kind === "member") {
+    const memberId = str(pick(o, "memberId", "member_id"));
+    if (!memberId) return null;
+    return {
+      kind: "member",
+      memberId,
+      displayName: optStr(pick(o, "displayName", "display_name")),
+    };
+  }
+  return null;
+}
+
+function normalizeProjectCardRef(raw: unknown): ProjectCardRefView | null {
+  const o = rec(raw);
+  if (!Object.keys(o).length) return null;
+  return {
+    delegationId: optStr(pick(o, "delegationId", "delegation_id")),
+    deliveryId: optStr(pick(o, "deliveryId", "delivery_id")),
+    deliveryVersion:
+      pick(o, "deliveryVersion", "delivery_version") !== undefined
+        ? num(pick(o, "deliveryVersion", "delivery_version"))
+        : null,
+    reworkRound:
+      pick(o, "reworkRound", "rework_round") !== undefined
+        ? num(pick(o, "reworkRound", "rework_round"))
+        : null,
+    referencedMessageIds: strList(pick(o, "referencedMessageIds", "referenced_message_ids")),
+  };
+}
+
+function normalizePairRound(raw: unknown): PairRoundView | null {
+  const o = rec(raw);
+  if (!Object.keys(o).length) return null;
+  return {
+    current: num(o.current, 0),
+    limit: num(o.limit, 5),
+    final: bool(pick(o, "final", "isFinal", "is_final"), false),
+  };
+}
+
+export function normalizeProjectMessage(raw: unknown, index = 0): ProjectMessageView {
+  const o = rec(raw);
+  const rawSender = str(pick(o, "senderKind", "sender_kind"), "HUMAN").trim().toUpperCase();
+  const senderKind: ProjectSenderKind =
+    rawSender === "PRIMARY_BOT" ? "PRIMARY_BOT" : rawSender === "SYSTEM" ? "SYSTEM" : "HUMAN";
+  const rawType = str(pick(o, "messageType", "message_type"), "text").trim().toLowerCase();
+  const messageType: ProjectMessageType =
+    rawType === "task_card" ||
+    rawType === "delivery_card" ||
+    rawType === "decision_request" ||
+    rawType === "system"
+      ? rawType
+      : "text";
+  const metadataRaw = o.metadata;
+  const metadata =
+    metadataRaw && typeof metadataRaw === "object" && !Array.isArray(metadataRaw)
+      ? (metadataRaw as Record<string, unknown>)
+      : null;
+  const cardStatus =
+    optStr(pick(o, "cardStatus", "card_status")) ??
+    (metadata ? optStr(pick(metadata, "status", "cardStatus", "card_status")) : null);
+  return {
+    messageId: str(pick(o, "messageId", "message_id", "id"), `pmsg-${index}`),
+    projectId: str(pick(o, "projectId", "project_id")),
+    channelId: optStr(pick(o, "channelId", "channel_id")),
+    sequence: num(o.sequence, index),
+    senderKind,
+    senderMemberId: str(pick(o, "senderMemberId", "sender_member_id")),
+    senderSeatId: optStr(pick(o, "senderSeatId", "sender_seat_id")),
+    senderInstanceId: optStr(pick(o, "senderInstanceId", "sender_instance_id")),
+    senderBotId: optStr(pick(o, "senderBotId", "sender_bot_id")),
+    senderDisplay: str(pick(o, "senderDisplay", "sender_display"), "—"),
+    ownerDisplay: optStr(pick(o, "ownerDisplay", "owner_display")),
+    messageType,
+    content: str(o.content),
+    mentions: arr(o.mentions)
+      .map(normalizeProjectMention)
+      .filter((m): m is ProjectMentionTarget => m !== null),
+    cardRef: normalizeProjectCardRef(pick(o, "cardRef", "card_ref")),
+    cardStatus,
+    pairRound: normalizePairRound(pick(o, "pairRound", "pair_round")),
+    clientRequestId: optStr(pick(o, "clientRequestId", "client_request_id")),
+    metadata,
+    createdAt: str(pick(o, "createdAt", "created_at")),
+  };
+}
+
+/** True when a project summary represents a participating non-guest project chat. */
+export function isParticipatingProjectChat(project: ProjectSummaryView): boolean {
+  if (project.participation !== "member") return false;
+  if (project.myRole && project.myRole.trim().toUpperCase() === "GUEST") return false;
+  return Boolean(project.projectId);
+}
+
+function normalizeKnowledgeUploader(raw: unknown): ProjectKnowledgeUploaderView | null {
+  const o = rec(raw);
+  const memberId = str(pick(o, "memberId", "member_id", "userId", "id"));
+  const displayName = str(pick(o, "displayName", "display_name", "name"), memberId);
+  if (!memberId && !displayName) return null;
+  return { memberId, displayName };
+}
+
+function normalizeKnowledgeStorage(raw: unknown): ProjectKnowledgeStorageView {
+  const o = rec(raw);
+  return {
+    name: optStr(o.name),
+    configured: bool(o.configured, false),
+  };
+}
+
+export function normalizeProjectKnowledgeItem(raw: unknown): ProjectKnowledgeItemView {
+  const o = rec(raw);
+  const rawSource = str(pick(o, "sourceKind", "source_kind"), "UPLOAD").trim().toUpperCase();
+  return {
+    itemId: str(pick(o, "itemId", "item_id", "id")),
+    projectId: str(pick(o, "projectId", "project_id")),
+    fileName: str(pick(o, "fileName", "file_name", "name"), "untitled"),
+    mimeType: str(pick(o, "mimeType", "mime_type"), "application/octet-stream"),
+    sizeBytes: num(pick(o, "sizeBytes", "size_bytes"), 0),
+    sha256: str(o.sha256),
+    uploadedBy: normalizeKnowledgeUploader(pick(o, "uploadedBy", "uploaded_by")),
+    sourceKind: rawSource === "DELIVERY" ? "DELIVERY" : "UPLOAD",
+    sourceDeliveryId: optStr(pick(o, "sourceDeliveryId", "source_delivery_id")),
+    canDelete: bool(pick(o, "canDelete", "can_delete"), false),
+    createdAt: str(pick(o, "createdAt", "created_at")),
+    updatedAt: str(pick(o, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeProjectSchedule(raw: unknown): ProjectScheduleView {
+  const o = rec(raw);
+  const rawKind = str(pick(o, "scheduleKind", "schedule_kind"), "cron").trim().toLowerCase();
+  const scheduleKind: ProjectScheduleKind = rawKind === "interval" ? "interval" : "cron";
+  const rawStatus = str(o.status, "enabled").trim().toLowerCase();
+  const status: ProjectScheduleStatus =
+    rawStatus === "paused" || rawStatus === "disabled" || rawStatus === "enabled"
+      ? rawStatus
+      : "enabled";
+  const rawRunStatus = optStr(pick(o, "lastRunStatus", "last_run_status"));
+  const lastRunStatus: ProjectScheduleRunStatus | null = rawRunStatus
+    ? (rawRunStatus.toLowerCase() as ProjectScheduleRunStatus)
+    : null;
+  const rawInterval = pick(o, "intervalSeconds", "interval_seconds");
+  const rawHubSynced = pick(o, "hubSynced", "hub_synced");
+  return {
+    scheduleId: str(pick(o, "scheduleId", "schedule_id", "routineRef", "routine_ref", "id")),
+    projectId: str(pick(o, "projectId", "project_id")),
+    seatId: str(pick(o, "seatId", "seat_id")),
+    routineRef: str(pick(o, "routineRef", "routine_ref", "routineId", "routine_id", "scheduleId", "id")),
+    botDisplayName: optStr(pick(o, "botDisplayName", "bot_display_name")),
+    ownerMemberId: str(pick(o, "ownerMemberId", "owner_member_id")),
+    ownerDisplayName: optStr(pick(o, "ownerDisplayName", "owner_display_name")),
+    ownedByMe: bool(pick(o, "ownedByMe", "owned_by_me"), false),
+    name: str(o.name),
+    promptSummary: str(pick(o, "promptSummary", "prompt_summary", "prompt")),
+    scheduleKind,
+    cronExpression: optStr(pick(o, "cronExpression", "cron_expression")),
+    intervalSeconds: rawInterval !== undefined ? num(rawInterval) : null,
+    timezone: optStr(o.timezone),
+    status,
+    nextRunAt: optStr(pick(o, "nextRunAt", "next_run_at")),
+    lastRunAt: optStr(pick(o, "lastRunAt", "last_run_at")),
+    lastRunStatus,
+    updatedAt: str(pick(o, "updatedAt", "updated_at")),
+    hubSynced: typeof rawHubSynced === "boolean" ? rawHubSynced : true,
+    pendingDelete: bool(pick(o, "pendingDelete", "pending_delete"), false),
+  };
+}
+
+function normalizeRoutineExecution(raw: unknown, idx: number): RoutineExecutionView {
+  const o = rec(raw);
+  return {
+    id: str(pick(o, "id", "executionId", "execution_id"), `exec-${idx}`),
+    status: str(o.status, "unknown"),
+    startedAt: str(pick(o, "startedAt", "started_at", "ranAt", "ran_at", "createdAt", "created_at")),
+    finishedAt: optStr(pick(o, "finishedAt", "finished_at")),
+    error: optStr(pick(o, "error", "errorSummary", "error_summary")),
+  };
+}
+
+export function normalizeProjectScheduleDetail(
+  raw: unknown,
+  fallbackRoutineId: string,
+): ProjectScheduleDetailView {
+  const o = rec(raw);
+  const routineRec = rec(o.routine);
+  const scheduleRec = rec(o.schedule);
+  const src = Object.keys(routineRec).length > 0 ? routineRec : Object.keys(scheduleRec).length > 0 ? scheduleRec : o;
+  const schedule = Object.keys(scheduleRec).length > 0
+    ? normalizeProjectSchedule(scheduleRec)
+    : o.scheduleId || o.schedule_id || o.routineRef || o.routine_ref
+      ? normalizeProjectSchedule(o)
+      : null;
+
+  const rawKind = str(
+    pick(src, "scheduleKind", "schedule_kind") ?? schedule?.scheduleKind,
+    "cron",
+  )
+    .trim()
+    .toLowerCase();
+  const scheduleKind: ProjectScheduleKind = rawKind === "interval" ? "interval" : "cron";
+
+  const triggerCfg = rec(pick(src, "triggerConfig", "trigger_config"));
+  const cronList = strList(
+    pick(src, "cronExpressions", "cron_expressions", "schedules") ?? triggerCfg.schedules,
+  );
+  const singleCron = optStr(pick(src, "cronExpression", "cron_expression")) ?? schedule?.cronExpression ?? null;
+  const cronExpressions = cronList.length > 0 ? cronList : singleCron ? [singleCron] : [];
+
+  const rawInterval = pick(src, "intervalSeconds", "interval_seconds");
+  const intervalSeconds =
+    rawInterval !== undefined ? num(rawInterval) : (schedule?.intervalSeconds ?? null);
+
+  const rawEnabled = pick(src, "enabled");
+  const enabled =
+    typeof rawEnabled === "boolean"
+      ? rawEnabled
+      : (schedule?.status ?? str(src.status, "enabled").toLowerCase()) === "enabled";
+
+  const ownedByMe =
+    typeof pick(o, "ownedByMe", "owned_by_me") === "boolean"
+      ? bool(pick(o, "ownedByMe", "owned_by_me"))
+      : schedule?.ownedByMe ?? Object.keys(routineRec).length > 0;
+
+  const rawHubSynced = pick(o, "hubSynced", "hub_synced") ?? pick(src, "hubSynced", "hub_synced");
+  const hubSynced =
+    typeof rawHubSynced === "boolean" ? rawHubSynced : (schedule?.hubSynced ?? true);
+
+  return {
+    schedule,
+    routineId: str(pick(src, "id", "routineRef", "routine_ref"), fallbackRoutineId),
+    name: str(src.name ?? schedule?.name),
+    prompt: str(pick(src, "prompt", "promptSummary", "prompt_summary") ?? schedule?.promptSummary),
+    scheduleKind,
+    cronExpressions,
+    intervalSeconds,
+    timezone: optStr(src.timezone) ?? schedule?.timezone ?? null,
+    enabled,
+    ownedByMe,
+    hubSynced,
+    executions: arr(o.executions ?? o.runs).map(normalizeRoutineExecution),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -338,6 +731,7 @@ export interface KnowledgeDownload {
 }
 
 const BASE = "/api/enterprise";
+const HEADER_ENTERPRISE_SESSION = "x-botseat-enterprise-session";
 export const DELEGATION_DIRECTORY = BASE + "/collab/directory?forDelegation=true";
 const enc = encodeURIComponent;
 const jsonBody = (body: unknown): RequestInit => ({ body: JSON.stringify(body) });
@@ -371,13 +765,22 @@ export class KnowledgeIntegrityError extends Error {
 }
 
 /** Typed wrapper over the BotSeat Server `/api/enterprise/*` routes (never talks to Hub directly). */
-export function createEnterpriseClient(api: WorkspaceApi | null) {
+export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessionToken?: string | null) {
   const requestJson = api?.requestJson?.bind(api);
   const requestRaw = api?.requestRaw?.bind(api);
   if (!requestJson || !requestRaw) return null;
-  const get = <T>(path: string) => requestJson<T>(path, { method: "GET" });
-  const send = <T>(method: string, path: string, body?: unknown) =>
-    requestJson<T>(path, { method, ...(body === undefined ? {} : jsonBody(body)) });
+  const sessionHeaders = (): Record<string, string> | undefined => {
+    const token = (enterpriseSessionToken ?? api?.getAuthToken?.() ?? "").trim();
+    return token ? { [HEADER_ENTERPRISE_SESSION]: token } : undefined;
+  };
+  const get = <T>(path: string, extraHeaders?: Record<string, string>) =>
+    requestJson<T>(path, { method: "GET", ...(extraHeaders ? { headers: extraHeaders } : {}) });
+  const send = <T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>) =>
+    requestJson<T>(path, {
+      method,
+      ...(body === undefined ? {} : jsonBody(body)),
+      ...(extraHeaders ? { headers: extraHeaders } : {}),
+    });
 
   return {
     async projects() {
@@ -651,6 +1054,367 @@ export function createEnterpriseClient(api: WorkspaceApi | null) {
     async resumeHandoverManifest(outcomeRef: string): Promise<HandoverManifestView> {
       const raw = await send<Rec>("POST", `${BASE}/collab/handover-manifests/${enc(outcomeRef)}/resume`);
       return normalizeManifest(rec(raw).manifest);
+    },
+
+    // ---- project spaces & cross-instance project group chat (Hub Spec 014 / Spec 024) ----
+    async listProjects(): Promise<ProjectSummaryView[]> {
+      const raw = await get<unknown>(`${BASE}/projects`, sessionHeaders());
+      return listFrom(raw, "projects", "workspaces").map(normalizeProjectSummary);
+    },
+    async listProjectSeats(projectId: string): Promise<ProjectSeatsResult> {
+      const raw = rec(await get<unknown>(`${BASE}/projects/${enc(projectId)}/seats`, sessionHeaders()));
+      const seats = arr(raw.seats)
+        .map(normalizeProjectSeat)
+        .filter((s) => s.status !== "REMOVED");
+      const rawParticipants = arr(raw.participants ?? raw.members)
+        .map(normalizeProjectParticipant)
+        .filter((p): p is ProjectParticipantView => p !== null);
+      // Merge unique non-guest owners from active seats into participants so human owners are always mentionable.
+      const seenMembers = new Set(rawParticipants.map((p) => p.memberId));
+      const participants = [...rawParticipants];
+      for (const s of seats) {
+        if (s.ownerMemberId && !seenMembers.has(s.ownerMemberId)) {
+          seenMembers.add(s.ownerMemberId);
+          participants.push({
+            memberId: s.ownerMemberId,
+            displayName: s.ownerDisplayName || s.ownerMemberId,
+            projectRole: null,
+          });
+        }
+      }
+      return {
+        projectId: str(pick(raw, "projectId", "project_id"), projectId),
+        seats,
+        participants,
+      };
+    },
+    async setProjectSeatAuthorization(
+      projectId: string,
+      seatId: string,
+      action: "authorize" | "revoke",
+    ): Promise<ProjectSeatView> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/seats/${enc(seatId)}/authorization`,
+          { action },
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectSeat(raw.seat ?? raw);
+    },
+    async listProjectMessages(
+      projectId: string,
+      opts?: { afterSequence?: number; limit?: number },
+    ): Promise<ProjectMessagesResult> {
+      const params = new URLSearchParams();
+      if (opts?.afterSequence !== undefined) params.set("afterSequence", String(opts.afterSequence));
+      if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+      const qs = params.toString();
+      const raw = rec(
+        await get<unknown>(
+          `${BASE}/projects/${enc(projectId)}/messages${qs ? `?${qs}` : ""}`,
+          sessionHeaders(),
+        ),
+      );
+      const messages = arr(raw.messages).map((m, idx) => normalizeProjectMessage(m, idx));
+      return {
+        projectId: str(pick(raw, "projectId", "project_id"), projectId),
+        channelId: optStr(pick(raw, "channelId", "channel_id")),
+        localChannelId: optStr(pick(raw, "localChannelId", "local_channel_id")),
+        afterSequence: num(pick(raw, "afterSequence", "after_sequence"), opts?.afterSequence ?? 0),
+        latestSequence: num(
+          pick(raw, "latestSequence", "latest_sequence"),
+          messages.reduce((max, m) => Math.max(max, m.sequence), opts?.afterSequence ?? 0),
+        ),
+        messages,
+      };
+    },
+    async postProjectMessage(
+      projectId: string,
+      input: { content: string; mentions?: ProjectMentionTarget[]; clientRequestId?: string },
+    ): Promise<{ message: ProjectMessageView; created: boolean }> {
+      const body: Record<string, unknown> = { content: input.content };
+      if (input.mentions && input.mentions.length > 0) body.mentions = input.mentions;
+      if (input.clientRequestId) body.clientRequestId = input.clientRequestId;
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/messages`,
+          body,
+          sessionHeaders(),
+        ),
+      );
+      return {
+        message: normalizeProjectMessage(raw.message ?? raw, 0),
+        created: bool(raw.created, true),
+      };
+    },
+    async reviewProjectDeliverable(
+      projectId: string,
+      deliveryId: string,
+      input: ReviewProjectDeliverableInput,
+    ): Promise<Record<string, unknown>> {
+      const body: Record<string, unknown> = { decision: input.decision };
+      if (input.comment?.trim()) body.comment = input.comment.trim();
+      if (input.expectedLockVersion !== undefined) {
+        body.expectedLockVersion = input.expectedLockVersion;
+      }
+      return rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/deliveries/${enc(deliveryId)}/review`,
+          body,
+          sessionHeaders(),
+        ),
+      );
+    },
+
+    // ---- project knowledge base (Hub Spec 015 / Spec 024.1) ----
+    async listProjectKnowledge(
+      projectId: string,
+      opts?: { query?: string; cursor?: string; limit?: number },
+    ): Promise<ProjectKnowledgeListResult> {
+      const params = new URLSearchParams();
+      if (opts?.query?.trim()) params.set("query", opts.query.trim());
+      if (opts?.cursor) params.set("cursor", opts.cursor);
+      if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+      const qs = params.toString();
+      const raw = rec(
+        await get<unknown>(
+          `${BASE}/projects/${enc(projectId)}/knowledge${qs ? `?${qs}` : ""}`,
+          sessionHeaders(),
+        ),
+      );
+      return {
+        items: arr(raw.items).map(normalizeProjectKnowledgeItem),
+        nextCursor: optStr(pick(raw, "nextCursor", "next_cursor")),
+        storage: normalizeKnowledgeStorage(raw.storage),
+      };
+    },
+    async uploadProjectKnowledge(
+      projectId: string,
+      file: File,
+      onProgress?: (percent: number) => void,
+    ): Promise<ProjectKnowledgeItemView> {
+      const path = `${BASE}/projects/${enc(projectId)}/knowledge`;
+      const contentType = file.type || "application/octet-stream";
+      const encodedName = enc(file.name);
+      const baseUrl = api?.getBaseUrl?.();
+
+      // Use XMLHttpRequest in live HTTP mode (including relative URL when baseUrl is "")
+      // so large uploads stream real progress events.
+      if (onProgress && typeof baseUrl === "string" && typeof XMLHttpRequest !== "undefined") {
+        const uploadUrl = `${baseUrl.replace(/\/+$/, "")}${path}`;
+        const parsed = await new Promise<unknown>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", uploadUrl);
+          xhr.withCredentials = true;
+          xhr.setRequestHeader("Accept", "application/json");
+          xhr.setRequestHeader(CLIENT_CAPABILITIES_HEADER, DESKTOP_CLIENT_CAPABILITIES.join(","));
+          xhr.setRequestHeader("x-botseat-capabilities", "parallelTasksV1");
+          xhr.setRequestHeader("x-botseat-file-name", encodedName);
+          xhr.setRequestHeader("Content-Type", contentType);
+          const authToken = api?.getAuthToken?.();
+          if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+          const sh = sessionHeaders();
+          if (sh) {
+            for (const [k, v] of Object.entries(sh)) xhr.setRequestHeader(k, v);
+          }
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+            }
+          };
+          xhr.onerror = () =>
+            reject(
+              new BotSeatApiError({
+                code: "network_unreachable",
+                message: "Network request failed",
+                status: 0,
+              }),
+            );
+          xhr.onload = () => {
+            const text = xhr.responseText ?? "";
+            if (xhr.status >= 200 && xhr.status < 300) {
+              onProgress(100);
+              try {
+                resolve(text ? JSON.parse(text) : {});
+              } catch {
+                resolve({});
+              }
+              return;
+            }
+            type ErrBody = { code?: string; message?: string; details?: unknown };
+            let errObj: ErrBody | null = null;
+            try {
+              const body = JSON.parse(text) as { error?: ErrBody } & ErrBody;
+              errObj = body.error ?? (body.code || body.message ? body : null);
+            } catch {
+              errObj = null;
+            }
+            reject(
+              new BotSeatApiError({
+                code: errObj?.code ?? `http_${xhr.status}`,
+                message: errObj?.message ?? (text || `Request failed (${xhr.status})`),
+                status: xhr.status,
+                details: errObj?.details,
+              }),
+            );
+          };
+          xhr.send(file);
+        });
+        const o = rec(parsed);
+        return normalizeProjectKnowledgeItem(o.item ?? o);
+      }
+
+      onProgress?.(10);
+      const res = await requestRaw(path, {
+        method: "POST",
+        body: file,
+        headers: {
+          ...sessionHeaders(),
+          "x-botseat-file-name": encodedName,
+          "content-type": contentType,
+        },
+      });
+      onProgress?.(100);
+      const raw = rec(await res.json().catch(() => ({})));
+      return normalizeProjectKnowledgeItem(raw.item ?? raw);
+    },
+    async fetchProjectKnowledgeContent(
+      projectId: string,
+      itemId: string,
+      mode: "binary" | "text" = "binary",
+    ): Promise<{
+      bytes?: Uint8Array;
+      text?: ProjectKnowledgeTextContent;
+      contentType: string;
+      fileName: string;
+    }> {
+      const path = `${BASE}/projects/${enc(projectId)}/knowledge/${enc(itemId)}?mode=${mode}`;
+      if (mode === "text") {
+        const raw = rec(await get<unknown>(path, sessionHeaders()));
+        const text: ProjectKnowledgeTextContent = {
+          itemId: str(pick(raw, "itemId", "item_id"), itemId),
+          fileName: str(pick(raw, "fileName", "file_name"), itemId),
+          mimeType: str(pick(raw, "mimeType", "mime_type"), "text/plain"),
+          sizeBytes: num(pick(raw, "sizeBytes", "size_bytes"), 0),
+          content: str(raw.content),
+          truncated: bool(raw.truncated, false),
+        };
+        return { text, contentType: text.mimeType, fileName: text.fileName };
+      }
+      const res = await requestRaw(path, { method: "GET", headers: sessionHeaders() });
+      const buf = await res.arrayBuffer();
+      return {
+        bytes: new Uint8Array(buf),
+        contentType: res.headers.get("content-type") ?? "application/octet-stream",
+        fileName: fileNameFromDisposition(res.headers.get("content-disposition"), itemId),
+      };
+    },
+    async deleteProjectKnowledge(projectId: string, itemId: string): Promise<void> {
+      await send(
+        "DELETE",
+        `${BASE}/projects/${enc(projectId)}/knowledge/${enc(itemId)}`,
+        undefined,
+        sessionHeaders(),
+      );
+    },
+    async saveDeliveryToProjectKnowledge(
+      projectId: string,
+      deliveryId: string,
+    ): Promise<ProjectKnowledgeItemView> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/deliveries/${enc(deliveryId)}/knowledge`,
+          {},
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectKnowledgeItem(raw.item ?? raw);
+    },
+
+    // ---- project schedules (Hub Spec 015 / Spec 024.1) ----
+    async listProjectSchedules(projectId: string): Promise<ProjectScheduleView[]> {
+      const raw = await get<unknown>(
+        `${BASE}/projects/${enc(projectId)}/schedules`,
+        sessionHeaders(),
+      );
+      return listFrom(raw, "schedules", "items").map(normalizeProjectSchedule);
+    },
+    async getProjectScheduleDetail(
+      projectId: string,
+      routineId: string,
+    ): Promise<ProjectScheduleDetailView> {
+      const raw = await get<unknown>(
+        `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}`,
+        sessionHeaders(),
+      );
+      return normalizeProjectScheduleDetail(raw, routineId);
+    },
+    async createProjectSchedule(
+      projectId: string,
+      input: ProjectScheduleMutationInput,
+    ): Promise<ProjectScheduleView> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/schedules`,
+          input,
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectSchedule(raw.schedule ?? raw);
+    },
+    async updateProjectSchedule(
+      projectId: string,
+      routineId: string,
+      input: ProjectScheduleMutationInput,
+    ): Promise<ProjectScheduleView> {
+      const raw = rec(
+        await send<unknown>(
+          "PATCH",
+          `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}`,
+          input,
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectSchedule(raw.schedule ?? raw);
+    },
+    async deleteProjectSchedule(projectId: string, routineId: string): Promise<void> {
+      await send(
+        "DELETE",
+        `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}`,
+        undefined,
+        sessionHeaders(),
+      );
+    },
+    async toggleProjectSchedule(
+      projectId: string,
+      routineId: string,
+      enabled: boolean,
+    ): Promise<ProjectScheduleView | null> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}/toggle`,
+          { enabled },
+          sessionHeaders(),
+        ),
+      );
+      return raw.schedule || raw.scheduleId || raw.routineRef
+        ? normalizeProjectSchedule(raw.schedule ?? raw)
+        : null;
+    },
+    async testRunProjectSchedule(projectId: string, routineId: string): Promise<void> {
+      await send(
+        "POST",
+        `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}/test-run`,
+        {},
+        sessionHeaders(),
+      );
     },
   };
 }

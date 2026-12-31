@@ -6,6 +6,7 @@ import { ColleagueTag, colleagueSelectOptions } from "./ColleagueTag";
 import type { BotSummary } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
 import type { EnterpriseClient } from "./client";
+import { ProjectPicker } from "./ProjectPicker";
 import {
   ErrorBar,
   FieldLabel,
@@ -384,10 +385,14 @@ export function DelegationCard({
             );
           }}
         >
-          <Input
+          <ProjectPicker
+            client={client}
+            t={t}
             label={t("scopeProject")}
             value={nProject}
-            onChange={(e) => setNProject(e.target.value)}
+            onChange={setNProject}
+            allowEmpty
+            disabled={readOnly}
           />
           <Input
             label={t("scopeResourcesHint")}
@@ -495,7 +500,15 @@ export function DelegationCard({
             />
           </div>
           <p className="text-[12px] text-[var(--text-tertiary)]">{t("forwardScopeHint")}</p>
-          <Input label={t("scopeProject")} value={fwdProject} onChange={(e) => setFwdProject(e.target.value)} />
+          <ProjectPicker
+            client={client}
+            t={t}
+            label={t("scopeProject")}
+            value={fwdProject}
+            onChange={setFwdProject}
+            allowEmpty
+            disabled={readOnly}
+          />
           <Input
             label={t("scopeResourcesHint")}
             value={fwdResources}

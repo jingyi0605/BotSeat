@@ -56,4 +56,5 @@ zip = { workspace = true }
 [dev-dependencies]
 botseat-computer = { workspace = true }
 botseat-host-bridge = { workspace = true }
+botseat-worker = { workspace = true }
 tower = { workspace = true }

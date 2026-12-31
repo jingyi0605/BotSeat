@@ -18,6 +18,7 @@ import type {
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   SettingsWorkspaceSnapshot,
+  WorkspaceProjectTokenUsageItem,
   WorkspaceTokenUsageView,
 } from "../../lib/types";
 import { ProviderForm } from "../onboarding/ProviderForm";
@@ -87,16 +88,30 @@ export function EnterpriseUsageSection({
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [usage, setUsage] = useState<WorkspaceTokenUsageView | null>(null);
+  const [projectUsage, setProjectUsage] = useState<WorkspaceProjectTokenUsageItem[]>([]);
+  const [projectUsageStatus, setProjectUsageStatus] = useState<"idle" | "ready" | "unknown">("idle");
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
-    if (!api?.getWorkspaceTokenUsage) return;
+    if (!api?.getWorkspaceTokenUsage && !api?.getWorkspaceProjectTokenUsage) return;
     setLoading(true);
     try {
-      const res = await api.getWorkspaceTokenUsage();
-      setUsage(res);
-    } catch {
-      // Fallback to snapshot usage
+      const [summaryRes, projectsRes] = await Promise.allSettled([
+        api.getWorkspaceTokenUsage ? api.getWorkspaceTokenUsage() : Promise.resolve(null),
+        api.getWorkspaceProjectTokenUsage
+          ? api.getWorkspaceProjectTokenUsage("current_month")
+          : Promise.resolve(null),
+      ]);
+      if (summaryRes.status === "fulfilled" && summaryRes.value) {
+        setUsage(summaryRes.value);
+      }
+      if (projectsRes.status === "fulfilled" && projectsRes.value) {
+        setProjectUsage(Array.isArray(projectsRes.value.projects) ? projectsRes.value.projects : []);
+        setProjectUsageStatus(projectsRes.value.status === "unknown" ? "unknown" : "ready");
+      } else if (api.getWorkspaceProjectTokenUsage) {
+        setProjectUsage([]);
+        setProjectUsageStatus("unknown");
+      }
     } finally {
       setLoading(false);
     }
@@ -168,6 +183,44 @@ export function EnterpriseUsageSection({
           }
         />
       </SettingsGroup>
+      <div className="mt-4" data-testid="enterprise-project-usage-section">
+        <SectionLabel>{t("settingsEnterpriseProjectUsageTitle")}</SectionLabel>
+        <SettingsGroup testId="enterprise-project-usage-list">
+          {projectUsageStatus === "unknown" ? (
+            <SettingsRow
+              title={t("settingsEnterpriseProjectUsageUnavailable")}
+              control={
+                <span className="font-mono text-[12px] text-[var(--text-tertiary)]">
+                  {t("usageUnknown")}
+                </span>
+              }
+            />
+          ) : projectUsage.length === 0 ? (
+            <SettingsRow
+              title={t("settingsEnterpriseProjectUsageEmpty")}
+              control={
+                <span className="font-mono text-[12px] text-[var(--text-tertiary)]">0</span>
+              }
+            />
+          ) : (
+            projectUsage.map((item) => (
+              <SettingsRow
+                key={item.projectId}
+                title={item.projectName || item.projectId}
+                description={`${t("settingsUsageInputShort")} ${formatCompactTokens(item.inputTokens, t("usageUnknown"))} · ${t("settingsUsageOutputShort")} ${formatCompactTokens(item.outputTokens, t("usageUnknown"))}`}
+                control={
+                  <span
+                    data-testid={`enterprise-project-usage-row-${item.projectId}`}
+                    className="font-mono text-[13px] font-semibold text-[var(--text-primary)] tabular-nums"
+                  >
+                    {formatCompactTokens(item.totalTokens, t("usageUnknown"))}
+                  </span>
+                }
+              />
+            ))
+          )}
+        </SettingsGroup>
+      </div>
       <div className="mt-3 flex justify-end">
         <Button
           variant="secondary"

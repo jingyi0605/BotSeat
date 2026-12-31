@@ -10,7 +10,11 @@ pub mod hub_client;
 pub mod ownership_guard;
 pub mod plugin_routes;
 pub mod project;
+pub mod project_schedules;
 pub mod template_routes;
+
+// Spec 024 project space group-chat routes
+pub mod project_routes;
 
 use std::sync::Arc;
 
@@ -178,6 +182,83 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/internal/enterprise/collab/revocations",
             post(collab_routes::internal_handle_revocation),
+        )
+        // Project Space Primary-Bot Cross-Instance Group Chat (`Hub Spec 014` §3.3.5)
+        .route(
+            "/api/enterprise/projects",
+            get(project_routes::list_enterprise_projects),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/seats",
+            get(project_routes::list_project_seats),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/seats/{seat_id}/authorization",
+            post(project_routes::authorize_project_seat),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/messages",
+            get(project_routes::get_project_messages).post(project_routes::post_project_message),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/deliveries/{delivery_id}/review",
+            post(project_routes::review_project_deliverable_as_owner),
+        )
+        // Project Space Knowledge Base Proxy (`Spec 024.1` Task 2.1)
+        .route(
+            "/api/enterprise/projects/{id}/knowledge",
+            get(project_routes::list_project_knowledge)
+                .post(project_routes::upload_project_knowledge)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/knowledge/{item_id}",
+            get(project_routes::get_project_knowledge_content)
+                .delete(project_routes::delete_project_knowledge_item),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/knowledge/{item_id}/content",
+            get(project_routes::get_project_knowledge_content),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/deliveries/{delivery_id}/knowledge",
+            post(project_routes::save_delivery_to_project_knowledge),
+        )
+        // Project Space Registered Schedules (`Spec 024.1` Task 2.2)
+        .route(
+            "/api/enterprise/projects/{id}/schedules",
+            get(project_schedules::list_project_schedules)
+                .post(project_schedules::create_project_schedule),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/schedules/{routine_id}",
+            get(project_schedules::get_project_schedule)
+                .patch(project_schedules::patch_project_schedule)
+                .delete(project_schedules::delete_project_schedule),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/schedules/{routine_id}/toggle",
+            post(project_schedules::toggle_project_schedule),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/schedules/{routine_id}/test-run",
+            post(project_schedules::test_run_project_schedule),
+        )
+        .route(
+            "/api/internal/enterprise/projects/{id}/relay-reply",
+            post(project_routes::internal_relay_project_reply),
+        )
+        .route(
+            "/api/internal/enterprise/projects/{id}/knowledge/{item_id}/download",
+            get(project_routes::internal_download_project_knowledge),
+        )
+        .route(
+            "/api/internal/enterprise/projects/{id}/schedules/{routine_id}/check-gate",
+            post(project_schedules::internal_check_project_schedule_gate),
+        )
+        .route(
+            "/api/internal/enterprise/projects/{id}/schedules/{routine_id}/report-run",
+            post(project_schedules::internal_report_project_schedule_run),
         )
         // Receiving employee handover progress (Spec 011.1, read-only)
         .route(

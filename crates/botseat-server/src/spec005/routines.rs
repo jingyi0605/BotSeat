@@ -606,6 +606,17 @@ pub async fn patch_routine(
     Json(req): Json<PatchRoutineRequest>,
 ) -> ApiResult<Json<Value>> {
     let existing = verify_routine_owner(&state, &auth, routine_id).await?;
+    let project_meta = crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+        &existing.trigger_config,
+    );
+    if let Some(ref meta) = project_meta
+        && meta.pending_delete
+    {
+        return Err(ApiError::conflict(
+            "routine_pending_delete",
+            "Cannot edit a project schedule that is pending deletion",
+        ));
+    }
     if req.model.is_some()
         || req
             .trigger_config
@@ -642,7 +653,16 @@ pub async fn patch_routine(
         .unwrap_or(owner_tz);
 
     let new_schedule_kind = match req.schedule_kind.as_deref() {
-        Some(sk) => Some(sk.parse::<RoutineScheduleKind>()?),
+        Some(sk) => {
+            let parsed = sk.parse::<RoutineScheduleKind>()?;
+            if project_meta.is_some() && parsed == RoutineScheduleKind::Event {
+                return Err(ApiError::bad_request(
+                    "invalid_schedule_kind",
+                    "Project schedules only support 'cron' or 'interval' schedule kinds",
+                ));
+            }
+            Some(parsed)
+        }
         None => None,
     };
     let effective_kind = new_schedule_kind.unwrap_or(existing.schedule_kind);
@@ -659,6 +679,19 @@ pub async fn patch_routine(
         } else {
             merged_trigger_cfg = incoming_cfg;
         }
+        trigger_cfg_changed = true;
+    }
+    if let Some(ref meta) = project_meta
+        && let Some(obj) = merged_trigger_cfg.as_object_mut()
+    {
+        obj.insert(
+            "projectId".to_owned(),
+            Value::String(meta.project_id.clone()),
+        );
+        if let Some(ref sid) = meta.seat_id {
+            obj.insert("seatId".to_owned(), Value::String(sid.clone()));
+        }
+        obj.insert("hubSynced".to_owned(), Value::Bool(false));
         trigger_cfg_changed = true;
     }
     if let Some(m) = req.model {
@@ -748,7 +781,7 @@ pub async fn patch_routine(
     }
 
     let repo = Spec005RoutineRepo::new(state.pool.clone());
-    let updated = repo
+    let mut updated = repo
         .update_routine(
             routine_id,
             &UpdateRoutineInput {
@@ -771,6 +804,18 @@ pub async fn patch_routine(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    if let Some(ref meta) = project_meta {
+        let hub_synced =
+            crate::enterprise::project_schedules::sync_project_routine_after_local_update(
+                &state,
+                &auth.user_id,
+                &mut updated,
+                meta,
+            )
+            .await?;
+        state.wakeup.notify();
+        return Ok(Json(json!({ "routine": updated, "hubSynced": hub_synced })));
+    }
     state.wakeup.notify();
     Ok(Json(json!({ "routine": updated })))
 }
@@ -780,7 +825,26 @@ pub async fn delete_routine(
     Extension(auth): Extension<AuthContext>,
     Path(routine_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let existing = verify_routine_owner(&state, &auth, routine_id).await?;
+    if let Some(meta) = crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+        &existing.trigger_config,
+    ) {
+        let (hub_synced, pending_delete) =
+            crate::enterprise::project_schedules::delete_project_routine_with_hub_sync(
+                &state,
+                &auth.user_id,
+                &existing,
+                &meta,
+            )
+            .await?;
+        state.wakeup.notify();
+        return Ok(Json(json!({
+            "ok": true,
+            "routineId": routine_id,
+            "hubSynced": hub_synced,
+            "pendingDelete": pending_delete,
+        })));
+    }
     let repo = Spec005RoutineRepo::new(state.pool.clone());
     let _ = repo.delete_routine(routine_id).await?;
     state.wakeup.notify();
@@ -792,12 +856,35 @@ pub async fn pause_routine(
     Extension(auth): Extension<AuthContext>,
     Path(routine_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let existing = verify_routine_owner(&state, &auth, routine_id).await?;
+    let project_meta = crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+        &existing.trigger_config,
+    );
+    if let Some(ref meta) = project_meta
+        && meta.pending_delete
+    {
+        return Err(ApiError::conflict(
+            "routine_pending_delete",
+            "Cannot pause a project schedule that is pending deletion",
+        ));
+    }
     let repo = Spec005RoutineRepo::new(state.pool.clone());
-    let updated = repo
+    let mut updated = repo
         .set_routine_enabled(routine_id, false)
         .await?
         .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    if let Some(ref meta) = project_meta {
+        let hub_synced =
+            crate::enterprise::project_schedules::sync_project_routine_after_local_update(
+                &state,
+                &auth.user_id,
+                &mut updated,
+                meta,
+            )
+            .await?;
+        state.wakeup.notify();
+        return Ok(Json(json!({ "routine": updated, "hubSynced": hub_synced })));
+    }
     state.wakeup.notify();
     Ok(Json(json!({ "routine": updated })))
 }
@@ -808,12 +895,35 @@ pub async fn resume_routine(
     Path(routine_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let existing = verify_routine_owner(&state, &auth, routine_id).await?;
+    let project_meta = crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+        &existing.trigger_config,
+    );
+    if let Some(ref meta) = project_meta
+        && meta.pending_delete
+    {
+        return Err(ApiError::conflict(
+            "routine_pending_delete",
+            "Cannot resume a project schedule that is pending deletion",
+        ));
+    }
     let next_run = recompute_routine_next_run_at(&state.pool, &auth.user_id, &existing).await?;
     let repo = Spec005RoutineRepo::new(state.pool.clone());
-    let updated = repo
+    let mut updated = repo
         .set_routine_enabled_with_next_run(routine_id, true, Some(next_run))
         .await?
         .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    if let Some(ref meta) = project_meta {
+        let hub_synced =
+            crate::enterprise::project_schedules::sync_project_routine_after_local_update(
+                &state,
+                &auth.user_id,
+                &mut updated,
+                meta,
+            )
+            .await?;
+        state.wakeup.notify();
+        return Ok(Json(json!({ "routine": updated, "hubSynced": hub_synced })));
+    }
     state.wakeup.notify();
     Ok(Json(json!({ "routine": updated })))
 }

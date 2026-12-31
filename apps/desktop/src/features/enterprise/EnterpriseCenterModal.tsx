@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import {
   BookOpen,
@@ -28,6 +28,7 @@ import { ProjectSpacesPanel } from "./ProjectSpacesPanel";
 import { SubmissionPanel } from "./SubmissionPanel";
 import { TemplateCenterPanel } from "./TemplateCenterPanel";
 import { useEntT } from "./shared";
+import { ProjectSpacesCenter } from "./ProjectSpacesCenter";
 
 export type EnterprisePanelId =
   | "delegations"
@@ -37,7 +38,8 @@ export type EnterprisePanelId =
   | "rules"
   | "templates"
   | "submit"
-  | "handover";
+  | "handover"
+  | "project-spaces";
 
 const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
   { id: "delegations", icon: Send, label: "navDelegations" },
@@ -48,6 +50,7 @@ const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
   { id: "templates", icon: BookOpen, label: "navTemplates" },
   { id: "submit", icon: FileUp, label: "navSubmit" },
   { id: "handover", icon: PackageOpen, label: "navHandover" },
+  { id: "project-spaces", icon: FolderKanban, label: "navProjectSpaces" },
 ];
 
 export interface EnterpriseCenterModalProps {
@@ -56,6 +59,8 @@ export interface EnterpriseCenterModalProps {
   /** Enterprise-space gate: personal spaces render nothing and never fetch. */
   isEnterprise: boolean;
   api: WorkspaceApi | null;
+  /** Optional Hub enterprise session token forwarded on project-space API calls. */
+  sessionToken?: string | null;
   locale: Locale;
   bots: BotSummary[];
   /** Fail-closed pause flag: panels stay readable but writes are disabled. */
@@ -64,29 +69,45 @@ export interface EnterpriseCenterModalProps {
   refreshSeq: number;
   /** Select a bot and switch to its chat; the modal closes afterwards. */
   onOpenBot: (botId: string, prompt?: string, colleague?: DraftColleague) => void;
+  /** Select a project chat in the main workspace; the modal closes afterwards. */
+  onOpenProjectChat?: (projectId: string) => void;
+  /** Optional project to highlight inside the Project Spaces & Collaboration center. */
+  focusProjectId?: string | null;
   /** Called after a write so the shell can refresh its badge and bot list. */
   onChanged?: () => void;
   initialPanel?: EnterprisePanelId;
 }
 
-/** Enterprise collaboration center (Spec 011.1). Only reachable in enterprise spaces. */
+/** Enterprise collaboration center (Spec 011.1 / Spec 024). Only reachable in enterprise spaces. */
 export function EnterpriseCenterModal({
   open,
   onOpenChange,
   isEnterprise,
   api,
+  sessionToken,
   locale,
   bots,
   enterprisePaused,
   refreshSeq,
   onOpenBot,
+  onOpenProjectChat,
+  focusProjectId = null,
   onChanged,
   initialPanel = "delegations",
 }: EnterpriseCenterModalProps) {
   const t = useEntT(locale);
-  const client = useMemo(() => (api ? createEnterpriseClient(api) : null), [api]);
+  const client = useMemo(
+    () => (api ? createEnterpriseClient(api, sessionToken) : null),
+    [api, sessionToken],
+  );
   const [panel, setPanel] = useState<EnterprisePanelId>(initialPanel);
   const [composeFor, setComposeFor] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setPanel(initialPanel);
+    }
+  }, [open, initialPanel]);
 
   if (!isEnterprise) return null;
 
@@ -102,6 +123,12 @@ export function EnterpriseCenterModal({
     onOpenChange(false);
     onOpenBot(botId);
   };
+  const openProjectChat = onOpenProjectChat
+    ? (projectId: string) => {
+        onOpenChange(false);
+        onOpenProjectChat(projectId);
+      }
+    : undefined;
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -203,6 +230,18 @@ export function EnterpriseCenterModal({
                   />
                 ) : panel === "submit" ? (
                   <SubmissionPanel client={client} t={t} locale={locale} bots={bots} paused={enterprisePaused} />
+                ) : panel === "project-spaces" ? (
+                  <ProjectSpacesCenter
+                    client={client}
+                    t={t}
+                    locale={locale}
+                    bots={bots}
+                    paused={enterprisePaused}
+                    refreshSeq={refreshSeq}
+                    focusProjectId={focusProjectId}
+                    onOpenProjectChat={openProjectChat}
+                    onChanged={changed}
+                  />
                 ) : (
                   <HandoverPanel
                     client={client}

@@ -118,6 +118,39 @@ async fn build_token_usage_summary_response(
     Ok(resp)
 }
 
+/// `GET /api/v0/workspace/token-usage/projects?window=<label>`
+///
+/// Enterprise space only (`Hub Spec 014` Req 10.3): returns the caller's own read-only
+/// per-project token usage breakdown from Hub `GET /api/v1/me/token-usage/projects`.
+pub async fn get_workspace_token_usage_projects(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<TokenUsageSummaryQuery>,
+) -> ApiResult<Response> {
+    if !state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_collab_disabled",
+            "Per-project enterprise token usage is only available in enterprise spaces",
+        ));
+    }
+    let window_label = q
+        .window
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("current_month");
+    let view = state
+        .model_gateway
+        .hub_client
+        .fetch_employee_project_token_usage(&state.config, &auth.user_id, window_label)
+        .await;
+    let payload = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+    let mut resp = Json(payload).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageDetailsQuery {

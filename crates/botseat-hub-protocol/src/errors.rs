@@ -27,6 +27,29 @@ pub const ERR_ENTERPRISE_CUSTOM_MCP_BLOCKED: &str = "enterprise_custom_mcp_block
 pub const ERR_ENTERPRISE_PLUGIN_SOURCE_BLOCKED: &str = "enterprise_plugin_source_blocked";
 pub const ERR_PLUGIN_RUNTIME_UNAVAILABLE: &str = "plugin_runtime_unavailable";
 
+// Project space & primary-bot group chat (`Hub Spec 014` §5.1)
+pub const ERR_SEAT_NOT_AUTHORIZED: &str = "seat_not_authorized";
+pub const ERR_PRIMARY_BOT_REQUIRED: &str = "primary_bot_required";
+pub const ERR_PROJECT_ARCHIVED: &str = "project_archived";
+pub const ERR_PROJECT_ACCESS_FORBIDDEN: &str = "project_access_forbidden";
+pub const ERR_PAIR_DECISION_REQUIRED: &str = "pair_decision_required";
+pub const ERR_GUEST_ACTION_FORBIDDEN: &str = "guest_action_forbidden";
+pub const ERR_GUEST_CANNOT_HOLD_SEAT: &str = "guest_cannot_hold_seat";
+pub const ERR_MENTION_TARGET_NOT_FOUND: &str = "mention_target_not_found";
+pub const ERR_INSTANCE_NOT_OWNED_BY_MEMBER: &str = "instance_not_owned_by_member";
+pub const ERR_ADMIN_CANNOT_JOIN_PROJECT: &str = "admin_cannot_join_project";
+pub const ERR_ADMIN_CANNOT_POST: &str = "admin_cannot_post";
+
+// Project knowledge base & schedule registry (`Hub Spec 015` §5.1)
+pub const ERR_PROJECT_STORAGE_NOT_CONFIGURED: &str = "project_storage_not_configured";
+pub const ERR_PROJECT_STORAGE_UNAVAILABLE: &str = "project_storage_unavailable";
+pub const ERR_PROJECT_KNOWLEDGE_TOO_LARGE: &str = "project_knowledge_too_large";
+pub const ERR_PROJECT_KNOWLEDGE_NOT_FOUND: &str = "project_knowledge_not_found";
+pub const ERR_UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
+pub const ERR_STORAGE_REPOSITORY_IN_USE: &str = "storage_repository_in_use";
+pub const ERR_STORAGE_PROBE_FAILED: &str = "storage_probe_failed";
+pub const ERR_PROJECT_SCHEDULE_SEAT_MISMATCH: &str = "project_schedule_seat_mismatch";
+
 /// Errors produced by pure wire-protocol validation or optional cryptographic helpers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {

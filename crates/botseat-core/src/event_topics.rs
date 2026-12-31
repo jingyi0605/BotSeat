@@ -131,9 +131,15 @@ pub const PLUGIN_CONNECTION_DISCONNECTED: &str = "plugin.connection.disconnected
 pub const PLUGIN_WORK_CHANGED: &str = "plugin_work.changed";
 pub const EXTERNAL_DELIVERY_UPDATED: &str = "external.delivery.updated";
 
-// 10. Enterprise channels, delegations, skills, templates & handover (27)
+// 10. Enterprise channels, projects, delegations, skills, templates & handover (33)
 pub const ENTERPRISE_CHANNEL_SYNCED: &str = "enterprise.channel.synced";
 pub const ENTERPRISE_CHANNEL_REVOKED: &str = "enterprise.channel.revoked";
+pub const ENTERPRISE_PROJECT_MESSAGE_POSTED: &str = "enterprise.project.message_posted";
+pub const ENTERPRISE_PROJECT_CARD_UPDATED: &str = "enterprise.project.card_updated";
+pub const ENTERPRISE_PROJECT_SEAT_CHANGED: &str = "enterprise.project.seat_changed";
+pub const ENTERPRISE_PROJECT_STATE_CHANGED: &str = "enterprise.project.state_changed";
+pub const ENTERPRISE_PROJECT_KNOWLEDGE_CHANGED: &str = "enterprise.project.knowledge_changed";
+pub const ENTERPRISE_PROJECT_SCHEDULE_CHANGED: &str = "enterprise.project.schedule_changed";
 pub const ENTERPRISE_DELEGATION_CREATED: &str = "enterprise.delegation.created";
 pub const ENTERPRISE_DELEGATION_RECEIVED: &str = "enterprise.delegation.received";
 pub const ENTERPRISE_DELEGATION_ACCEPTED: &str = "enterprise.delegation.accepted";
@@ -305,9 +311,15 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     PLUGIN_CONNECTION_DISCONNECTED,
     PLUGIN_WORK_CHANGED,
     EXTERNAL_DELIVERY_UPDATED,
-    // 10. Enterprise (27)
+    // 10. Enterprise (33)
     ENTERPRISE_CHANNEL_SYNCED,
     ENTERPRISE_CHANNEL_REVOKED,
+    ENTERPRISE_PROJECT_MESSAGE_POSTED,
+    ENTERPRISE_PROJECT_CARD_UPDATED,
+    ENTERPRISE_PROJECT_SEAT_CHANGED,
+    ENTERPRISE_PROJECT_STATE_CHANGED,
+    ENTERPRISE_PROJECT_KNOWLEDGE_CHANGED,
+    ENTERPRISE_PROJECT_SCHEDULE_CHANGED,
     ENTERPRISE_DELEGATION_CREATED,
     ENTERPRISE_DELEGATION_RECEIVED,
     ENTERPRISE_DELEGATION_ACCEPTED,
@@ -382,7 +394,7 @@ mod tests {
 
         assert_eq!(public_set.len(), ALL_PUBLIC_EVENT_TOPICS.len());
         assert_eq!(internal_set.len(), ALL_INTERNAL_OUTCOME_TOPICS.len());
-        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 133);
+        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 139);
         assert_eq!(ALL_INTERNAL_OUTCOME_TOPICS.len(), 24);
 
         for topic in ALL_PUBLIC_EVENT_TOPICS {

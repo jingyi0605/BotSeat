@@ -66,6 +66,7 @@ pub struct RoutedModelRuntime {
     is_enterprise: bool,
     space_id: String,
     enterprise_id: Option<String>,
+    instance_id: Option<String>,
     hub_url: Option<String>,
     hub_instance_token: Option<String>,
     routed_gateway: Arc<RoutedLlmGateway>,
@@ -104,12 +105,18 @@ impl RoutedModelRuntime {
             is_enterprise: cfg.is_enterprise,
             space_id: cfg.space_id,
             enterprise_id: cfg.enterprise_id,
+            instance_id: None,
             hub_url: cfg.hub_url,
             hub_instance_token: cfg.hub_instance_token,
             routed_gateway,
             http,
             usage_projection,
         }
+    }
+
+    pub fn with_instance_id(mut self, instance_id: Option<String>) -> Self {
+        self.instance_id = instance_id.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn is_enterprise(&self) -> bool {
@@ -162,6 +169,8 @@ impl RoutedModelRuntime {
         capability_slot: &str,
         member_id: &str,
         invocation_id: &str,
+        bot_id: Option<Uuid>,
+        project_id: Option<&str>,
     ) -> Result<EnterpriseHubLease, CoreError> {
         let Some(hub_url) = self.hub_url.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Err(CoreError::unavailable(
@@ -178,18 +187,39 @@ impl RoutedModelRuntime {
             "{}/api/v1/models/authorize-invocation",
             hub_url.trim_end_matches('/')
         );
+        let mut payload = json!({
+            "capabilitySlot": capability_slot,
+            "enterpriseId": enterprise_id,
+            "memberId": member_id,
+            "invocationId": invocation_id,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ref inst) = self.instance_id {
+                obj.insert("instanceId".to_owned(), json!(inst));
+            }
+            if let Some(bid) = bot_id {
+                obj.insert("botId".to_owned(), json!(bid.to_string()));
+            }
+            if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("projectId".to_owned(), json!(pid));
+            }
+        }
         let mut req = self
             .http
             .post(&url)
             .timeout(Duration::from_secs(10))
-            .json(&json!({
-                "capabilitySlot": capability_slot,
-                "enterpriseId": enterprise_id,
-                "memberId": member_id,
-                "invocationId": invocation_id,
-            }));
+            .json(&payload);
         if let Some(tok) = self.hub_instance_token.as_deref() {
             req = req.bearer_auth(tok);
+        }
+        if let Some(ref inst) = self.instance_id {
+            req = req.header("x-botseat-instance-id", inst);
+        }
+        if let Some(bid) = bot_id {
+            req = req.header("x-botseat-bot-id", bid.to_string());
+        }
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-botseat-project-id", pid);
         }
 
         let resp = req.send().await.map_err(|e| {
@@ -390,6 +420,7 @@ pub struct TurnModelContext {
     pub voice_stream: Option<VoiceSpeechStreamContext>,
     pub preview_publisher: Option<PreviewPublisher>,
     pub cache_hints: Option<PromptCacheHints>,
+    pub project_id: Option<String>,
 }
 
 struct RoutedModelTurnProvider {
@@ -420,6 +451,8 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                     &self.ctx.capability,
                     &self.ctx.owner_user_id,
                     &invocation_id,
+                    self.ctx.bot_id,
+                    self.ctx.project_id.as_deref(),
                 )
                 .await?;
             let mut extra_headers = BTreeMap::new();
@@ -440,6 +473,21 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                 lease.enterprise_id.clone(),
             );
             extra_headers.insert("x-botseat-member-id".to_owned(), lease.member_id.clone());
+            if let Some(ref inst) = self.runtime.instance_id {
+                extra_headers.insert("x-botseat-instance-id".to_owned(), inst.clone());
+            }
+            if let Some(bid) = self.ctx.bot_id {
+                extra_headers.insert("x-botseat-bot-id".to_owned(), bid.to_string());
+            }
+            if let Some(pid) = self
+                .ctx
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra_headers.insert("x-botseat-project-id".to_owned(), pid.to_owned());
+            }
 
             let has_images = messages.iter().any(|m| !m.images.is_empty());
             let req = InferenceRequest {

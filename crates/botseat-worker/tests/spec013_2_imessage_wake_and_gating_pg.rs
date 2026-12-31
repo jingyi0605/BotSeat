@@ -269,6 +269,7 @@ fn frozen_tool_plan_has_messages_and_enterprise_gating_and_schema_parity() {
         subagent_type: None,
         is_silent_digest: false,
         user_message_id: None,
+        project_id: None,
     };
 
     // 1. has_messages = false -> ZERO Messages/Contacts tools listed

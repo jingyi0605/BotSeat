@@ -36,6 +36,7 @@ pub struct InternalToolTurnContext {
     pub subagent_type: Option<String>,
     pub is_silent_digest: bool,
     pub user_message_id: Option<Uuid>,
+    pub project_id: Option<String>,
 }
 
 impl InternalToolTurnContext {
@@ -384,6 +385,25 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
                 tools: cred_tools,
             });
         }
+        if ctx.run_origin == "routine"
+            && ctx.is_enterprise
+            && ctx.is_primary_bot
+            && ctx.project_id.is_some()
+        {
+            let mut ent_tools = vec![
+                contract_tool("ProjectSpaceListSeats", "enterprise", false, false),
+                contract_tool("ProjectSpaceListKnowledge", "enterprise", false, false),
+                contract_tool("ProjectSpaceReadKnowledge", "enterprise", false, true),
+            ];
+            ent_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            lazy_categories.push(InternalToolCategory {
+                id: "enterprise",
+                description:
+                    "Enterprise primary-bot project space inspection and knowledge base read tools."
+                        .to_owned(),
+                tools: ent_tools,
+            });
+        }
         return filter_plan(InternalToolPlan {
             direct_tools: tools,
             tier2_preloaded: Vec::new(),
@@ -650,6 +670,17 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
             },
             tools: ent_tools,
         });
+        if is_primary && let Some(cat) = lazy_categories.last_mut() {
+            cat.tools.extend([
+                contract_tool("ProjectSpaceListSeats", "enterprise", false, false),
+                contract_tool("ProjectSpaceListKnowledge", "enterprise", false, false),
+                contract_tool("ProjectSpaceReadKnowledge", "enterprise", false, true),
+                contract_tool("ProjectSpaceAssignTask", "enterprise", false, false),
+                contract_tool("ProjectSpaceSubmitDeliverable", "enterprise", false, false),
+                contract_tool("ProjectSpaceReviewDeliverable", "enterprise", false, false),
+            ]);
+            cat.tools.sort_by(|a, b| a.name.cmp(&b.name));
+        }
     }
 
     filter_plan(InternalToolPlan {
@@ -1101,6 +1132,7 @@ impl InternalToolsHttpClient {
             "isSubagent": ctx.is_subagent,
             "subagentType": ctx.subagent_type,
             "isCoordinatedAssignedTurn": ctx.group_mode == Some(GroupMode::Coordinated),
+            "projectId": ctx.project_id,
             "arguments": effective_args,
         }));
         if let Some(tok) = self
@@ -1818,6 +1850,7 @@ mod tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         }
     }
 
@@ -2077,6 +2110,7 @@ mod os_sandbox_prompt_tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let frozen = ctx.to_frozen_tool_plan_with_caps(true, false, false, true);
         assert!(frozen.has_sandbox);
@@ -2133,6 +2167,7 @@ mod os_sandbox_prompt_tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let no_transfer_frozen = ctx.to_frozen_tool_plan_with_task_config_and_transfers(
             true,
@@ -2323,6 +2358,7 @@ mod os_sandbox_prompt_tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let routine_ctx = base_ctx("routine");
 

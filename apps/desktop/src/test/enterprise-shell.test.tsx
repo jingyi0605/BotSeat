@@ -13,6 +13,7 @@ import { T, apiError, delegationRow, fakeEnterpriseApi } from "./enterprise-fixt
 afterEach(() => vi.restoreAllMocks());
 
 const emptyRoutes = {
+  "GET /api/enterprise/projects": { projects: [] },
   "GET /api/enterprise/collab/delegations": { delegations: [] },
   "GET /api/enterprise/collab/directory": { members: [] },
   "GET /api/enterprise/collab/channels": { channels: [] },
@@ -52,15 +53,28 @@ describe("EnterpriseCenterModal", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("shows the seven panels in an enterprise space (skills moved to plugin center) and loads delegations first", async () => {
+  it("shows the enterprise panels (skills moved to plugin center) and loads delegations first", async () => {
     const { api, find } = fakeEnterpriseApi(emptyRoutes);
     render(modal({ api: api as never }));
-    for (const id of ["delegations", "directory", "channels", "rules", "templates", "submit", "handover"]) {
+    for (const id of [
+      "delegations",
+      "projects",
+      "directory",
+      "channels",
+      "rules",
+      "templates",
+      "submit",
+      "handover",
+      "project-spaces",
+    ]) {
       expect(screen.getByTestId(`enterprise-tab-${id}`)).toBeVisible();
     }
     expect(screen.queryByTestId("enterprise-tab-skills")).toBeNull();
     await screen.findByTestId("enterprise-delegations");
     await waitFor(() => expect(find("GET", "/api/enterprise/collab/delegations").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByTestId("enterprise-tab-project-spaces"));
+    await screen.findByTestId("enterprise-project-spaces");
+    await screen.findByTestId("enterprise-rules");
     fireEvent.click(screen.getByTestId("enterprise-tab-handover"));
     await screen.findByTestId("enterprise-handover");
   });

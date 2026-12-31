@@ -184,6 +184,9 @@ pub const READ_ONLY_SAFE_TOOLS: &[&str] = &[
     "ListMachines",
     "ListMemory",
     "ListSections",
+    "ProjectSpaceListKnowledge",
+    "ProjectSpaceListSeats",
+    "ProjectSpaceReadKnowledge",
     "QueryOutcomes",
     "ReadAgentActivity",
     "ReadChannelAttachment",
@@ -222,6 +225,14 @@ pub fn is_strictly_read_only_tool(tool_name: &str, args: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         return !writes_file;
+    }
+    if tool_name == "ProjectSpaceReadKnowledge" {
+        let saves_to_workspace = args
+            .get("saveToWorkspace")
+            .or_else(|| args.get("save_to_workspace"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return !saves_to_workspace;
     }
     READ_ONLY_SAFE_TOOLS.contains(&tool_name)
 }
@@ -524,6 +535,12 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "InvokeEnterpriseTemplate",
     "ListEnterpriseDelegations",
     "PrepareEnterpriseDelegation",
+    "ProjectSpaceAssignTask",
+    "ProjectSpaceListKnowledge",
+    "ProjectSpaceListSeats",
+    "ProjectSpaceReadKnowledge",
+    "ProjectSpaceReviewDeliverable",
+    "ProjectSpaceSubmitDeliverable",
     "SearchEnterpriseTemplates",
     // Tier 3 sandbox, desktop & browser
     "AwaitShell",
@@ -660,6 +677,18 @@ mod tests {
         ));
         assert!(is_strictly_read_only_tool("ReadSkill", &json!({})));
         assert!(!is_strictly_read_only_tool("Shell", &json!({})));
+        assert!(is_strictly_read_only_tool(
+            "ProjectSpaceListKnowledge",
+            &json!({})
+        ));
+        assert!(is_strictly_read_only_tool(
+            "ProjectSpaceReadKnowledge",
+            &json!({"itemId": "k1"})
+        ));
+        assert!(!is_strictly_read_only_tool(
+            "ProjectSpaceReadKnowledge",
+            &json!({"itemId": "k1", "saveToWorkspace": true})
+        ));
     }
 
     #[test]

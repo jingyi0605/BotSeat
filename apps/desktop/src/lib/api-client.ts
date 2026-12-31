@@ -221,6 +221,7 @@ import type {
   WebToolKind,
   WebToolStrategy,
   WireProductEvent,
+  WorkspaceProjectTokenUsageView,
   WorkspaceTokenUsageView,
 } from "./types";
 import { PLUGIN_CATEGORY_IDS } from "./types";
@@ -901,6 +902,8 @@ export interface WorkspaceApi {
   requestJson?<T = unknown>(path: string, init?: RequestInit): Promise<T>;
   /** Generic authenticated request returning the raw `Response` (multipart upload / binary download). */
   requestRaw?(path: string, init?: RequestInit): Promise<Response>;
+  /** Current bearer/session token used by the HTTP transport, if any. */
+  getAuthToken?(): string | null;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
   getEnterpriseInstanceProvisionStatus?(
@@ -1414,6 +1417,7 @@ export interface WorkspaceApi {
   getFeatureSettings?(): Promise<FeatureSettingsView>;
   patchFeatureSettings?(patch: Record<string, unknown>): Promise<FeatureSettingsView>;
   getWorkspaceTokenUsage?(window?: string): Promise<WorkspaceTokenUsageView>;
+  getWorkspaceProjectTokenUsage?(window?: string): Promise<WorkspaceProjectTokenUsageView>;
   getPersonalTokenUsageDetails?(
     period: PersonalUsagePeriod,
     tzOffsetMinutes: number,
@@ -1718,6 +1722,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  getAuthToken(): string | null {
+    return this.getToken();
   }
 
   buildHeaders(extra?: Record<string, string>): HeadersInit {
@@ -4645,6 +4653,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<WorkspaceTokenUsageView>(`/api/v0/workspace/token-usage${query}`, {
       method: "GET",
     });
+  }
+
+  async getWorkspaceProjectTokenUsage(
+    window = "current_month",
+  ): Promise<WorkspaceProjectTokenUsageView> {
+    const query = window ? `?window=${encodeURIComponent(window)}` : "";
+    return this.request<WorkspaceProjectTokenUsageView>(
+      `/api/v0/workspace/token-usage/projects${query}`,
+      {
+        method: "GET",
+      },
+    );
   }
 
   async getPersonalTokenUsageDetails(
