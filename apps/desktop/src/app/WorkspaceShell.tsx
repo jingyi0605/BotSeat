@@ -3172,6 +3172,7 @@ export function WorkspaceShell({
               enterprisePaused={enterprisePaused}
               bots={snapshot?.bots ?? []}
               initialView={pluginsInitialView}
+              onChanged={() => void refreshSnapshot()}
               onUseRecipe={(prompt) => {
                 setPluginsOpen(false);
                 setActiveSection("chat");
