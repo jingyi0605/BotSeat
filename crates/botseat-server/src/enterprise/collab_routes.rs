@@ -1439,7 +1439,9 @@ fn event_topic_for_inbound_collab(kind: InboundCollabEventType) -> Option<&'stat
         InboundCollabEventType::ProjectMessagePosted
         | InboundCollabEventType::ProjectCardUpdated
         | InboundCollabEventType::ProjectSeatChanged
-        | InboundCollabEventType::ProjectStateChanged => None,
+        | InboundCollabEventType::ProjectStateChanged
+        | InboundCollabEventType::ProjectKnowledgeChanged
+        | InboundCollabEventType::ProjectScheduleChanged => None,
     }
 }
 

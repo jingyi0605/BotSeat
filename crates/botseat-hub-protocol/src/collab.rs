@@ -38,6 +38,10 @@ pub enum InboundCollabEventType {
     ProjectSeatChanged,
     /// Project space lifecycle state changed (`Hub Spec 014`).
     ProjectStateChanged,
+    /// Project space knowledge base item added or deleted (`Hub Spec 015`).
+    ProjectKnowledgeChanged,
+    /// Project space registered schedule upserted, deleted, or paused (`Hub Spec 015`).
+    ProjectScheduleChanged,
 }
 
 impl InboundCollabEventType {
@@ -65,6 +69,8 @@ impl InboundCollabEventType {
             "project.card_updated" => Some(Self::ProjectCardUpdated),
             "project.seat_changed" => Some(Self::ProjectSeatChanged),
             "project.state_changed" => Some(Self::ProjectStateChanged),
+            "project.knowledge_changed" => Some(Self::ProjectKnowledgeChanged),
+            "project.schedule_changed" => Some(Self::ProjectScheduleChanged),
             _ => None,
         }
     }
@@ -87,10 +93,12 @@ impl InboundCollabEventType {
             Self::ProjectCardUpdated => "project.card_updated",
             Self::ProjectSeatChanged => "project.seat_changed",
             Self::ProjectStateChanged => "project.state_changed",
+            Self::ProjectKnowledgeChanged => "project.knowledge_changed",
+            Self::ProjectScheduleChanged => "project.schedule_changed",
         }
     }
 
-    /// Returns `true` for project space group chat events (`Hub Spec 014`).
+    /// Returns `true` for project space events (`Hub Spec 014`, `Hub Spec 015`).
     pub const fn is_project_event(&self) -> bool {
         matches!(
             self,
@@ -98,6 +106,8 @@ impl InboundCollabEventType {
                 | Self::ProjectCardUpdated
                 | Self::ProjectSeatChanged
                 | Self::ProjectStateChanged
+                | Self::ProjectKnowledgeChanged
+                | Self::ProjectScheduleChanged
         )
     }
 
@@ -111,7 +121,9 @@ impl InboundCollabEventType {
             | Self::ProjectMessagePosted
             | Self::ProjectCardUpdated
             | Self::ProjectSeatChanged
-            | Self::ProjectStateChanged => None,
+            | Self::ProjectStateChanged
+            | Self::ProjectKnowledgeChanged
+            | Self::ProjectScheduleChanged => None,
             Self::DelegationAccepted => Some("accepted"),
             Self::DelegationRejected => Some("rejected"),
             Self::DelegationProgress => Some("in_progress"),
@@ -227,6 +239,14 @@ mod tests {
             (
                 InboundCollabEventType::ProjectStateChanged,
                 "project.state_changed",
+            ),
+            (
+                InboundCollabEventType::ProjectKnowledgeChanged,
+                "project.knowledge_changed",
+            ),
+            (
+                InboundCollabEventType::ProjectScheduleChanged,
+                "project.schedule_changed",
             ),
         ];
         for (variant, wire) in cases {

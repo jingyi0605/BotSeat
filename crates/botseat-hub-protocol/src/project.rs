@@ -325,6 +325,304 @@ pub struct ReportPrimaryBotRequest {
     pub bot_display_name: Option<String>,
 }
 
+// ============================================================================
+// Project Space Knowledge Base & Schedule Registry (`Hub Spec 015` §3.3)
+// ============================================================================
+
+/// Maximum UTF-8 byte length returned by `GET .../knowledge/{itemId}/content?mode=text` (64 KiB).
+pub const PROJECT_KNOWLEDGE_TEXT_MAX_BYTES: usize = 64 * 1024;
+
+/// Origin of a project knowledge item (`Hub Spec 015` §3.2 / §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProjectKnowledgeSourceKind {
+    Upload,
+    Delivery,
+}
+
+impl ProjectKnowledgeSourceKind {
+    /// Canonical wire string representation.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upload => "UPLOAD",
+            Self::Delivery => "DELIVERY",
+        }
+    }
+
+    /// Parse canonical wire string (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "UPLOAD" => Some(Self::Upload),
+            "DELIVERY" => Some(Self::Delivery),
+            _ => None,
+        }
+    }
+}
+
+/// Uploader identity attached to a `ProjectKnowledgeItemView`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeUploader {
+    pub member_id: String,
+    pub display_name: String,
+}
+
+/// Storage configuration summary returned with project knowledge listings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeStorageInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub configured: bool,
+}
+
+/// Single file entry in a project space knowledge base (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeItemView {
+    pub item_id: String,
+    pub project_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    #[serde(default)]
+    pub uploaded_by: Option<ProjectKnowledgeUploader>,
+    pub source_kind: ProjectKnowledgeSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_delivery_id: Option<String>,
+    #[serde(default)]
+    pub can_delete: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Paginated response returned by `GET /api/v1/projects/{id}/knowledge` (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeListResult {
+    #[serde(default)]
+    pub items: Vec<ProjectKnowledgeItemView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub storage: ProjectKnowledgeStorageInfo,
+}
+
+/// Text-mode content response returned by `GET /api/v1/projects/{id}/knowledge/{itemId}/content?mode=text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeTextContent {
+    pub item_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// Action carried by `project.knowledge_changed` inbound events (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKnowledgeChangeAction {
+    Added,
+    Deleted,
+}
+
+/// Payload carried by `project.knowledge_changed` inbound events (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeChangedEvent {
+    pub project_id: String,
+    pub item_id: String,
+    pub action: ProjectKnowledgeChangeAction,
+}
+
+/// Schedule trigger kind for a registered project routine (`Hub Spec 015` §3.2 / §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScheduleKind {
+    Cron,
+    Interval,
+}
+
+impl ProjectScheduleKind {
+    /// Canonical wire string representation.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cron => "cron",
+            Self::Interval => "interval",
+        }
+    }
+
+    /// Parse canonical wire string (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cron" => Some(Self::Cron),
+            "interval" => Some(Self::Interval),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of a registered project routine (`Hub Spec 015` §3.2 / §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScheduleStatus {
+    Enabled,
+    Disabled,
+    Paused,
+}
+
+impl ProjectScheduleStatus {
+    /// Canonical wire string representation.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Paused => "paused",
+        }
+    }
+
+    /// Parse canonical wire string (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "enabled" => Some(Self::Enabled),
+            "disabled" => Some(Self::Disabled),
+            "paused" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
+/// Execution outcome reported by an instance for a project routine run (`Hub Spec 015` §3.2 / §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScheduleRunStatus {
+    Succeeded,
+    Failed,
+    SkippedUnauthorized,
+    SkippedPaused,
+}
+
+impl ProjectScheduleRunStatus {
+    /// Canonical wire string representation.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::SkippedUnauthorized => "skipped_unauthorized",
+            Self::SkippedPaused => "skipped_paused",
+        }
+    }
+
+    /// Parse canonical wire string (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "skipped_unauthorized" => Some(Self::SkippedUnauthorized),
+            "skipped_paused" => Some(Self::SkippedPaused),
+            _ => None,
+        }
+    }
+}
+
+/// Registered project routine summary returned by Hub (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleView {
+    pub schedule_id: String,
+    pub project_id: String,
+    pub seat_id: String,
+    pub routine_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_display_name: Option<String>,
+    pub owner_member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default)]
+    pub owned_by_me: bool,
+    pub name: String,
+    #[serde(default)]
+    pub prompt_summary: String,
+    pub schedule_kind: ProjectScheduleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub status: ProjectScheduleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_status: Option<ProjectScheduleRunStatus>,
+    pub updated_at: String,
+}
+
+/// Response returned by `GET /api/v1/projects/{id}/schedules` (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleListResult {
+    #[serde(default)]
+    pub items: Vec<ProjectScheduleView>,
+}
+
+/// Request sent by an instance to `PUT /api/v1/projects/{id}/schedules/{routineRef}` (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleUpsert {
+    pub seat_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub prompt_summary: String,
+    pub schedule_kind: ProjectScheduleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub status: ProjectScheduleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+}
+
+/// Request sent by an instance to `POST /api/v1/projects/{id}/schedules/{routineRef}/runs` (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleRunReport {
+    pub seat_id: String,
+    pub status: ProjectScheduleRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+}
+
+/// Action carried by `project.schedule_changed` inbound events (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScheduleChangeAction {
+    Upserted,
+    Deleted,
+    Paused,
+}
+
+/// Payload carried by `project.schedule_changed` inbound events (`Hub Spec 015` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleChangedEvent {
+    pub project_id: String,
+    pub seat_id: String,
+    pub routine_ref: String,
+    pub action: ProjectScheduleChangeAction,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +876,247 @@ mod tests {
     }
 
     #[test]
+    fn project_knowledge_dtos_camel_case_round_trip() {
+        for (kind, wire) in [
+            (ProjectKnowledgeSourceKind::Upload, "UPLOAD"),
+            (ProjectKnowledgeSourceKind::Delivery, "DELIVERY"),
+        ] {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(ProjectKnowledgeSourceKind::parse(wire), Some(kind));
+            assert_eq!(
+                ProjectKnowledgeSourceKind::parse(&wire.to_ascii_lowercase()),
+                Some(kind)
+            );
+        }
+        assert_eq!(ProjectKnowledgeSourceKind::parse("OTHER"), None);
+
+        let item = ProjectKnowledgeItemView {
+            item_id: "item-1".to_owned(),
+            project_id: "proj-1".to_owned(),
+            file_name: "architecture.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            size_bytes: 2048,
+            sha256: "deadbeef".to_owned(),
+            uploaded_by: Some(ProjectKnowledgeUploader {
+                member_id: "mem-1".to_owned(),
+                display_name: "Alice".to_owned(),
+            }),
+            source_kind: ProjectKnowledgeSourceKind::Delivery,
+            source_delivery_id: Some("dlv-1".to_owned()),
+            can_delete: true,
+            created_at: "2026-12-31T10:00:00Z".to_owned(),
+            updated_at: "2026-12-31T10:05:00Z".to_owned(),
+        };
+        let list = ProjectKnowledgeListResult {
+            items: vec![item],
+            next_cursor: Some("cursor-2".to_owned()),
+            storage: ProjectKnowledgeStorageInfo {
+                name: Some("S3 Primary".to_owned()),
+                configured: true,
+            },
+        };
+        let list_val = serde_json::to_value(&list).expect("serialize knowledge list");
+        assert_eq!(list_val["nextCursor"], json!("cursor-2"));
+        assert_eq!(list_val["storage"]["name"], json!("S3 Primary"));
+        assert_eq!(list_val["storage"]["configured"], json!(true));
+        assert_eq!(list_val["items"][0]["itemId"], json!("item-1"));
+        assert_eq!(list_val["items"][0]["fileName"], json!("architecture.md"));
+        assert_eq!(list_val["items"][0]["sizeBytes"], json!(2048));
+        assert_eq!(list_val["items"][0]["sourceKind"], json!("DELIVERY"));
+        assert_eq!(list_val["items"][0]["sourceDeliveryId"], json!("dlv-1"));
+        assert_eq!(list_val["items"][0]["canDelete"], json!(true));
+        assert_eq!(
+            list_val["items"][0]["uploadedBy"],
+            json!({ "memberId": "mem-1", "displayName": "Alice" })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProjectKnowledgeListResult>(list_val)
+                .expect("deserialize knowledge list"),
+            list
+        );
+
+        let system_item: ProjectKnowledgeItemView = serde_json::from_value(json!({
+            "itemId": "item-2",
+            "projectId": "proj-1",
+            "fileName": "notes.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 12,
+            "sha256": "abc123",
+            "uploadedBy": null,
+            "sourceKind": "UPLOAD",
+            "canDelete": false,
+            "createdAt": "2026-12-31T10:00:00Z",
+            "updatedAt": "2026-12-31T10:00:00Z"
+        }))
+        .expect("deserialize null uploader item");
+        assert!(system_item.uploaded_by.is_none());
+        assert_eq!(system_item.source_kind, ProjectKnowledgeSourceKind::Upload);
+        let serialized_null = serde_json::to_value(&system_item).expect("re-serialize null item");
+        assert_eq!(serialized_null["uploadedBy"], Value::Null);
+
+        let text = ProjectKnowledgeTextContent {
+            item_id: "item-1".to_owned(),
+            file_name: "architecture.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            size_bytes: 90_000,
+            content: "# Heading\nBody".to_owned(),
+            truncated: true,
+        };
+        let text_val = serde_json::to_value(&text).expect("serialize text content");
+        assert_eq!(text_val["itemId"], json!("item-1"));
+        assert_eq!(text_val["sizeBytes"], json!(90_000));
+        assert_eq!(text_val["truncated"], json!(true));
+        assert_eq!(
+            serde_json::from_value::<ProjectKnowledgeTextContent>(text_val)
+                .expect("deserialize text content"),
+            text
+        );
+
+        let ev = ProjectKnowledgeChangedEvent {
+            project_id: "proj-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            action: ProjectKnowledgeChangeAction::Added,
+        };
+        let ev_val = serde_json::to_value(&ev).expect("serialize knowledge changed");
+        assert_eq!(
+            ev_val,
+            json!({ "projectId": "proj-1", "itemId": "item-1", "action": "added" })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProjectKnowledgeChangedEvent>(ev_val)
+                .expect("deserialize knowledge changed"),
+            ev
+        );
+    }
+
+    #[test]
+    fn project_schedule_dtos_camel_case_round_trip() {
+        for (kind, wire) in [
+            (ProjectScheduleKind::Cron, "cron"),
+            (ProjectScheduleKind::Interval, "interval"),
+        ] {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(ProjectScheduleKind::parse(wire), Some(kind));
+        }
+        for (status, wire) in [
+            (ProjectScheduleStatus::Enabled, "enabled"),
+            (ProjectScheduleStatus::Disabled, "disabled"),
+            (ProjectScheduleStatus::Paused, "paused"),
+        ] {
+            assert_eq!(status.as_str(), wire);
+            assert_eq!(ProjectScheduleStatus::parse(wire), Some(status));
+        }
+        for (run_status, wire) in [
+            (ProjectScheduleRunStatus::Succeeded, "succeeded"),
+            (ProjectScheduleRunStatus::Failed, "failed"),
+            (
+                ProjectScheduleRunStatus::SkippedUnauthorized,
+                "skipped_unauthorized",
+            ),
+            (ProjectScheduleRunStatus::SkippedPaused, "skipped_paused"),
+        ] {
+            assert_eq!(run_status.as_str(), wire);
+            assert_eq!(ProjectScheduleRunStatus::parse(wire), Some(run_status));
+        }
+
+        let view = ProjectScheduleView {
+            schedule_id: "sched-1".to_owned(),
+            project_id: "proj-1".to_owned(),
+            seat_id: "seat-1".to_owned(),
+            routine_ref: "rt-1".to_owned(),
+            bot_display_name: Some("Jarvis".to_owned()),
+            owner_member_id: "mem-1".to_owned(),
+            owner_display_name: Some("Alice".to_owned()),
+            owned_by_me: true,
+            name: "Daily standup".to_owned(),
+            prompt_summary: "Summarize project progress".to_owned(),
+            schedule_kind: ProjectScheduleKind::Cron,
+            cron_expression: Some("0 9 * * 1-5".to_owned()),
+            interval_seconds: None,
+            timezone: Some("Asia/Shanghai".to_owned()),
+            status: ProjectScheduleStatus::Enabled,
+            next_run_at: Some("2027-01-01T01:00:00Z".to_owned()),
+            last_run_at: Some("2026-12-31T01:00:00Z".to_owned()),
+            last_run_status: Some(ProjectScheduleRunStatus::Succeeded),
+            updated_at: "2026-12-31T01:05:00Z".to_owned(),
+        };
+        let list = ProjectScheduleListResult { items: vec![view] };
+        let list_val = serde_json::to_value(&list).expect("serialize schedule list");
+        assert_eq!(list_val["items"][0]["scheduleId"], json!("sched-1"));
+        assert_eq!(list_val["items"][0]["routineRef"], json!("rt-1"));
+        assert_eq!(list_val["items"][0]["ownedByMe"], json!(true));
+        assert_eq!(list_val["items"][0]["scheduleKind"], json!("cron"));
+        assert_eq!(list_val["items"][0]["cronExpression"], json!("0 9 * * 1-5"));
+        assert_eq!(list_val["items"][0]["status"], json!("enabled"));
+        assert_eq!(list_val["items"][0]["lastRunStatus"], json!("succeeded"));
+        assert_eq!(
+            serde_json::from_value::<ProjectScheduleListResult>(list_val)
+                .expect("deserialize schedule list"),
+            list
+        );
+
+        let upsert = ProjectScheduleUpsert {
+            seat_id: "seat-1".to_owned(),
+            name: "Hourly check".to_owned(),
+            prompt_summary: "Check open tasks".to_owned(),
+            schedule_kind: ProjectScheduleKind::Interval,
+            cron_expression: None,
+            interval_seconds: Some(3600),
+            timezone: Some("UTC".to_owned()),
+            status: ProjectScheduleStatus::Enabled,
+            next_run_at: Some("2026-12-31T12:00:00Z".to_owned()),
+        };
+        let upsert_val = serde_json::to_value(&upsert).expect("serialize upsert");
+        assert_eq!(upsert_val["seatId"], json!("seat-1"));
+        assert_eq!(upsert_val["scheduleKind"], json!("interval"));
+        assert_eq!(upsert_val["intervalSeconds"], json!(3600));
+        assert!(upsert_val.get("cronExpression").is_none());
+        assert_eq!(
+            serde_json::from_value::<ProjectScheduleUpsert>(upsert_val)
+                .expect("deserialize upsert"),
+            upsert
+        );
+
+        let report = ProjectScheduleRunReport {
+            seat_id: "seat-1".to_owned(),
+            status: ProjectScheduleRunStatus::SkippedUnauthorized,
+            ran_at: Some("2026-12-31T12:00:00Z".to_owned()),
+            next_run_at: Some("2026-12-31T13:00:00Z".to_owned()),
+            error_summary: Some("Seat authorization revoked".to_owned()),
+        };
+        let report_val = serde_json::to_value(&report).expect("serialize run report");
+        assert_eq!(report_val["seatId"], json!("seat-1"));
+        assert_eq!(report_val["status"], json!("skipped_unauthorized"));
+        assert_eq!(
+            serde_json::from_value::<ProjectScheduleRunReport>(report_val)
+                .expect("deserialize run report"),
+            report
+        );
+
+        let ev = ProjectScheduleChangedEvent {
+            project_id: "proj-1".to_owned(),
+            seat_id: "seat-1".to_owned(),
+            routine_ref: "rt-1".to_owned(),
+            action: ProjectScheduleChangeAction::Paused,
+        };
+        let ev_val = serde_json::to_value(&ev).expect("serialize schedule changed");
+        assert_eq!(
+            ev_val,
+            json!({
+                "projectId": "proj-1",
+                "seatId": "seat-1",
+                "routineRef": "rt-1",
+                "action": "paused"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProjectScheduleChangedEvent>(ev_val)
+                .expect("deserialize schedule changed"),
+            ev
+        );
+    }
+
+    #[test]
     fn json_schemas_generate_without_error() {
         let _ = schemars::schema_for!(ProjectSeatStatus);
         let _ = schemars::schema_for!(ProjectSeat);
@@ -590,5 +1129,14 @@ mod tests {
         let _ = schemars::schema_for!(SubmitProjectDeliverableRequest);
         let _ = schemars::schema_for!(ReviewProjectDeliverableRequest);
         let _ = schemars::schema_for!(ReportPrimaryBotRequest);
+        let _ = schemars::schema_for!(ProjectKnowledgeItemView);
+        let _ = schemars::schema_for!(ProjectKnowledgeListResult);
+        let _ = schemars::schema_for!(ProjectKnowledgeTextContent);
+        let _ = schemars::schema_for!(ProjectKnowledgeChangedEvent);
+        let _ = schemars::schema_for!(ProjectScheduleView);
+        let _ = schemars::schema_for!(ProjectScheduleListResult);
+        let _ = schemars::schema_for!(ProjectScheduleUpsert);
+        let _ = schemars::schema_for!(ProjectScheduleRunReport);
+        let _ = schemars::schema_for!(ProjectScheduleChangedEvent);
     }
 }
