@@ -506,10 +506,13 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "UpdateGroupMemory",
     "UpdateGroupTask",
     // Tier 3 enterprise
+    "FindEnterpriseColleagues",
     "GetEnterpriseTemplate",
     "InstallEnterpriseSkill",
     "InstallEnterpriseTemplate",
     "InvokeEnterpriseTemplate",
+    "ListEnterpriseDelegations",
+    "PrepareEnterpriseDelegation",
     "SearchEnterpriseTemplates",
     // Tier 3 sandbox, desktop & browser
     "AwaitShell",
