@@ -89,10 +89,14 @@ import {
   DetailSection,
   DetailSteps,
 } from "../plugins/DetailBlocks";
+import { createEnterpriseClient } from "../enterprise/client";
+import { SkillsPanel } from "../enterprise/SkillsPanel";
+import { useEntT } from "../enterprise/shared";
 
 export type PluginCenterView =
   | "featured"
   | "all"
+  | "skill-market"
   | "explore"
   | "installed"
   | "skills"
@@ -113,6 +117,8 @@ export interface PluginsViewProps {
   showDevelopPlugins?: boolean;
   /** Close handler when rendered inside `PluginCenterModal`. */
   onClose?: () => void;
+  /** Called after enterprise skill install/uninstall so the parent shell can refresh state. */
+  onChanged?: () => void;
   /** Fill main Bot chat composer with a usage tip prompt (without auto-sending). */
   onUseRecipe?: (prompt: string) => void;
 }
@@ -122,10 +128,24 @@ export interface PluginCenterModalProps extends Omit<PluginsViewProps, "onClose"
   onOpenChange: (open: boolean) => void;
 }
 
-type SkillScope = "all" | "shared" | "bot" | "plugin";
+type SkillScope = "all" | "enterprise" | "shared" | "bot" | "plugin";
+
+const isEnterpriseSkill = (skill: PluginSkillSummary): boolean =>
+  Boolean(skill.sourcePluginId?.startsWith("enterprise_skill:"));
+
+const enterpriseSkillAssetKeyOf = (skill: PluginSkillSummary): string | null =>
+  skill.sourcePluginId?.startsWith("enterprise_skill:")
+    ? skill.sourcePluginId.slice("enterprise_skill:".length)
+    : null;
 
 const skillScopeOf = (skill: PluginSkillSummary): Exclude<SkillScope, "all"> =>
-  skill.sourcePluginId ? "plugin" : skill.botId ? "bot" : "shared";
+  isEnterpriseSkill(skill)
+    ? "enterprise"
+    : skill.sourcePluginId
+      ? "plugin"
+      : skill.botId
+        ? "bot"
+        : "shared";
 
 const ATTENTION_STATES = new Set(["needs_auth", "error", "revoked"]);
 const FEATURED_RECOMMENDATION_COUNT = 6;
@@ -193,14 +213,25 @@ export function PluginsView({
   initialView = "featured",
   showDevelopPlugins = import.meta.env.DEV,
   onClose,
+  onChanged,
   onUseRecipe,
 }: PluginsViewProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const entT = useEntT(locale);
+  const enterpriseClient = useMemo(
+    () => (isEnterprise && api ? createEnterpriseClient(api) : null),
+    [api, isEnterprise],
+  );
   const { showToast, dismissToast, toastPortal, contextValue } = usePluginToast(locale);
   const [view, setView] = useState<PluginCenterView>(initialView);
   useEffect(() => {
     setView(initialView);
   }, [initialView]);
+  useEffect(() => {
+    if (view === "skill-market" && !isEnterprise) {
+      setView("featured");
+    }
+  }, [isEnterprise, view]);
   const [query, setQuery] = useState("");
   const [plugins, setPlugins] = useState<PluginItem[] | null>(null);
   const [featuredIds, setFeaturedIds] = useState<string[]>([]);
@@ -507,6 +538,9 @@ export function PluginsView({
     if (searching) return { title: t("pcResults"), desc: `“${query.trim()}”` };
     if (view === "featured") return { title: t("pcNavFeatured"), desc: t("pcFeaturedDesc") };
     if (view === "all") return { title: t("pcNavAll"), desc: t("pcAllDesc") };
+    if (view === "skill-market") {
+      return { title: t("pcNavSkillMarket"), desc: t("pcSkillMarketDesc") };
+    }
     if (view === "explore") {
       return {
         title: t("pcNavExplore"),
@@ -760,6 +794,34 @@ export function PluginsView({
             <EmptyState icon={<Blocks strokeWidth={1.6} />} title={t("pcEmptyCategory")} />
           )}
         </>
+      );
+    }
+
+    if (view === "skill-market") {
+      return enterpriseClient ? (
+        <>
+          {enterprisePaused ? (
+            <Banner tone="warning" className="mb-4" data-testid="enterprise-paused-banner">
+              {entT("pausedBanner")}
+            </Banner>
+          ) : null}
+          <SkillsPanel
+            client={enterpriseClient}
+            t={entT}
+            bots={bots}
+            paused={enterprisePaused}
+            embedded
+            enterpriseTagLabel={t("pcSkillEnterprise")}
+            onChanged={() => {
+              void reload();
+              onChanged?.();
+            }}
+          />
+        </>
+      ) : (
+        <Banner tone="info" data-testid="enterprise-demo-unsupported">
+          {entT("demoUnsupported")}
+        </Banner>
       );
     }
 
@@ -1073,14 +1135,19 @@ export function PluginsView({
 
   const renderSkillRow = (skill: PluginSkillSummary) => {
     const scope = skillScopeOf(skill);
-    const readonly = scope === "plugin";
+    const enterpriseSkill = scope === "enterprise";
+    const enterpriseAssetKey = enterpriseSkillAssetKeyOf(skill);
+    const readonly = scope === "plugin" || enterpriseSkill;
     return (
-      <div className="bs-settings-row bs-skill-row" key={skill.id}>
+      <div className="bs-settings-row bs-skill-row" key={skill.id} data-testid={`my-skill-row-${skill.id}`}>
         <div className="flex min-w-0 items-center gap-3">
           <span
             className="bs-plugin-mark"
             data-size="sm"
-            style={markStyle(scope === "plugin" ? 262 : scope === "bot" ? 146 : 214, 70)}
+            style={markStyle(
+              enterpriseSkill || scope === "plugin" ? 262 : scope === "bot" ? 146 : 214,
+              70,
+            )}
             aria-hidden="true"
           >
             <Wand2 strokeWidth={1.75} />
@@ -1090,6 +1157,11 @@ export function PluginsView({
               <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
                 {skill.name}
               </span>
+              {enterpriseSkill ? (
+                <Badge size="sm" tone="enterprise" data-testid={`skill-enterprise-tag-${skill.id}`}>
+                  {t("pcSkillEnterprise")}
+                </Badge>
+              ) : null}
               <span className="truncate font-mono text-micro text-[var(--text-tertiary)]">
                 /{skill.slug}
               </span>
@@ -1100,18 +1172,48 @@ export function PluginsView({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Badge size="sm" tone={scope === "shared" ? "accent" : scope === "bot" ? "success" : "neutral"}>
-            {scope === "shared"
-              ? t("pcSkillShared")
-              : scope === "bot"
-                ? botName(skill.botId)
-                : t("pcSkillPlugin")}
-          </Badge>
+          {enterpriseSkill ? (
+            skill.botId ? (
+              <Badge size="sm" tone="success">
+                {botName(skill.botId)}
+              </Badge>
+            ) : (
+              <Badge size="sm" tone="accent">
+                {t("pcSkillShared")}
+              </Badge>
+            )
+          ) : (
+            <Badge
+              size="sm"
+              tone={scope === "shared" ? "accent" : scope === "bot" ? "success" : "neutral"}
+            >
+              {scope === "shared"
+                ? t("pcSkillShared")
+                : scope === "bot"
+                  ? botName(skill.botId)
+                  : t("pcSkillPlugin")}
+            </Badge>
+          )}
           {readonly ? (
-            <span className="text-micro text-[var(--text-tertiary)] inline-flex items-center gap-1">
-              <Lock className="w-3 h-3" strokeWidth={1.75} />
-              {t("pcSkillReadonly")}
-            </span>
+            enterpriseSkill && enterpriseAssetKey && enterpriseClient ? (
+              <ConfirmIconButton
+                label={t("pcUninstall")}
+                confirmLabel={t("pcConfirmUninstall")}
+                busy={busy === skill.id}
+                disabled={enterprisePaused}
+                onConfirm={() =>
+                  void mutate(skill.id, async () => {
+                    await enterpriseClient.uninstallSkill(enterpriseAssetKey);
+                    onChanged?.();
+                  })
+                }
+              />
+            ) : (
+              <span className="text-micro text-[var(--text-tertiary)] inline-flex items-center gap-1">
+                <Lock className="w-3 h-3" strokeWidth={1.75} />
+                {enterpriseSkill ? t("pcSkillEnterpriseReadonly") : t("pcSkillReadonly")}
+              </span>
+            )
           ) : (
             <>
               <IconButton
@@ -1141,6 +1243,7 @@ export function PluginsView({
   const renderSkills = () => {
     const counts = {
       all: skills.length,
+      enterprise: skills.filter((s) => skillScopeOf(s) === "enterprise").length,
       shared: skills.filter((s) => skillScopeOf(s) === "shared").length,
       bot: skills.filter((s) => skillScopeOf(s) === "bot").length,
       plugin: skills.filter((s) => skillScopeOf(s) === "plugin").length,
@@ -1156,6 +1259,9 @@ export function PluginsView({
             onChange={setSkillFilter}
             options={[
               { value: "all", label: `${t("pcSkillFilterAll")} ${counts.all}` },
+              ...(isEnterprise || counts.enterprise > 0
+                ? [{ value: "enterprise" as const, label: `${t("pcSkillEnterprise")} ${counts.enterprise}` }]
+                : []),
               { value: "shared", label: `${t("pcSkillShared")} ${counts.shared}` },
               { value: "bot", label: `${t("pcSkillBot")} ${counts.bot}` },
               { value: "plugin", label: `${t("pcSkillPlugin")} ${counts.plugin}` },
@@ -1195,6 +1301,7 @@ export function PluginsView({
       key={id}
       type="button"
       className="bs-settings-nav-item"
+      data-testid={`plugin-nav-${id}`}
       aria-current={!searching && view === id ? "page" : undefined}
       onClick={() => go(id)}
     >
@@ -1229,6 +1336,7 @@ export function PluginsView({
         <div className="bs-plugin-rail-label">{t("pcNavBrowse")}</div>
         {navItem("featured", <Sparkles strokeWidth={1.75} />, t("pcNavFeatured"))}
         {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), botseatPluginsCount)}
+        {isEnterprise && navItem("skill-market", <Wand2 strokeWidth={1.75} />, t("pcNavSkillMarket"))}
         {api?.getOnlineDirectory &&
           navItem(
             "explore",

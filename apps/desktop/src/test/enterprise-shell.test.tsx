@@ -52,16 +52,15 @@ describe("EnterpriseCenterModal", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("shows the eight panels in an enterprise space and loads delegations first", async () => {
+  it("shows the seven panels in an enterprise space (skills moved to plugin center) and loads delegations first", async () => {
     const { api, find } = fakeEnterpriseApi(emptyRoutes);
     render(modal({ api: api as never }));
-    for (const id of ["delegations", "directory", "channels", "rules", "templates", "submit", "skills", "handover"]) {
+    for (const id of ["delegations", "directory", "channels", "rules", "templates", "submit", "handover"]) {
       expect(screen.getByTestId(`enterprise-tab-${id}`)).toBeVisible();
     }
+    expect(screen.queryByTestId("enterprise-tab-skills")).toBeNull();
     await screen.findByTestId("enterprise-delegations");
     await waitFor(() => expect(find("GET", "/api/enterprise/collab/delegations").length).toBeGreaterThan(0));
-    fireEvent.click(screen.getByTestId("enterprise-tab-skills"));
-    await screen.findByTestId("enterprise-skills");
     fireEvent.click(screen.getByTestId("enterprise-tab-handover"));
     await screen.findByTestId("enterprise-handover");
   });

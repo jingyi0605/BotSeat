@@ -8,7 +8,6 @@ import {
   PackageOpen,
   Send,
   ShieldCheck,
-  Wand2,
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -23,7 +22,6 @@ import { createEnterpriseClient } from "./client";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { DirectoryPanel } from "./DirectoryPanel";
 import { HandoverPanel } from "./HandoverPanel";
-import { SkillsPanel } from "./SkillsPanel";
 import { SubmissionPanel } from "./SubmissionPanel";
 import { TemplateCenterPanel } from "./TemplateCenterPanel";
 import { useEntT } from "./shared";
@@ -35,7 +33,6 @@ export type EnterprisePanelId =
   | "rules"
   | "templates"
   | "submit"
-  | "skills"
   | "handover";
 
 const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
@@ -45,7 +42,6 @@ const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
   { id: "rules", icon: ShieldCheck, label: "navRules" },
   { id: "templates", icon: BookOpen, label: "navTemplates" },
   { id: "submit", icon: FileUp, label: "navSubmit" },
-  { id: "skills", icon: Wand2, label: "navSkills" },
   { id: "handover", icon: PackageOpen, label: "navHandover" },
 ];
 
@@ -190,8 +186,6 @@ export function EnterpriseCenterModal({
                   />
                 ) : panel === "submit" ? (
                   <SubmissionPanel client={client} t={t} locale={locale} bots={bots} paused={enterprisePaused} />
-                ) : panel === "skills" ? (
-                  <SkillsPanel client={client} t={t} bots={bots} paused={enterprisePaused} onChanged={changed} />
                 ) : (
                   <HandoverPanel
                     client={client}
