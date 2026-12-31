@@ -328,6 +328,7 @@ class MarkdownView extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
+    final d = theme.density;
     final ink = p.isDark ? const Color(0xFFF2F2F7) : const Color(0xFF1C1C1C);
     final body = baseStyle ??
         theme.typography.body.copyWith(
@@ -340,7 +341,7 @@ class MarkdownView extends StatelessWidget {
     final children = <Widget>[];
     for (var i = 0; i < blocks.length; i++) {
       final b = blocks[i];
-      if (i > 0) children.add(SizedBox(height: b.type == 'h' ? 15 : 11));
+      if (i > 0) children.add(SizedBox(height: b.type == 'h' ? d.markdownHeadingGap : d.markdownParagraphGap));
       switch (b.type) {
         case 'h':
           final size = b.level <= 1 ? 18.0 : (b.level == 2 ? 16.0 : 14.5);
@@ -371,7 +372,7 @@ class MarkdownView extends StatelessWidget {
             children: <Widget>[
               for (var j = 0; j < b.items.length; j++)
                 Padding(
-                  padding: EdgeInsets.only(bottom: j < b.items.length - 1 ? 6 : 0),
+                  padding: EdgeInsets.only(bottom: j < b.items.length - 1 ? d.markdownListItemGap : 0),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[

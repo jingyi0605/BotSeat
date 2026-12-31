@@ -21,12 +21,13 @@ class GroupedSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
+    final d = theme.density;
     final solid = GlassQualityScope.of(context) == GlassQuality.solidAccessible;
     final rows = <Widget>[];
     for (var i = 0; i < children.length; i++) {
       if (i > 0) {
         final prev = children[i - 1];
-        final inset = prev is GroupedRow && prev.hasLeadingIcon ? 53.0 : 14.0;
+        final inset = prev is GroupedRow && prev.hasLeadingIcon ? (14.0 + d.groupedIconBox + 11.0) : 14.0;
         rows.add(Padding(
           padding: EdgeInsets.only(left: inset),
           child: SizedBox(height: 0.5, child: ColoredBox(color: p.settingsBorder)),
@@ -42,7 +43,7 @@ class GroupedSection extends StatelessWidget {
         children: <Widget>[
           if (header != null)
             Padding(
-              padding: const EdgeInsets.fromLTRB(26, 15, 26, 5),
+              padding: EdgeInsets.fromLTRB(26, d.groupHeaderTop, 26, d.groupHeaderBottom),
               child: Text(header!, style: theme.typography.groupHeader),
             ),
           Container(
@@ -118,21 +119,22 @@ class _GroupedRowState extends State<GroupedRow> {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final t = theme.typography;
+    final d = theme.density;
     final titleColor = widget.destructive ? p.danger : p.text;
     Widget? leading = widget.leading;
     if (leading == null && widget.icon != null) {
       leading = Container(
-        width: BotSeatMetrics.groupedIconBox,
-        height: BotSeatMetrics.groupedIconBox,
+        width: d.groupedIconBox,
+        height: d.groupedIconBox,
         decoration: BoxDecoration(
           color: widget.iconBackground ?? p.surface,
           borderRadius: BorderRadius.circular(7),
         ),
-        child: Icon(widget.icon, size: 17, color: widget.iconColor ?? p.text),
+        child: Icon(widget.icon, size: d.groupedIconSize, color: widget.iconColor ?? p.text),
       );
     }
     final row = ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: BotSeatMetrics.groupedRowMinHeight),
+      constraints: BoxConstraints(minHeight: d.groupedRowMinHeight),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14),
         child: Row(
@@ -140,7 +142,7 @@ class _GroupedRowState extends State<GroupedRow> {
             if (leading != null) ...<Widget>[leading, const SizedBox(width: 11)],
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 9),
+                padding: EdgeInsets.symmetric(vertical: d.groupedRowVerticalPadding),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
@@ -153,7 +155,7 @@ class _GroupedRowState extends State<GroupedRow> {
                           overflow: TextOverflow.ellipsis,
                         ),
                     if (widget.subtitle != null) ...<Widget>[
-                      const SizedBox(height: 1),
+                      SizedBox(height: d.groupedRowSubtitleGap),
                       Text(widget.subtitle!, style: t.caption, maxLines: 2, overflow: TextOverflow.ellipsis),
                     ],
                   ],
@@ -216,10 +218,11 @@ class StatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
+    final d = theme.density;
     final colors = theme.palette.status(tone);
     return Container(
-      height: BotSeatMetrics.tagHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
+      height: d.tagHeight,
+      padding: EdgeInsets.symmetric(horizontal: d.tagPaddingX),
       alignment: Alignment.center,
       decoration: BoxDecoration(color: colors.background, borderRadius: BorderRadius.circular(5)),
       child: Text(label, style: theme.typography.tag.copyWith(color: colors.foreground), maxLines: 1),
@@ -238,12 +241,13 @@ class CountBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
+    final h = theme.density.badgeHeight;
     return Container(
-      constraints: const BoxConstraints(minWidth: 18),
-      height: 18,
+      constraints: BoxConstraints(minWidth: h),
+      height: h,
       padding: const EdgeInsets.symmetric(horizontal: 5),
       alignment: Alignment.center,
-      decoration: BoxDecoration(color: dark ? p.primary : p.unread, borderRadius: BorderRadius.circular(9)),
+      decoration: BoxDecoration(color: dark ? p.primary : p.unread, borderRadius: BorderRadius.circular(h / 2)),
       child: Text(
         count > 99 ? '99+' : '$count',
         style: theme.typography.badge.copyWith(color: dark ? p.onPrimary : const Color(0xFFFFFFFF)),
@@ -303,12 +307,13 @@ class _GlassSegmentedControlState<T> extends State<GlassSegmentedControl<T>> wit
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
+    final d = theme.density;
     const pad = 2.5;
     return SizedBox(
       height: BotSeatMetrics.minTouchTarget,
       child: Center(
         child: Container(
-          height: BotSeatMetrics.segmentHeight + pad * 2,
+          height: d.segmentHeight + pad * 2,
           padding: const EdgeInsets.all(pad),
           decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(999)),
           child: LayoutBuilder(
@@ -444,7 +449,7 @@ class _SearchPillFieldState extends State<SearchPillField> {
           height: BotSeatMetrics.minTouchTarget,
           child: Center(
             child: Container(
-              height: BotSeatMetrics.searchHeight,
+              height: theme.density.searchHeight,
               padding: const EdgeInsets.symmetric(horizontal: 11),
               decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(11)),
               child: Row(
@@ -617,7 +622,7 @@ class PrimaryActionPill extends StatelessWidget {
     final bg = secondary ? p.surface : p.primary;
     final fg = secondary ? p.text : p.onPrimary;
     final enabled = onPressed != null;
-    final height = compact ? 30.0 : BotSeatMetrics.minTouchTarget;
+    final height = compact ? theme.density.compactButtonHeight : BotSeatMetrics.minTouchTarget;
     final textStyle = compact
         ? theme.typography.secondary.copyWith(color: fg, fontWeight: uiWeight(FontWeight.w600))
         : theme.typography.button.copyWith(color: fg);
@@ -693,7 +698,7 @@ class ChipPill extends StatelessWidget {
           child: Center(
             widthFactor: 1,
             child: Container(
-              height: BotSeatMetrics.chipHeight,
+              height: theme.density.chipHeight,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               decoration: BoxDecoration(
                 color: bg,
@@ -786,8 +791,14 @@ class SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
+    final d = theme.density;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 13, BotSeatMetrics.pagePaddingX, 6),
+      padding: EdgeInsets.fromLTRB(
+        BotSeatMetrics.pagePaddingX,
+        d.sectionHeaderTop,
+        BotSeatMetrics.pagePaddingX,
+        d.sectionHeaderBottom,
+      ),
       child: Row(
         children: <Widget>[
           Expanded(child: Text(title, style: theme.typography.sectionHeader)),

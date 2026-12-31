@@ -350,7 +350,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
           if (featured.isNotEmpty) ...<Widget>[
             SectionHeader(title: s.tr('精选', 'Featured')),
             SizedBox(
-              height: 136,
+              height: theme.density.isCompact ? 136 : 150,
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.pagePaddingX),

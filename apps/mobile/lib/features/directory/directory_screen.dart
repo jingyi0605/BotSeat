@@ -854,7 +854,12 @@ class _CollapsibleHeader extends StatelessWidget {
           onTap();
         },
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 16, BotSeatMetrics.pagePaddingX, 6),
+          padding: EdgeInsets.fromLTRB(
+            BotSeatMetrics.pagePaddingX,
+            theme.density.sectionHeaderTop + 3,
+            BotSeatMetrics.pagePaddingX,
+            theme.density.sectionHeaderBottom,
+          ),
           child: Row(
             children: <Widget>[
               Text(title, style: theme.typography.sectionHeader),
@@ -885,12 +890,13 @@ class _PinnedRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
+    final d = theme.density;
     final s = S.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          const double itemWidth = 90;
+          final double itemWidth = d.isCompact ? 90 : 94;
           return SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: ConstrainedBox(
@@ -915,15 +921,15 @@ class _PinnedRow extends StatelessWidget {
                         child: Column(
                           children: <Widget>[
                             SizedBox(
-                              width: BotSeatMetrics.pinnedAvatar + 12,
-                              height: BotSeatMetrics.pinnedAvatar + 8,
+                              width: d.pinnedAvatar + 12,
+                              height: d.pinnedAvatar + 8,
                               child: Stack(
                                 clipBehavior: Clip.none,
                                 alignment: Alignment.center,
                                 children: <Widget>[
                                   BotAvatar(
                                     spec: bot.avatar,
-                                    size: BotSeatMetrics.pinnedAvatar,
+                                    size: d.pinnedAvatar,
                                     active: bot.working,
                                     semanticLabel: s.text(bot.name),
                                     imageBytes: controller.avatarBytesFor(bot.avatarUrl),
@@ -990,17 +996,17 @@ class _ConversationRowState extends State<ConversationRow> {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final t = theme.typography;
+    final d = theme.density;
     final s = S.of(context);
     final c = widget.conversation;
     final firstBot = widget.controller.botById(c.botIds.first);
     final working = !c.isGroup && (firstBot?.working ?? false);
     final previewStyle = t.secondary.copyWith(fontSize: 13, color: c.typing ? p.text2 : p.muted);
     final row = Padding(
-      padding: const EdgeInsets.symmetric(
-          horizontal: BotSeatMetrics.pagePaddingX, vertical: BotSeatMetrics.rowVerticalPadding),
+      padding: EdgeInsets.symmetric(horizontal: BotSeatMetrics.pagePaddingX, vertical: d.rowVerticalPadding),
       child: Row(
         children: <Widget>[
-          _ConversationAvatar(conversation: c, controller: widget.controller, showState: working),
+          _ConversationAvatar(conversation: c, controller: widget.controller, size: d.listAvatar, showState: working),
           const SizedBox(width: 11),
           Expanded(
             child: Column(
@@ -1027,7 +1033,7 @@ class _ConversationRowState extends State<ConversationRow> {
                     widget.trailing ?? Text(s.text(c.timeLabel), style: t.caption),
                   ],
                 ),
-                const SizedBox(height: 2),
+                SizedBox(height: d.rowContentGap),
                 Row(
                   children: <Widget>[
                     if (c.typing) ...<Widget>[const TypingDots(), const SizedBox(width: 6)],

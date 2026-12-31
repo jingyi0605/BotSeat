@@ -374,6 +374,57 @@ void main() {
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
+
+    testWidgets('Display mode defaults to Normal and toggles between Normal and Compact in zh and en', (tester) async {
+      useViewport(tester, logical: const Size(375, 812));
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.settings);
+
+      expect(controller.displayMode, DisplayMode.normal);
+      final seg = byKey('settings-display-mode-seg');
+      expect(seg, findsOneWidget);
+      expect(find.descendant(of: seg, matching: find.text('正常')), findsOneWidget);
+      expect(find.descendant(of: seg, matching: find.text('紧凑')), findsOneWidget);
+
+      final normalThemeRowHeight = tester.getSize(byKey('settings-notifications')).height;
+      final normalTextScale = MediaQuery.textScalerOf(tester.element(seg)).scale(14);
+      expect(normalTextScale, closeTo(14 * BotSeatDensity.normal.textScale, 1e-6));
+
+      await tapAndPump(tester, find.descendant(of: seg, matching: find.text('紧凑')), frames: 6);
+      expect(controller.displayMode, DisplayMode.compact);
+      final compactThemeRowHeight = tester.getSize(byKey('settings-notifications')).height;
+      final compactTextScale = MediaQuery.textScalerOf(tester.element(seg)).scale(14);
+      expect(compactTextScale, closeTo(14.0, 1e-6));
+      expect(compactThemeRowHeight, lessThan(normalThemeRowHeight));
+
+      // Verify English labels fit cleanly without overflow on a narrow 375pt phone screen.
+      controller.locale = AppLocale.en;
+      await pumpFrames(tester, frames: 4);
+      expect(find.text('Display mode'), findsOneWidget);
+      expect(find.descendant(of: seg, matching: find.text('Normal')), findsOneWidget);
+      expect(find.descendant(of: seg, matching: find.text('Compact')), findsOneWidget);
+
+      await tapAndPump(tester, find.descendant(of: seg, matching: find.text('Normal')), frames: 6);
+      expect(controller.displayMode, DisplayMode.normal);
+
+      // Settings search matches Display mode (and toggling preserves active search state).
+      await tapAndPump(tester, byKey('settings-search'));
+      await tester.drag(find.byType(ListView), const Offset(0, 400));
+      await pumpFrames(tester, frames: 2);
+      await tester.enterText(byKey('settings-search-field'), 'Display mode');
+      await pumpFrames(tester, frames: 2);
+      expect(byKey('settings-display-mode-seg'), findsOneWidget);
+      expect(byKey('settings-notifications'), findsNothing);
+
+      // Also exposed on the standalone /settings/appearance route.
+      await disposeApp(tester, controller);
+      final appearanceController = makeController();
+      await pumpRoute(tester, appearanceController, AppRoutes.settingsAppearance);
+      expect(byKey('appearance-screen'), findsOneWidget);
+      expect(byKey('settings-display-mode-seg'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, appearanceController);
+    });
   });
 
   group('ModelSettingsScreen (03) & TokenUsageScreen (03b)', () {

@@ -210,10 +210,19 @@ void main() {
       expect(find.descendant(of: bar1, matching: find.text('00:35')), findsOneWidget);
       expect(find.descendant(of: bar2, matching: find.text('00:36')), findsOneWidget);
 
-      // Consecutive assistant messages use the widened 16px separation.
-      final assistantGap =
+      // Consecutive assistant messages follow the active display density separation
+      // (19px in default normal mode, 16px in compact mode).
+      final assistantGapNormal =
           tester.getTopLeft(byKey('chat-msg-b-seq-2')).dy - tester.getBottomLeft(byKey('chat-msg-b-seq-1')).dy;
-      expect(assistantGap, 16.0);
+      expect(assistantGapNormal, BotSeatDensity.normal.chatSameAuthorAssistantGap);
+
+      controller.displayMode = DisplayMode.compact;
+      await pumpFrames(tester, frames: 4);
+      final assistantGapCompact =
+          tester.getTopLeft(byKey('chat-msg-b-seq-2')).dy - tester.getBottomLeft(byKey('chat-msg-b-seq-1')).dy;
+      expect(assistantGapCompact, BotSeatDensity.compact.chatSameAuthorAssistantGap);
+      controller.displayMode = DisplayMode.normal;
+      await pumpFrames(tester, frames: 4);
 
       // Tapping reply on the first bot message quotes that specific message into the composer quote bar.
       await tapAndPump(

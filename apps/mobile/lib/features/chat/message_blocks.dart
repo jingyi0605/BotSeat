@@ -229,9 +229,12 @@ class UserMessageBubble extends StatelessWidget {
       ],
     );
 
+    final d = theme.density;
     final bubble = AnimatedContainer(
       duration: const Duration(milliseconds: 140),
-      padding: hasMedia ? const EdgeInsets.all(4) : const EdgeInsets.symmetric(horizontal: 14, vertical: 9.5),
+      padding: hasMedia
+          ? const EdgeInsets.all(4)
+          : EdgeInsets.symmetric(horizontal: d.chatBubblePaddingH, vertical: d.chatBubblePaddingV),
       decoration: BoxDecoration(
         color: bg,
         gradient: LinearGradient(

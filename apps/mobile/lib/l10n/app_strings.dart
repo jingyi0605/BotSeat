@@ -145,6 +145,9 @@ class S {
   String get themeLight => tr('浅色', 'Light');
   String get themeDark => tr('深色', 'Dark');
   String get accentColor => tr('强调色', 'Accent color');
+  String get displayMode => tr('显示模式', 'Display mode');
+  String get displayModeNormal => tr('正常', 'Normal');
+  String get displayModeCompact => tr('紧凑', 'Compact');
   String get language => tr('界面语言', 'Language');
   String get hapticFeedback => tr('触感反馈', 'Haptic feedback');
   String get hapticFeedbackHint => tr('重要交互时轻微震动', 'Subtle vibration on key interactions');
