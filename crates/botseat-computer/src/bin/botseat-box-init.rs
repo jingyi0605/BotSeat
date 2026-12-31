@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use botseat_computer::init::cgroup::bootstrap_delegated_cgroups;
 use botseat_computer::init::run_staged_network_bootstrap;
 use botseat_computer::init::volumes::{VolumeLayout, initialize_volumes};
+use botseat_computer::installs::{
+    IntranetMirrorConfig, SystemCommandRunner, apply_intranet_package_config,
+};
 use botseat_computer::network::LinuxNetworkStageExecutor;
 use botseat_core::network_policy::ComputerNetworkPolicy;
 
@@ -74,6 +77,11 @@ fn env_flag_enabled(name: &str, default: bool) -> bool {
 }
 
 fn run_init() -> Result<i32, String> {
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o022);
+    }
+
     // 1. Optional cgroup v2 root check & delegated subgroup setup (Fail-Closed when enabled).
     let mem_limit_enabled = env_flag_enabled("BOTSEAT_DESKTOP_MEMORY_LIMIT", true);
 
@@ -149,6 +157,42 @@ fn run_init() -> Result<i32, String> {
         }
     }
 
+    // 2.5 Apply corporate intranet package mirrors & persistent custom CA certificates (as root,
+    //     before background `botseat-installs replay` and `botseat-computer` start).
+    let intranet_report = if std::env::var("BOTSEAT_INIT_HOME_DIR").is_err() {
+        let cfg = IntranetMirrorConfig::from_env();
+        let runner = SystemCommandRunner;
+        match apply_intranet_package_config(Path::new("/"), &cfg, &runner) {
+            Ok(rep) => {
+                if rep.custom_ca_certs_installed > 0
+                    || rep.apt_sources_rewritten
+                    || rep.apt_default_sources_disabled
+                    || rep.apt_override_sources_applied > 0
+                    || rep.pip_conf_written
+                    || rep.npmrc_written
+                {
+                    eprintln!(
+                        "[botseat-box-init] Intranet package config applied: ca_certs={} apt_rewritten={} apt_disabled_default={} apt_overrides={} pip={} uv={} npm={}",
+                        rep.custom_ca_certs_installed,
+                        rep.apt_sources_rewritten,
+                        rep.apt_default_sources_disabled,
+                        rep.apt_override_sources_applied,
+                        rep.pip_conf_written,
+                        rep.uv_conf_written,
+                        rep.npmrc_written,
+                    );
+                }
+                rep
+            }
+            Err(err) => {
+                eprintln!("[botseat-box-init] WARN intranet package config failed: {err}");
+                Default::default()
+            }
+        }
+    } else {
+        Default::default()
+    };
+
     // 3. Staged Linux network bootstrap (only when enabled; runs as root before privilege drop).
     let net_bootstrap = env_flag_enabled("BOTSEAT_COMPUTER_NETWORK", false)
         || env_flag_enabled("BOTSEAT_NETWORK_BOOTSTRAP", false);
@@ -178,18 +222,25 @@ fn run_init() -> Result<i32, String> {
         );
     }
 
-    // 4. Fire background `botseat-installs replay` asynchronously without blocking 8790 readiness.
-    if let Some(installs_bin) = locate_sibling_bin("botseat-installs") {
-        let _ = Command::new(installs_bin)
+    // 4. Fire background `botseat-installs replay` asynchronously without blocking 8790 readiness
+    //    (only for normal container daemon startup, not one-off passthrough commands or test mode).
+    let passthrough: Vec<String> = std::env::args().skip(1).collect();
+    let manage_installs = passthrough.is_empty() && std::env::var("BOTSEAT_INIT_HOME_DIR").is_err();
+    let installs_bin = manage_installs
+        .then(|| locate_sibling_bin("botseat-installs"))
+        .flatten();
+    if let Some(bin) = &installs_bin {
+        let mut replay_cmd = Command::new(bin);
+        replay_cmd
             .arg("replay")
+            .envs(&intranet_report.child_env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::inherit());
+        let _ = replay_cmd.spawn();
     }
 
     // 5. Spawn & supervise `botseat-computer` (or explicit passthrough command) as non-root `box`.
-    let passthrough: Vec<String> = std::env::args().skip(1).collect();
     let mut cmd = if !passthrough.is_empty() {
         let mut c = Command::new(&passthrough[0]);
         c.args(&passthrough[1..]);
@@ -203,10 +254,16 @@ fn run_init() -> Result<i32, String> {
             .unwrap_or_else(|| PathBuf::from("/usr/lib/botseat/botseat-computer"));
         Command::new(comp_bin)
     };
+    let effective_path = format!(
+        "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:{}/.local/bin",
+        layout.home_dir.display()
+    );
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .env("HOME", layout.home_dir.display().to_string());
+        .env("HOME", layout.home_dir.display().to_string())
+        .env("PATH", effective_path)
+        .envs(&intranet_report.child_env);
 
     // Drop privileges from root -> `BOTSEAT_AGENT_UID:BOTSEAT_AGENT_GID` (`box`) per P1-5 / FP-046.
     #[cfg(unix)]
@@ -233,6 +290,15 @@ fn run_init() -> Result<i32, String> {
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             eprintln!("[botseat-box-init] Forwarding SIGTERM to botseat-computer");
             let code = stop_child_gracefully(&mut child);
+            // Sync any APT source edits/removals before the container exits.
+            if let Some(bin) = &installs_bin {
+                let _ = Command::new(bin)
+                    .arg("sources")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             reap_zombies();
             return Ok(code);
         }

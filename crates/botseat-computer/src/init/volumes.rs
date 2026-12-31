@@ -50,6 +50,8 @@ pub fn initialize_volumes(layout: &VolumeLayout) -> Result<(), String> {
     ensure_dir(&layout.home_dir.join("Documents"), 0o755)?;
     ensure_dir(&layout.workspace_dir, 0o755)?;
     ensure_dir(&layout.workspace_dir.join("slides"), 0o755)?;
+    ensure_dir(&layout.installs_var_dir, 0o755)?;
+    ensure_dir(&layout.installs_var_dir.join("apt"), 0o755)?;
     ensure_dir(&layout.installs_var_dir.join("apt/archives/partial"), 0o755)?;
     ensure_dir(&layout.installs_var_dir.join("apt/lists/partial"), 0o755)?;
     ensure_dir(&layout.installs_var_dir.join("apt/local"), 0o755)?;
@@ -58,7 +60,26 @@ pub fn initialize_volumes(layout: &VolumeLayout) -> Result<(), String> {
         0o755,
     )?;
     ensure_dir(&layout.installs_var_dir.join("apt/sources"), 0o755)?;
+    ensure_dir(&layout.installs_var_dir.join("apt/override-sources"), 0o755)?;
     ensure_dir(&layout.credentials_dir, 0o700)?;
+
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        for dir in [
+            layout.home_dir.as_path(),
+            layout.sand_data_dir.as_path(),
+            layout.home_dir.join("Downloads").as_path(),
+            layout.home_dir.join("Documents").as_path(),
+            layout.workspace_dir.as_path(),
+            layout.workspace_dir.join("slides").as_path(),
+        ] {
+            if let Ok(cpath) = std::ffi::CString::new(dir.to_string_lossy().as_bytes()) {
+                unsafe {
+                    libc::chown(cpath.as_ptr(), layout.agent_uid, layout.agent_gid);
+                }
+            }
+        }
+    }
 
     // Restrict any existing credential files inside credentials_dir to 0600.
     #[cfg(unix)]
