@@ -94,8 +94,11 @@ export function SignInFlow(props: SignInFlowProps) {
   useEffect(() => {
     if (probedServerUrl) {
       setServerUrl(probedServerUrl);
+      if (phase === "welcome" && errorCode) {
+        setView("connect");
+      }
     }
-  }, [probedServerUrl]);
+  }, [probedServerUrl, phase, errorCode]);
 
   const t = (key: AppMessageKey) => translate(locale, key);
   const canDeployLocally = desktopHost && !isHostedWeb;

@@ -625,7 +625,7 @@ export interface DesktopUpdateCheckView {
 }
 
 export interface DeepLinkRouteEvent {
-  route: "settings" | "chat" | "outcomes" | "oAuthCallback";
+  route: "settings" | "chat" | "outcomes" | "oAuthCallback" | "enterpriseConnect";
   section?: string;
   panel?: string | null;
   channelId?: string | null;
@@ -637,6 +637,9 @@ export interface DeepLinkRouteEvent {
   error?: string | null;
   errorDescription?: string | null;
   iss?: string | null;
+  hubUrl?: string | null;
+  enterpriseSlug?: string | null;
+  enterpriseName?: string | null;
 }
 
 export interface FaviconFetchView {
@@ -972,7 +975,9 @@ export interface HostBridge {
     mode: "default" | "open_with" | "reveal" | "application";
     applicationId?: string;
   }): Promise<{ path: string; mode: string }>;
-  takePendingDeepLink?(): Promise<DeepLinkRouteEvent | null>;
+  takePendingDeepLink?(
+    filter?: (route: DeepLinkRouteEvent) => boolean,
+  ): Promise<DeepLinkRouteEvent | null>;
   subscribeDeepLink?(cb: (route: DeepLinkRouteEvent) => void): () => void;
   setTrayUnreadCount?(count: number): Promise<void>;
   subscribeTrayFirstHide?(cb: () => void): () => void;
@@ -1015,6 +1020,8 @@ export interface HostBridge {
     request: import("./types").DesktopStorageCleanupRequest,
   ): Promise<import("./types").DesktopStorageCleanupReport | null>;
 }
+
+let bufferedPendingDeepLink: DeepLinkRouteEvent | null = null;
 
 export const hostBridge: HostBridge = {
   get isDesktop() {
@@ -1952,9 +1959,21 @@ export const hostBridge: HostBridge = {
     return invoke<{ path: string; mode: string }>("open_asset", { request });
   },
 
-  async takePendingDeepLink(): Promise<DeepLinkRouteEvent | null> {
+  async takePendingDeepLink(
+    filter?: (route: DeepLinkRouteEvent) => boolean,
+  ): Promise<DeepLinkRouteEvent | null> {
     if (!isTauriDesktop()) return null;
-    return invoke<DeepLinkRouteEvent | null>("deep_link_take_pending");
+    let route = bufferedPendingDeepLink;
+    bufferedPendingDeepLink = null;
+    if (!route) {
+      route = await invoke<DeepLinkRouteEvent | null>("deep_link_take_pending");
+    }
+    if (!route) return null;
+    if (filter && !filter(route)) {
+      bufferedPendingDeepLink = route;
+      return null;
+    }
+    return route;
   },
 
   subscribeDeepLink(cb): () => void {

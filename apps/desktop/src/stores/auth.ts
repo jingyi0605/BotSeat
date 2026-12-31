@@ -1370,6 +1370,31 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     setPhase(bridge.isHostedWeb ? "credentials" : "welcome");
   }, [bridge.isHostedWeb]);
 
+  const handleEnterpriseConnectDeepLink = useCallback(
+    async (rawHubUrl: string) => {
+      if (bridge.isHostedWeb) return;
+      const resolvedUrl = resolveServerUrl(rawHubUrl);
+      if (
+        !resolvedUrl ||
+        (!resolvedUrl.startsWith("http://") && !resolvedUrl.startsWith("https://"))
+      ) {
+        return;
+      }
+      const current = sessionRef.current;
+      if (
+        current?.mode === "live" &&
+        current.spaceKind === "enterprise" &&
+        resolveServerUrl(current.serverUrl) === resolvedUrl
+      ) {
+        return;
+      }
+      switchServer();
+      setProbedServerUrl(resolvedUrl);
+      await probeServer(resolvedUrl, "enterprise");
+    },
+    [bridge.isHostedWeb, probeServer, resolveServerUrl, switchServer],
+  );
+
   // Initial bootstrap: Hosted Web auto-probes same-origin; Desktop automatically restores
   // and signs into the last logged-in live space (never silently enters demo mode).
   useEffect(() => {
@@ -1387,6 +1412,20 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           if (active && sessionRef.current === null) {
             setPhase((prev) => (prev === "checking" ? "credentials" : prev));
           }
+          return;
+        }
+      }
+
+      if (!bridge.isHostedWeb && bridge.takePendingDeepLink) {
+        const pendingEnterprise = await bridge
+          .takePendingDeepLink((r) => r.route === "enterpriseConnect")
+          .catch(() => null);
+        if (
+          active &&
+          pendingEnterprise?.route === "enterpriseConnect" &&
+          pendingEnterprise.hubUrl
+        ) {
+          await handleEnterpriseConnectDeepLink(pendingEnterprise.hubUrl);
           return;
         }
       }
@@ -1409,9 +1448,18 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       void endSession("crossTab");
     });
 
+    const unsubDeepLink = bridge.isHostedWeb
+      ? undefined
+      : bridge.subscribeDeepLink?.((route) => {
+          if (route.route === "enterpriseConnect" && route.hubUrl) {
+            void handleEnterpriseConnectDeepLink(route.hubUrl);
+          }
+        });
+
     return () => {
       active = false;
       unsubCrossTab();
+      unsubDeepLink?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
