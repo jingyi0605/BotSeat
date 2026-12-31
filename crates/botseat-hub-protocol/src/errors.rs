@@ -40,6 +40,16 @@ pub const ERR_INSTANCE_NOT_OWNED_BY_MEMBER: &str = "instance_not_owned_by_member
 pub const ERR_ADMIN_CANNOT_JOIN_PROJECT: &str = "admin_cannot_join_project";
 pub const ERR_ADMIN_CANNOT_POST: &str = "admin_cannot_post";
 
+// Project knowledge base & schedule registry (`Hub Spec 015` §5.1)
+pub const ERR_PROJECT_STORAGE_NOT_CONFIGURED: &str = "project_storage_not_configured";
+pub const ERR_PROJECT_STORAGE_UNAVAILABLE: &str = "project_storage_unavailable";
+pub const ERR_PROJECT_KNOWLEDGE_TOO_LARGE: &str = "project_knowledge_too_large";
+pub const ERR_PROJECT_KNOWLEDGE_NOT_FOUND: &str = "project_knowledge_not_found";
+pub const ERR_UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
+pub const ERR_STORAGE_REPOSITORY_IN_USE: &str = "storage_repository_in_use";
+pub const ERR_STORAGE_PROBE_FAILED: &str = "storage_probe_failed";
+pub const ERR_PROJECT_SCHEDULE_SEAT_MISMATCH: &str = "project_schedule_seat_mismatch";
+
 /// Errors produced by pure wire-protocol validation or optional cryptographic helpers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {

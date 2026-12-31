@@ -24,6 +24,8 @@ pub const HEADER_INSTANCE_ID: &str = "x-botseat-instance-id";
 pub const HEADER_BOT_ID: &str = "x-botseat-bot-id";
 /// Project space identifier forwarded to Hub model gateway for usage attribution & budget checks (`Hub Spec 014`).
 pub const HEADER_PROJECT_ID: &str = "x-botseat-project-id";
+/// URL-encoded filename header for project knowledge raw-body uploads (`Hub Spec 015`).
+pub const HEADER_FILE_NAME: &str = "x-botseat-file-name";
 
 /// Instance-level internal authentication token (`Employee Instance → Hub`).
 pub const HEADER_HUB_INTERNAL_TOKEN: &str = "x-hub-internal-token";

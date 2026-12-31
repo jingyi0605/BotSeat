@@ -50,6 +50,16 @@ pub mod hub {
     pub const INTERNAL_INSTANCE_PRIMARY_BOT: &str =
         "/api/v1/internal/instances/{instanceId}/primary-bot";
 
+    // Project knowledge base & schedule registry (`Hub Spec 015` §3.3)
+    pub const PROJECT_KNOWLEDGE: &str = "/api/v1/projects/{id}/knowledge";
+    pub const PROJECT_KNOWLEDGE_ITEM: &str = "/api/v1/projects/{id}/knowledge/{itemId}";
+    pub const PROJECT_KNOWLEDGE_CONTENT: &str = "/api/v1/projects/{id}/knowledge/{itemId}/content";
+    pub const PROJECT_DELIVERY_KNOWLEDGE: &str =
+        "/api/v1/projects/{id}/deliveries/{deliveryId}/knowledge";
+    pub const PROJECT_SCHEDULES: &str = "/api/v1/projects/{id}/schedules";
+    pub const PROJECT_SCHEDULE_ITEM: &str = "/api/v1/projects/{id}/schedules/{routineRef}";
+    pub const PROJECT_SCHEDULE_RUNS: &str = "/api/v1/projects/{id}/schedules/{routineRef}/runs";
+
     pub fn project_seats(project_id: &str) -> String {
         format!("{PROJECTS_BASE}/{project_id}/seats")
     }
@@ -76,6 +86,34 @@ pub mod hub {
 
     pub fn internal_instance_primary_bot(instance_id: &str) -> String {
         format!("/api/v1/internal/instances/{instance_id}/primary-bot")
+    }
+
+    pub fn project_knowledge(project_id: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/knowledge")
+    }
+
+    pub fn project_knowledge_item(project_id: &str, item_id: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/knowledge/{item_id}")
+    }
+
+    pub fn project_knowledge_content(project_id: &str, item_id: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/knowledge/{item_id}/content")
+    }
+
+    pub fn project_delivery_knowledge(project_id: &str, delivery_id: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/deliveries/{delivery_id}/knowledge")
+    }
+
+    pub fn project_schedules(project_id: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/schedules")
+    }
+
+    pub fn project_schedule_item(project_id: &str, routine_ref: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/schedules/{routine_ref}")
+    }
+
+    pub fn project_schedule_runs(project_id: &str, routine_ref: &str) -> String {
+        format!("{PROJECTS_BASE}/{project_id}/schedules/{routine_ref}/runs")
     }
 }
 
@@ -144,6 +182,58 @@ mod tests {
         assert_eq!(
             hub::internal_instance_primary_bot("i1"),
             "/api/v1/internal/instances/i1/primary-bot"
+        );
+
+        assert_eq!(hub::PROJECT_KNOWLEDGE, "/api/v1/projects/{id}/knowledge");
+        assert_eq!(
+            hub::PROJECT_KNOWLEDGE_ITEM,
+            "/api/v1/projects/{id}/knowledge/{itemId}"
+        );
+        assert_eq!(
+            hub::PROJECT_KNOWLEDGE_CONTENT,
+            "/api/v1/projects/{id}/knowledge/{itemId}/content"
+        );
+        assert_eq!(
+            hub::PROJECT_DELIVERY_KNOWLEDGE,
+            "/api/v1/projects/{id}/deliveries/{deliveryId}/knowledge"
+        );
+        assert_eq!(hub::PROJECT_SCHEDULES, "/api/v1/projects/{id}/schedules");
+        assert_eq!(
+            hub::PROJECT_SCHEDULE_ITEM,
+            "/api/v1/projects/{id}/schedules/{routineRef}"
+        );
+        assert_eq!(
+            hub::PROJECT_SCHEDULE_RUNS,
+            "/api/v1/projects/{id}/schedules/{routineRef}/runs"
+        );
+
+        assert_eq!(
+            hub::project_knowledge("p1"),
+            "/api/v1/projects/p1/knowledge"
+        );
+        assert_eq!(
+            hub::project_knowledge_item("p1", "k1"),
+            "/api/v1/projects/p1/knowledge/k1"
+        );
+        assert_eq!(
+            hub::project_knowledge_content("p1", "k1"),
+            "/api/v1/projects/p1/knowledge/k1/content"
+        );
+        assert_eq!(
+            hub::project_delivery_knowledge("p1", "v1"),
+            "/api/v1/projects/p1/deliveries/v1/knowledge"
+        );
+        assert_eq!(
+            hub::project_schedules("p1"),
+            "/api/v1/projects/p1/schedules"
+        );
+        assert_eq!(
+            hub::project_schedule_item("p1", "r1"),
+            "/api/v1/projects/p1/schedules/r1"
+        );
+        assert_eq!(
+            hub::project_schedule_runs("p1", "r1"),
+            "/api/v1/projects/p1/schedules/r1/runs"
         );
     }
 }
