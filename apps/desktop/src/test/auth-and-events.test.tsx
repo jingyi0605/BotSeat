@@ -458,6 +458,68 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     await waitFor(() => expect(onSnapshotRequired).toHaveBeenCalledWith("cursor_expired"));
   });
 
+  it("cancels ReadableStream and aborts fetch signal on snapshot.required and stop() so WKWebView never leaks SSE sockets", async () => {
+    const encoder = new TextEncoder();
+    const snapshotFrame =
+      'id: 500\nevent: product\ndata: {"sequence":"500","topic":"snapshot.required","payload":{"reason":"cursor_ahead"},"createdAt":"2026-12-31T00:00:00Z"}\n\n';
+
+    const cancelledStreams: number[] = [];
+    const abortedSignals: number[] = [];
+    let streamIdx = 0;
+    let client: EventStreamClient | null = null;
+
+    const fakeFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const idx = ++streamIdx;
+      init?.signal?.addEventListener("abort", () => abortedSignals.push(idx), { once: true });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (idx === 1) {
+            // Keep stream 1 open (just like real SSE) after emitting snapshot.required
+            controller.enqueue(encoder.encode(snapshotFrame));
+          } else {
+            controller.enqueue(encoder.encode(": connected\n\n"));
+          }
+        },
+        cancel() {
+          cancelledStreams.push(idx);
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    let snapshotSeen = false;
+    client = new EventStreamClient({
+      baseUrl: "http://127.0.0.1:8787",
+      initialCursor: "999",
+      getToken: () => "tok-leak-check",
+      fetchImpl: fakeFetch as unknown as typeof fetch,
+      callbacks: {
+        onEvents: () => {},
+        onSnapshotRequired: async () => {
+          snapshotSeen = true;
+          // Stream 1 must already be cancelled & aborted before bootstrap runs
+          expect(cancelledStreams).toContain(1);
+          expect(abortedSignals).toContain(1);
+          return "0";
+        },
+        onTransportChange: (t) => {
+          if (t === "sse" && streamIdx === 2) {
+            client?.stop();
+          }
+        },
+      },
+    });
+
+    client.start();
+    await waitFor(() => expect(snapshotSeen).toBe(true));
+    await waitFor(() => expect(streamIdx).toBe(2));
+    await waitFor(() => expect(cancelledStreams).toEqual([1, 2]));
+    expect(abortedSignals).toEqual([1, 2]);
+  });
+
   it("keeps probing SSE directly across transient 5xx/network outages instead of falling into 25s long-poll waits", async () => {
     const encoder = new TextEncoder();
     const requestedUrls: string[] = [];

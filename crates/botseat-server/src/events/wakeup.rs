@@ -2,7 +2,7 @@
 //! with PostgreSQL `LISTEN botseat_events` and automatic `1500 ms` fallback polling on disconnect.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use botseat_db::EventLogRepo;
@@ -16,7 +16,6 @@ pub const LISTEN_FALLBACK_POLL_MS: u64 = 1_500;
 
 /// Race-free event wakeup coordinator shared across all SSE/Long-Poll connections.
 pub struct EventWakeupHub {
-    version: AtomicU64,
     tx: watch::Sender<u64>,
     listen_healthy: AtomicBool,
 }
@@ -31,7 +30,6 @@ impl EventWakeupHub {
     pub fn new() -> Self {
         let (tx, _rx) = watch::channel(0u64);
         Self {
-            version: AtomicU64::new(0),
             tx,
             listen_healthy: AtomicBool::new(false),
         }
@@ -39,13 +37,19 @@ impl EventWakeupHub {
 
     /// Current monotonic wakeup counter. Sample BEFORE querying the database to avoid lost wakeups.
     pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+        *self.tx.borrow()
     }
 
-    /// Increment version and wake all waiting SSE / Long-Poll subscribers immediately.
+    /// Atomically increment the watch version under the channel lock and wake all waiting SSE /
+    /// Long-Poll subscribers immediately. Using a single `watch::Sender<u64>` source of truth
+    /// prevents out-of-order concurrent `notify()` calls from leaving `version()` desynced from
+    /// `*tx` (which would otherwise cause `wait_change` to spin in a 0ns tight loop).
     pub fn notify(&self) -> u64 {
-        let next = self.version.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.tx.send(next);
+        let mut next = 0u64;
+        self.tx.send_modify(|v| {
+            *v = v.wrapping_add(1);
+            next = *v;
+        });
         next
     }
 
@@ -152,5 +156,63 @@ impl EventWakeupHub {
             }
             hub.set_listen_healthy(false);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_notify_never_desyncs_version_from_wait_change() {
+        let hub = Arc::new(EventWakeupHub::new());
+        hub.set_listen_healthy(true);
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let h = Arc::clone(&hub);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..500 {
+                    h.notify();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("notify task joined");
+        }
+
+        assert_eq!(hub.version(), 16 * 500);
+
+        let observed = hub.version();
+        let started = Instant::now();
+        let woke = hub.wait_change(observed, Duration::from_millis(80)).await;
+        assert!(
+            !woke,
+            "wait_change must sleep when no further notify occurs"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "wait_change returned prematurely in {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_change_wakes_promptly_on_notify() {
+        let hub = Arc::new(EventWakeupHub::new());
+        hub.set_listen_healthy(true);
+
+        let observed = hub.version();
+        let h = Arc::clone(&hub);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            h.notify();
+        });
+
+        let started = Instant::now();
+        let woke = hub.wait_change(observed, Duration::from_secs(2)).await;
+        assert!(woke);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }
