@@ -29,6 +29,7 @@ impl Default for EnterpriseHubClient {
 impl EnterpriseHubClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
@@ -81,6 +82,41 @@ impl EnterpriseHubClient {
     ) -> reqwest::RequestBuilder {
         req = self.apply_internal_headers(req, config);
         req.header("x-botseat-member-id", member_id)
+    }
+
+    pub async fn project_action(
+        &self,
+        config: &ServerConfig,
+        bot: &botseat_core::models::Bot,
+        project: Uuid,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let token = config
+            .control_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                ApiError::forbidden("instance_unbound", "Missing bound instance identity")
+            })?;
+        let req = self
+            .apply_member_headers(
+                self.http
+                    .post(format!("{base}/api/v1/projects/{project}/actions")),
+                config,
+                &bot.owner_user_id,
+            )
+            .bearer_auth(token)
+            .header("x-botseat-bot-id", bot.id.to_string())
+            .header("x-botseat-ownership-epoch", bot.ownership_epoch.to_string())
+            .json(body);
+        let resp = req.send().await.map_err(|_| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                "Project authorization could not be confirmed",
+            )
+        })?;
+        self.decode_hub_response(resp).await
     }
 
     async fn decode_hub_response(&self, resp: reqwest::Response) -> ApiResult<Value> {

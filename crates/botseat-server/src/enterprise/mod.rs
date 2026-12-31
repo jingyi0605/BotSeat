@@ -1,12 +1,14 @@
 //! Self-contained Spec 011 Enterprise Space & New-Gen BotSeat Hub collaboration module
 //! (`FP-077` .. `FP-082`; `FP-097` formally cancelled per 2026-12-22 decision).
 
+pub mod assignment;
 pub mod bot_registration;
 pub mod collab_routes;
 pub mod handover_routes;
 pub mod hub_client;
 pub mod ownership_guard;
 pub mod plugin_routes;
+pub mod project;
 pub mod template_routes;
 
 use std::sync::Arc;
@@ -116,6 +118,10 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
             get(collab_routes::list_delegations).post(collab_routes::create_delegation),
         )
         .route(
+            "/api/enterprise/collab/delegations/{id}/assignment",
+            post(assignment::retry),
+        )
+        .route(
             "/api/enterprise/collab/delegations/{id}/decision",
             post(collab_routes::decide_delegation),
         )
@@ -155,6 +161,10 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/enterprise/collab/outbox/flush",
             post(collab_routes::flush_collab_outbox),
+        )
+        .route(
+            "/api/internal/enterprise/primary-bot",
+            get(project::primary),
         )
         .route(
             "/api/internal/enterprise/collab/events",

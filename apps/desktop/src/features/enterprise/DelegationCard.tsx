@@ -110,8 +110,8 @@ export function DelegationCard({
   const [gaps, setGaps] = useState("");
   const [needsVerification, setNeedsVerification] = useState(false);
   const [fwdTo, setFwdTo] = useState("");
-  const [fwdProject, setFwdProject] = useState(d.originChain?.scope.projectId ?? "");
-  const [fwdResources, setFwdResources] = useState((d.originChain?.scope.allowedResources ?? []).join(", "));
+  const [fwdProject, setFwdProject] = useState(d.narrowedScope?.projectId ?? d.originChain?.scope.projectId ?? "");
+  const [fwdResources, setFwdResources] = useState((d.narrowedScope?.allowedResources ?? d.originChain?.scope.allowedResources ?? []).join(", "));
   const [fwdNote, setFwdNote] = useState("");
   const [people, setPeople] = useState<DirectoryMember[] | null>(null);
   const [feedback, setFeedback] = useState("");
@@ -312,6 +312,21 @@ export function DelegationCard({
             {t("cancelDelegation")}
           </Button>
         ) : null}
+        {inReceiverFlow && d.executorBotId && (
+          d.executorTaskId ? <Button size="sm" disabled={readOnly} onClick={async () => {
+            setBusy(true);
+            setError(null);
+            try {
+              const draft = await client.taskDraft(d.executorBotId!, d.executorTaskId!);
+              if (!draft) { setError(new Error(t("draftPending"))); return; }
+              setSummary(draft);
+              setMode("deliver");
+            } catch (err) { setError(err); } finally { setBusy(false); }
+          }}>{t("reviewDraft")}</Button> :
+          <Button size="sm" disabled={readOnly} onClick={() => void run(() => client.retryAssignment(d.id))}>
+            {t("retryAssignment")}
+          </Button>
+        )}
         {inReceiverFlow ? (
           <>
             <Button size="sm" disabled={readOnly} onClick={() => openMode("progress")}>
