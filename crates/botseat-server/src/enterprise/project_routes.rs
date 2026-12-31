@@ -14,8 +14,9 @@
 //! - Primary-bot change reporting to Hub (`PUT /api/v1/internal/instances/{instanceId}/primary-bot`)
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::enums::{CollabDirection, JobQueueName, SpaceType};
 use botseat_core::event_topics;
@@ -24,6 +25,7 @@ use botseat_core::models::{Bot, EnqueueJob, EnterpriseCollabEvent, NewEvent};
 use botseat_db::{EventLogRepo, JobQueueRepo, Spec005BotRepo, Spec011CollabRepo};
 use botseat_hub_protocol::collab::{InboundCollabEventType, InboundHubCollabEvent};
 use botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED;
+use botseat_hub_protocol::headers::HEADER_FILE_NAME;
 use botseat_hub_protocol::paths::hub as hub_paths;
 use botseat_hub_protocol::project::{
     MentionTarget, PostProjectMessageRequest, ProjectMessage, ProjectSeatStatus,
@@ -33,7 +35,7 @@ use botseat_hub_protocol::project::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
@@ -44,7 +46,7 @@ use crate::state::AppState;
 /// session token (since Hub's reverse proxy strips `Authorization` before forwarding).
 pub const HEADER_ENTERPRISE_SESSION: &str = "x-botseat-enterprise-session";
 
-fn api_error_code_and_message(err: &ApiError) -> (String, String) {
+pub(crate) fn api_error_code_and_message(err: &ApiError) -> (String, String) {
     match err {
         ApiError::Core(c) => (c.code().to_owned(), c.message().to_owned()),
         ApiError::Custom { code, message, .. } => (code.clone(), message.clone()),
@@ -55,7 +57,7 @@ fn api_error_code_and_message(err: &ApiError) -> (String, String) {
     }
 }
 
-fn require_enterprise_projects(state: &AppState) -> ApiResult<String> {
+pub(crate) fn require_enterprise_projects(state: &AppState) -> ApiResult<String> {
     if !state.config.is_enterprise() {
         return Err(ApiError::forbidden(
             "enterprise_collab_disabled",
@@ -1149,14 +1151,68 @@ pub async fn handle_inbound_project_event(
                 .await;
         }
 
-        InboundCollabEventType::ProjectKnowledgeChanged
-        | InboundCollabEventType::ProjectScheduleChanged => {
-            debug!(
-                hub_event_id = %item.hub_event_id,
-                event_type = %item.event_type,
-                project_id = %project_id,
-                "ignoring inbound project knowledge/schedule event until Spec 024.1 tasks 2.1/2.2"
-            );
+        InboundCollabEventType::ProjectKnowledgeChanged => {
+            let item_id = item
+                .payload
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let action = item
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("updated");
+            let _ = ev_repo
+                .append(&NewEvent {
+                    topic: event_topics::ENTERPRISE_PROJECT_KNOWLEDGE_CHANGED.to_owned(),
+                    entity_id: Some(project_id.clone()),
+                    payload: json!({
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "action": action,
+                    }),
+                })
+                .await;
+        }
+
+        InboundCollabEventType::ProjectScheduleChanged => {
+            let seat_id = item
+                .payload
+                .get("seatId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let routine_ref = item
+                .payload
+                .get("routineRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let action = item
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("upserted");
+            let _ = ev_repo
+                .append(&NewEvent {
+                    topic: event_topics::ENTERPRISE_PROJECT_SCHEDULE_CHANGED.to_owned(),
+                    entity_id: Some(project_id.clone()),
+                    payload: json!({
+                        "projectId": project_id,
+                        "seatId": seat_id,
+                        "routineRef": routine_ref,
+                        "action": action,
+                    }),
+                })
+                .await;
         }
 
         _ => {}
@@ -1447,6 +1503,383 @@ pub async fn list_project_seats(
         .get_project_json(&state.config, &auth.user_id, user_bearer.as_deref(), &path)
         .await?;
     Ok(Json(resp))
+}
+
+// ============================================================================
+// Project Space Knowledge Base Proxy Endpoints (`Spec 024.1` Task 2.1)
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeListQuery {
+    pub query: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+/// `GET /api/enterprise/projects/{id}/knowledge`
+/// Proxies Hub `GET /api/v1/projects/{id}/knowledge` with optional `query`, `limit`, `cursor`.
+pub async fn list_project_knowledge(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(q): Query<ProjectKnowledgeListQuery>,
+) -> ApiResult<Json<Value>> {
+    let _ent_id = require_enterprise_projects(&state)?;
+    let user_bearer = extract_user_enterprise_bearer(&headers);
+    let mut path = hub_paths::project_knowledge(&project_id);
+    let mut params: Vec<String> = Vec::new();
+    if let Some(term) = q.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!(
+            "query={}",
+            percent_encoding::utf8_percent_encode(term, percent_encoding::NON_ALPHANUMERIC)
+        ));
+    }
+    if let Some(limit) = q.limit {
+        params.push(format!("limit={}", limit.clamp(1, 100)));
+    }
+    if let Some(cursor) = q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!(
+            "cursor={}",
+            percent_encoding::utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC)
+        ));
+    }
+    if !params.is_empty() {
+        path.push('?');
+        path.push_str(&params.join("&"));
+    }
+    let resp = state
+        .enterprise
+        .hub_client
+        .get_project_json(&state.config, &auth.user_id, user_bearer.as_deref(), &path)
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/enterprise/projects/{id}/knowledge`
+/// Streams raw request body + `x-botseat-file-name` header directly to Hub without writing to disk.
+pub async fn upload_project_knowledge(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    body: Body,
+) -> ApiResult<Response> {
+    let _ent_id = require_enterprise_projects(&state)?;
+    let file_name_hdr = headers
+        .get(HEADER_FILE_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_file_name",
+                format!("Missing required '{HEADER_FILE_NAME}' header for knowledge upload"),
+            )
+        })?
+        .to_owned();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let user_bearer = extract_user_enterprise_bearer(&headers);
+    let path = hub_paths::project_knowledge(&project_id);
+
+    let (status, resp) = state
+        .enterprise
+        .hub_client
+        .upload_project_knowledge_stream(
+            &state.config,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            &path,
+            &file_name_hdr,
+            content_type.as_deref(),
+            content_length.as_deref(),
+            body,
+        )
+        .await?;
+
+    let item_id = resp
+        .get("item")
+        .and_then(|i| i.get("itemId"))
+        .or_else(|| resp.get("itemId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let ev_repo = EventLogRepo::new(state.pool.clone());
+    let _ = ev_repo
+        .append(&NewEvent {
+            topic: event_topics::ENTERPRISE_PROJECT_KNOWLEDGE_CHANGED.to_owned(),
+            entity_id: Some(project_id.clone()),
+            payload: json!({
+                "projectId": project_id,
+                "itemId": item_id,
+                "action": "added",
+            }),
+        })
+        .await;
+    state.wakeup.notify();
+
+    Ok((status, Json(resp)).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectKnowledgeContentQuery {
+    pub mode: Option<String>,
+}
+
+/// `GET /api/enterprise/projects/{id}/knowledge/{item_id}?mode=binary|text`
+/// Streams content from Hub `GET /api/v1/projects/{id}/knowledge/{itemId}/content` preserving
+/// `Content-Type`, `Content-Disposition`, `Content-Length`, and range headers.
+pub async fn get_project_knowledge_content(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    Path((project_id, item_id)): Path<(String, String)>,
+    Query(q): Query<ProjectKnowledgeContentQuery>,
+) -> ApiResult<Response> {
+    let _ent_id = require_enterprise_projects(&state)?;
+    let mode_opt = match q.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) if m.eq_ignore_ascii_case("binary") => Some("binary"),
+        Some(m) if m.eq_ignore_ascii_case("text") => Some("text"),
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "invalid_mode",
+                format!("Query parameter 'mode' must be 'binary' or 'text', got '{other}'"),
+            ));
+        }
+        None => None,
+    };
+    let mut path = hub_paths::project_knowledge_content(&project_id, &item_id);
+    if let Some(m) = mode_opt {
+        path.push_str("?mode=");
+        path.push_str(m);
+    }
+    let user_bearer = extract_user_enterprise_bearer(&headers);
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+
+    let hub_resp = state
+        .enterprise
+        .hub_client
+        .stream_project_knowledge_content(
+            &state.config,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            &path,
+            range_hdr,
+        )
+        .await?;
+
+    let status = StatusCode::from_u16(hub_resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let mut out_headers = HeaderMap::new();
+    for hdr_name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_DISPOSITION,
+        header::CONTENT_LENGTH,
+        header::ACCEPT_RANGES,
+        header::CONTENT_RANGE,
+        header::ETAG,
+        header::CACHE_CONTROL,
+    ] {
+        if let Some(val) = hub_resp.headers().get(hdr_name.as_str())
+            && let Ok(parsed) = HeaderValue::from_bytes(val.as_bytes())
+        {
+            out_headers.insert(hdr_name, parsed);
+        }
+    }
+    if let Some(val) = hub_resp.headers().get(HEADER_FILE_NAME)
+        && let Ok(parsed) = HeaderValue::from_bytes(val.as_bytes())
+    {
+        out_headers.insert(
+            axum::http::header::HeaderName::from_static(HEADER_FILE_NAME),
+            parsed,
+        );
+    }
+
+    let body = Body::from_stream(hub_resp.bytes_stream());
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = out_headers;
+    Ok(resp)
+}
+
+/// `DELETE /api/enterprise/projects/{id}/knowledge/{item_id}`
+/// Proxies deletion to Hub `DELETE /api/v1/projects/{id}/knowledge/{itemId}`.
+pub async fn delete_project_knowledge_item(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    Path((project_id, item_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let _ent_id = require_enterprise_projects(&state)?;
+    let user_bearer = extract_user_enterprise_bearer(&headers);
+    let path = hub_paths::project_knowledge_item(&project_id, &item_id);
+    let resp = state
+        .enterprise
+        .hub_client
+        .delete_project_json(&state.config, &auth.user_id, user_bearer.as_deref(), &path)
+        .await?;
+
+    let ev_repo = EventLogRepo::new(state.pool.clone());
+    let _ = ev_repo
+        .append(&NewEvent {
+            topic: event_topics::ENTERPRISE_PROJECT_KNOWLEDGE_CHANGED.to_owned(),
+            entity_id: Some(project_id.clone()),
+            payload: json!({
+                "projectId": project_id,
+                "itemId": item_id,
+                "action": "deleted",
+            }),
+        })
+        .await;
+    state.wakeup.notify();
+
+    Ok(Json(resp))
+}
+
+/// `POST /api/enterprise/projects/{id}/deliveries/{delivery_id}/knowledge`
+/// Saves an accepted delivery into the project knowledge base via Hub.
+pub async fn save_delivery_to_project_knowledge(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    Path((project_id, delivery_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Response> {
+    let _ent_id = require_enterprise_projects(&state)?;
+    let user_bearer = extract_user_enterprise_bearer(&headers);
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let path = hub_paths::project_delivery_knowledge(&project_id, &delivery_id);
+    let resp = state
+        .enterprise
+        .hub_client
+        .post_project_json_with_session(
+            &state.config,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            false,
+            &path,
+            &payload,
+            None,
+        )
+        .await?;
+
+    let item_id = resp
+        .get("item")
+        .and_then(|i| i.get("itemId"))
+        .or_else(|| resp.get("itemId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let ev_repo = EventLogRepo::new(state.pool.clone());
+    let _ = ev_repo
+        .append(&NewEvent {
+            topic: event_topics::ENTERPRISE_PROJECT_KNOWLEDGE_CHANGED.to_owned(),
+            entity_id: Some(project_id.clone()),
+            payload: json!({
+                "projectId": project_id,
+                "itemId": item_id,
+                "action": "added",
+            }),
+        })
+        .await;
+    state.wakeup.notify();
+
+    Ok((StatusCode::CREATED, Json(resp)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InternalProjectKnowledgeDownloadQuery {
+    pub bot_id: Uuid,
+}
+
+/// `GET /api/internal/enterprise/projects/{id}/knowledge/{item_id}/download?botId=<uuid>`
+/// Internal control-token endpoint used by `botseat-worker` to materialize a project knowledge
+/// binary into an active sandbox workspace after `ProjectSpaceReadKnowledge`.
+pub async fn internal_download_project_knowledge(
+    State(state): State<AppState>,
+    Path((project_id, item_id)): Path<(String, String)>,
+    Query(q): Query<InternalProjectKnowledgeDownloadQuery>,
+) -> ApiResult<Response> {
+    let _ent_id = require_enterprise_projects(&state)?;
+    let bot = Spec005BotRepo::new(state.pool.clone())
+        .get_bot(q.bot_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
+    if bot.space_type != SpaceType::Enterprise || !bot.is_primary {
+        return Err(ApiError::forbidden(
+            ERR_PRIMARY_BOT_REQUIRED,
+            "Only the instance's enterprise primary bot may download project knowledge",
+        ));
+    }
+    let seat = crate::enterprise::project_schedules::resolve_instance_seat_from_hub(
+        &state,
+        &bot.owner_user_id,
+        None,
+        Some(&bot.id.to_string()),
+        &project_id,
+    )
+    .await
+    .map_err(|err| match err {
+        ApiError::Custom {
+            status: StatusCode::NOT_FOUND | StatusCode::FORBIDDEN,
+            ..
+        } => ApiError::forbidden(
+            botseat_hub_protocol::errors::ERR_SEAT_NOT_AUTHORIZED,
+            "This instance does not have an authorized seat in the target project space",
+        ),
+        other => other,
+    })?;
+    if !seat.status.eq_ignore_ascii_case("AUTHORIZED") {
+        return Err(ApiError::forbidden(
+            botseat_hub_protocol::errors::ERR_SEAT_NOT_AUTHORIZED,
+            format!(
+                "This instance's seat in the project space is not authorized (status: {})",
+                seat.status
+            ),
+        ));
+    }
+    let binary_path = format!(
+        "{}?mode=binary",
+        hub_paths::project_knowledge_content(&project_id, &item_id)
+    );
+    let (bytes, content_type, content_disp, file_name_hdr) = state
+        .enterprise
+        .hub_client
+        .download_project_knowledge_as_primary_bot(
+            &state.config,
+            &bot.owner_user_id,
+            &bot.id.to_string(),
+            &binary_path,
+        )
+        .await?;
+    let sha = botseat_core::ids::sha256_hex(&bytes);
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    if let Some(ct) = content_type.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Some(cd) = content_disp.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    if let Some(fn_hdr) = file_name_hdr.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static(HEADER_FILE_NAME),
+            fn_hdr,
+        );
+    }
+    if let Ok(sha_val) = HeaderValue::from_str(&sha) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-botseat-sha256"),
+            sha_val,
+        );
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Default, Deserialize)]

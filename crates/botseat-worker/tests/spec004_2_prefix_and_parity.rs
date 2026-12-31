@@ -193,7 +193,19 @@ fn static_contract_parity_and_spec016_018_011_guards() {
     let all_ent: BTreeSet<&str> = ent_all_tools.iter().map(|t| t.name.as_str()).collect();
     assert!(all_ent.contains("GetTokenUsage"));
     assert!(all_ent.contains("SearchEnterpriseTemplates"));
+    assert!(all_ent.contains("ProjectSpaceListKnowledge"));
+    assert!(all_ent.contains("ProjectSpaceReadKnowledge"));
     assert!(all_ent.contains("DelegateGroupWork"));
+    assert!(!all_personal.contains("ProjectSpaceListKnowledge"));
+    assert!(!all_personal.contains("ProjectSpaceReadKnowledge"));
+    let read_kb_desc = ent_all_tools
+        .iter()
+        .find(|t| t.name == "ProjectSpaceReadKnowledge")
+        .expect("ProjectSpaceReadKnowledge descriptor");
+    assert!(
+        read_kb_desc.untrusted_output,
+        "ProjectSpaceReadKnowledge must be marked untrusted_output=true"
+    );
     for t in &all_ent {
         assert!(
             implemented.contains(t),

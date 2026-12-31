@@ -9752,13 +9752,288 @@ pub async fn post_internal_tool_call(
             })))
         }
 
-        // TODO(Spec 024.1 task 2.3): implement ProjectSpaceListKnowledge and ProjectSpaceReadKnowledge routing.
-        "ProjectSpaceListKnowledge" | "ProjectSpaceReadKnowledge" => Err(ApiError::custom(
-            axum::http::StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            "Project space knowledge tool routing is pending Spec 024.1 task 2.3",
-            false,
-        )),
+        "ProjectSpaceListKnowledge" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_collab_disabled",
+                    "Enterprise project collaboration tools are only available in enterprise spaces",
+                ));
+            }
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
+                    "Only the instance's primary bot may invoke ProjectSpaceListKnowledge",
+                ));
+            }
+            let arg_pid = req
+                .arguments
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_id = match arg_pid {
+                Some(p) => p.to_owned(),
+                None => resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_project_id",
+                        "ProjectSpaceListKnowledge requires 'projectId'",
+                    )
+                })?,
+            };
+            // Verify authorized seat BEFORE calling Hub knowledge endpoints
+            ensure_authorized_project_seat(&state, &bot, &project_id).await?;
+
+            let mut path = botseat_hub_protocol::paths::hub::project_knowledge(&project_id);
+            let mut params: Vec<String> = Vec::new();
+            if let Some(q) = req
+                .arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!(
+                    "query={}",
+                    percent_encoding::utf8_percent_encode(q, percent_encoding::NON_ALPHANUMERIC)
+                ));
+            }
+            if let Some(limit) = req.arguments.get("limit").and_then(Value::as_i64) {
+                params.push(format!("limit={}", limit.clamp(1, 50)));
+            }
+            if !params.is_empty() {
+                path.push('?');
+                path.push_str(&params.join("&"));
+            }
+            let resp = state
+                .enterprise
+                .hub_client
+                .get_project_json_as_primary_bot(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &bot.id.to_string(),
+                    &path,
+                )
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "projectId": project_id,
+                "items": resp.get("items").cloned().unwrap_or_else(|| json!([])),
+                "nextCursor": resp.get("nextCursor").cloned().unwrap_or(Value::Null),
+                "storage": resp.get("storage").cloned().unwrap_or_else(|| json!({ "configured": false })),
+            })))
+        }
+
+        "ProjectSpaceReadKnowledge" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_collab_disabled",
+                    "Enterprise project collaboration tools are only available in enterprise spaces",
+                ));
+            }
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
+                    "Only the instance's primary bot may invoke ProjectSpaceReadKnowledge",
+                ));
+            }
+            let arg_pid = req
+                .arguments
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_id = match arg_pid {
+                Some(p) => p.to_owned(),
+                None => resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_project_id",
+                        "ProjectSpaceReadKnowledge requires 'projectId'",
+                    )
+                })?,
+            };
+            let item_id = req
+                .arguments
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_item_id",
+                        "ProjectSpaceReadKnowledge requires 'itemId'",
+                    )
+                })?;
+            let save_to_workspace = req
+                .arguments
+                .get("saveToWorkspace")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            // Verify authorized seat BEFORE calling Hub knowledge content endpoints
+            ensure_authorized_project_seat(&state, &bot, &project_id).await?;
+
+            if !save_to_workspace {
+                let text_path = format!(
+                    "{}?mode=text",
+                    botseat_hub_protocol::paths::hub::project_knowledge_content(
+                        &project_id,
+                        item_id
+                    )
+                );
+                match state
+                    .enterprise
+                    .hub_client
+                    .get_project_json_as_primary_bot(
+                        &state.config,
+                        &bot.owner_user_id,
+                        &bot.id.to_string(),
+                        &text_path,
+                    )
+                    .await
+                {
+                    Ok(val) => {
+                        let raw_content = val
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let (bounded, extra_truncated) = truncate_utf8_to_max_bytes(
+                            raw_content,
+                            botseat_hub_protocol::project::PROJECT_KNOWLEDGE_TEXT_MAX_BYTES,
+                        );
+                        let hub_truncated = val
+                            .get("truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let file_name = val
+                            .get("fileName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(item_id);
+                        let mime_type = val
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("text/plain");
+                        let size_bytes = val
+                            .get("sizeBytes")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(raw_content.len() as i64);
+                        return Ok(Json(json!({
+                            "ok": true,
+                            "mode": "text",
+                            "projectId": project_id,
+                            "itemId": item_id,
+                            "fileName": file_name,
+                            "mimeType": mime_type,
+                            "sizeBytes": size_bytes,
+                            "content": bounded,
+                            "truncated": hub_truncated || extra_truncated,
+                        })));
+                    }
+                    Err(ApiError::Custom {
+                        status, ref code, ..
+                    }) if status == axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+                        || code == botseat_hub_protocol::errors::ERR_UNSUPPORTED_MEDIA_TYPE =>
+                    {
+                        // Non-text file: fall through to binary download into bot workspace
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+
+            let binary_path = format!(
+                "{}?mode=binary",
+                botseat_hub_protocol::paths::hub::project_knowledge_content(&project_id, item_id)
+            );
+            let (bytes, content_type, content_disp, file_name_hdr) = state
+                .enterprise
+                .hub_client
+                .download_project_knowledge_as_primary_bot(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &bot.id.to_string(),
+                    &binary_path,
+                )
+                .await?;
+
+            let raw_name = file_name_hdr
+                .as_deref()
+                .and_then(|raw| {
+                    percent_encoding::percent_decode_str(raw)
+                        .decode_utf8()
+                        .ok()
+                        .map(|cow| cow.into_owned())
+                })
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    content_disp
+                        .as_deref()
+                        .and_then(extract_filename_from_content_disposition)
+                })
+                .unwrap_or_else(|| item_id.to_owned());
+
+            let safe_project = sanitize_project_knowledge_segment(&project_id, "project");
+            let safe_name = sanitize_project_knowledge_segment(&raw_name, item_id);
+            let rel_path = format!("project-knowledge/{safe_project}/{safe_name}");
+            let staging_root = state
+                .config
+                .asset_root
+                .join("workspace-staging")
+                .join(bot.id.to_string());
+            let full_path = staging_root.join(&rel_path);
+            if let Some(parent) = full_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    ApiError::unavailable(
+                        "workspace_write_failed",
+                        format!("Failed creating project knowledge workspace dir: {e}"),
+                    )
+                })?;
+            }
+            tokio::fs::write(&full_path, &bytes).await.map_err(|e| {
+                ApiError::unavailable(
+                    "workspace_write_failed",
+                    format!("Failed saving project knowledge file to workspace: {e}"),
+                )
+            })?;
+
+            let mime_type = content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let download_endpoint = format!(
+                "/api/internal/enterprise/projects/{}/knowledge/{}/download?botId={}",
+                percent_encoding::utf8_percent_encode(
+                    &project_id,
+                    percent_encoding::NON_ALPHANUMERIC
+                ),
+                percent_encoding::utf8_percent_encode(item_id, percent_encoding::NON_ALPHANUMERIC),
+                bot.id
+            );
+
+            Ok(Json(json!({
+                "ok": true,
+                "mode": "workspace",
+                "projectId": project_id,
+                "itemId": item_id,
+                "fileName": safe_name,
+                "mimeType": mime_type,
+                "sizeBytes": bytes.len(),
+                "workspacePath": rel_path,
+                "savedPath": format!("/workspace/{rel_path}"),
+                "localPath": full_path.to_string_lossy(),
+                "downloadEndpoint": download_endpoint,
+            })))
+        }
 
         other => Err(ApiError::not_found(
             "tool_not_found",
@@ -9796,6 +10071,123 @@ async fn resolve_effective_project_id(
     .flatten()
     .flatten()
     .filter(|s| !s.trim().is_empty())
+}
+
+async fn ensure_authorized_project_seat(
+    state: &AppState,
+    bot: &Bot,
+    project_id: &str,
+) -> ApiResult<crate::enterprise::project_schedules::ResolvedInstanceSeat> {
+    let seat = match crate::enterprise::project_schedules::resolve_instance_seat_from_hub(
+        state,
+        &bot.owner_user_id,
+        None,
+        Some(&bot.id.to_string()),
+        project_id,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(ApiError::Custom {
+            status: axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::FORBIDDEN,
+            ..
+        }) => {
+            return Err(ApiError::forbidden(
+                botseat_hub_protocol::errors::ERR_SEAT_NOT_AUTHORIZED,
+                "This instance does not have an authorized seat in the target project space",
+            ));
+        }
+        Err(other) => return Err(other),
+    };
+    if !seat.status.eq_ignore_ascii_case("AUTHORIZED") {
+        return Err(ApiError::forbidden(
+            botseat_hub_protocol::errors::ERR_SEAT_NOT_AUTHORIZED,
+            format!(
+                "This instance's seat in the project space is not authorized (status: {})",
+                seat.status
+            ),
+        ));
+    }
+    Ok(seat)
+}
+
+/// Sanitize a single path segment (project ID or filename) for saving under
+/// `project-knowledge/{projectId}/{fileName}` without path traversal or control chars.
+pub fn sanitize_project_knowledge_segment(raw: &str, fallback: &str) -> String {
+    let leaf = raw
+        .rsplit(['/', '\\'])
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or("");
+    let cleaned: String = leaf
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        let fb: String = fallback
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        if fb.is_empty() { "file".to_owned() } else { fb }
+    } else if trimmed.chars().count() > 180 {
+        trimmed.chars().take(180).collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Extract filename from an HTTP `Content-Disposition` header (`filename*=UTF-8''...` or `filename="..."`).
+pub fn extract_filename_from_content_disposition(header_val: &str) -> Option<String> {
+    for part in header_val.split(';').map(str::trim) {
+        if let Some(rest) = part
+            .strip_prefix("filename*=")
+            .or_else(|| part.strip_prefix("FILENAME*="))
+        {
+            let value = rest.trim().trim_matches('"');
+            let encoded = value
+                .split_once("''")
+                .map(|(_, right)| right)
+                .unwrap_or(value);
+            if let Ok(decoded) = percent_encoding::percent_decode_str(encoded).decode_utf8() {
+                let s = decoded.trim();
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    for part in header_val.split(';').map(str::trim) {
+        if let Some(rest) = part
+            .strip_prefix("filename=")
+            .or_else(|| part.strip_prefix("FILENAME="))
+        {
+            let s = rest.trim().trim_matches('"').trim();
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Truncate a UTF-8 string to at most `max_bytes` bytes on a valid char boundary.
+pub fn truncate_utf8_to_max_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_owned(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (s[..cut].to_owned(), true)
 }
 
 fn slice_chars_paginated(
@@ -10266,4 +10658,47 @@ fn resolve_single_mcp_account(
         ));
     }
     Ok(filtered.into_iter().next().unwrap())
+}
+
+#[cfg(test)]
+mod project_knowledge_tool_unit_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_segment_blocks_traversal_and_preserves_utf8_names() {
+        assert_eq!(
+            sanitize_project_knowledge_segment("../../etc/passwd", "fallback"),
+            "passwd"
+        );
+        assert_eq!(
+            sanitize_project_knowledge_segment("..\\..\\secret.pdf", "fallback"),
+            "secret.pdf"
+        );
+        assert_eq!(
+            sanitize_project_knowledge_segment("架构设计:v2?.md", "fallback"),
+            "架构设计_v2_.md"
+        );
+        assert_eq!(
+            sanitize_project_knowledge_segment("...", "item-1"),
+            "item-1"
+        );
+    }
+
+    #[test]
+    fn content_disposition_and_utf8_truncation_work() {
+        assert_eq!(
+            extract_filename_from_content_disposition(
+                r#"attachment; filename="fallback.txt"; filename*=UTF-8''%E6%96%87%E6%A1%A3.pdf"#
+            ),
+            Some("文档.pdf".to_owned())
+        );
+        assert_eq!(
+            extract_filename_from_content_disposition(r#"inline; filename="spec.md""#),
+            Some("spec.md".to_owned())
+        );
+        let (cut, truncated) = truncate_utf8_to_max_bytes("你好世界", 7);
+        assert!(truncated);
+        assert_eq!(cut, "你好");
+        assert!(cut.len() <= 7);
+    }
 }

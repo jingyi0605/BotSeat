@@ -633,6 +633,22 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 worker_id.clone(),
                 hooks.bot_run_executor.clone(),
             );
+            // Wire `Automation` handler with enterprise runtime policy & project schedule gate/reply bridge
+            runtime.register_handler(
+                JobQueueName::Automation,
+                2,
+                Arc::new(
+                    botseat_worker::spec005::routines::AutomationQueueHandler::new(
+                        pool.clone(),
+                        hooks.bot_run_executor.clone(),
+                    )
+                    .with_enterprise_policy(Arc::clone(&enterprise_policy))
+                    .with_internal_callback_target(
+                        internal_server_url.clone(),
+                        config.control_token.clone(),
+                    ),
+                ),
+            );
             // Multiplex `JobQueueName::BotWake` across Spec 005 & Spec 007 without mutual overwrite
             let group_voice_notifier = Arc::new(
                 botseat_worker::voice::HttpGroupVoiceSettlementNotifier::new(

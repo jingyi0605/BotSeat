@@ -1184,6 +1184,64 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             }
             return Ok(Some(ToolExecutionOutput::text(raw_out)));
         }
+        // `ProjectSpaceReadKnowledge`: when server returns `mode == "workspace"`, materialize the
+        // downloaded binary into `/workspace/project-knowledge/{projectId}/{fileName}` in the
+        // active sandbox so the bot can inspect it with `ReadFile` / `Shell`, and strip internal
+        // host paths from the model-facing output.
+        if tool_name == "ProjectSpaceReadKnowledge" {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke ProjectSpaceReadKnowledge",
+                ));
+            };
+            let raw_text = client
+                .call_tool(&self.internal_ctx, "ProjectSpaceReadKnowledge", args)
+                .await?;
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text) {
+                let is_workspace = parsed
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m == "workspace");
+                if is_workspace {
+                    let download_ep = parsed
+                        .get("downloadEndpoint")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let workspace_path = parsed
+                        .get("workspacePath")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.remove("downloadEndpoint");
+                        obj.remove("localPath");
+                    }
+                    if let (Some(handle), Some(ep), Some(rel_path)) =
+                        (sandbox_handle, download_ep, workspace_path)
+                    {
+                        let (bytes, _) = client.download_internal_bytes(&ep).await?;
+                        let box_path = format!("/workspace/{rel_path}");
+                        write_bytes_to_sandbox(
+                            sandbox,
+                            handle,
+                            &self.internal_ctx,
+                            &box_path,
+                            &bytes,
+                        )
+                        .await?;
+                        if let Some(obj) = parsed.as_object_mut() {
+                            obj.insert("savedPath".to_owned(), json!(box_path));
+                            obj.insert("sizeBytes".to_owned(), json!(bytes.len() as u64));
+                            obj.insert("writtenToSandbox".to_owned(), json!(true));
+                        }
+                    }
+                    return Ok(Some(ToolExecutionOutput::text(
+                        serde_json::to_string(&parsed).unwrap_or(raw_text),
+                    )));
+                }
+            }
+            return Ok(Some(ToolExecutionOutput::text(raw_text)));
+        }
         // `ReadChannelAttachment` either copies an authorized chat/library attachment directly into
         // the bot's active sandbox (`saveToPath=...`, up to 100 MiB) or reads extracted text /
         // vision image preview directly from `botseat-server` without touching the sandbox.
@@ -4903,6 +4961,29 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .unwrap_or_default();
         let routine_disabled_tools = routine_task_cfg.disabled_tool_set();
 
+        let mut routine_project_id = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT trigger_config->>'projectId' FROM routines WHERE id = $1",
+        )
+        .bind(req.routine_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        if routine_project_id.is_none()
+            && let Some(cid) = req.channel_id
+        {
+            routine_project_id = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT project_id FROM enterprise_channel_bindings WHERE channel_id = $1 LIMIT 1",
+            )
+            .bind(cid)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        }
+
         let model_override = if self.model_runtime.is_enterprise() {
             None
         } else {
@@ -4922,7 +5003,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
-            project_id: None,
+            project_id: routine_project_id.clone(),
         });
 
         let prompt = if let Some(ref ev) = req.event_payload {
@@ -5009,7 +5090,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 subagent_type: None,
                 is_silent_digest: false,
                 user_message_id: None,
-                project_id: None,
+                project_id: routine_project_id.clone(),
             };
             let routine_frozen_plan = internal_ctx.to_frozen_tool_plan_with_task_config(
                 has_sandbox,

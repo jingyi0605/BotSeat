@@ -23,24 +23,24 @@
 
 ## 阶段 2：实例侧
 
-- [ ] 2.1 本地代理：成员、知识库
-  - 状态：TODO
+- [x] 2.1 本地代理：成员、知识库
+  - 状态：DONE
   - 这一步到底做什么：实现 `design.md` §3.3 的成员与知识库代理（流式上传/下载），入站 `project.knowledge_changed` 转本地 SSE。
   - 先依赖什么：1.1
   - 开始前先看：需求 2、4；`design.md` §2.3.3
   - 主要改哪里：`crates/botseat-server/src/enterprise/{project_routes,collab_routes,mod}.rs`
   - 验证方式：PG17 集成测试（mock Hub）。
 
-- [ ] 2.2 项目定时任务
-  - 状态：TODO
+- [x] 2.2 项目定时任务
+  - 状态：DONE
   - 这一步到底做什么：新增 `enterprise::project_schedules`，实现创建/编辑/启停/试运行/删除与 Hub 登记、执行前授权检查、执行后上报；确认并补齐桥接对主机器人非 `@` 触发消息的出站转发；入站 `project.schedule_changed` 转本地 SSE。
   - 先依赖什么：1.1
   - 开始前先看：需求 3；`design.md` §2.3.2、§6.1、§6.2
   - 主要改哪里：`crates/botseat-server/src/enterprise/project_schedules.rs`（新）、routine 调度相关模块、`project_routes.rs`
   - 验证方式：PG17 集成测试（登记失败回滚、未授权跳过、运行上报）。
 
-- [ ] 2.3 机器人知识库工具路由
-  - 状态：TODO
+- [x] 2.3 机器人知识库工具路由
+  - 状态：DONE
   - 这一步到底做什么：服务端与 Worker 桥接实现两个工具，`saveToWorkspace` 写机器人工作区；通过 Parity 与跨轮前缀稳定性回归。
   - 先依赖什么：1.1、2.1
   - 开始前先看：需求 5；工具开发规范

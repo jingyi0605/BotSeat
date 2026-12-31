@@ -860,6 +860,10 @@ async fn round1_remediation_server_route_parity_memory_shared_forget_and_transcr
             !(status == StatusCode::NOT_FOUND && err_code == "tool_not_found"),
             "IMPLEMENTED_BUILTIN_TOOLS entry '{tool}' has NO server route (404 tool_not_found)!"
         );
+        assert!(
+            !(status == StatusCode::NOT_IMPLEMENTED && err_code == "not_implemented"),
+            "IMPLEMENTED_BUILTIN_TOOLS entry '{tool}' still hits a 501 not_implemented stub!"
+        );
     }
 
     // 2. UpdateMemory(type="shared_journal") stores scope=user + tier=log, and

@@ -9,8 +9,8 @@ use botseat_core::enterprise::HandoverAuthorityReceipt;
 use botseat_core::normalize_enterprise_error_code;
 use botseat_db::HubAuthoritativeBotRecord;
 use botseat_hub_protocol::headers::{
-    HEADER_BOT_ID, HEADER_ENTERPRISE_ID, HEADER_HUB_INTERNAL_TOKEN, HEADER_INSTANCE_ID,
-    HEADER_MEMBER_ID,
+    HEADER_BOT_ID, HEADER_ENTERPRISE_ID, HEADER_FILE_NAME, HEADER_HUB_INTERNAL_TOKEN,
+    HEADER_INSTANCE_ID, HEADER_MEMBER_ID,
 };
 use botseat_hub_protocol::paths::hub as hub_paths;
 use botseat_hub_protocol::project::ReportPrimaryBotRequest;
@@ -24,6 +24,7 @@ use crate::error::{ApiError, ApiResult};
 #[derive(Debug, Clone)]
 pub struct EnterpriseHubClient {
     http: reqwest::Client,
+    stream_http: reqwest::Client,
 }
 
 impl Default for EnterpriseHubClient {
@@ -39,7 +40,11 @@ impl EnterpriseHubClient {
             .timeout(Duration::from_secs(10))
             .build()
             .expect("build EnterpriseHubClient reqwest client");
-        Self { http }
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("build EnterpriseHubClient streaming reqwest client");
+        Self { http, stream_http }
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -491,6 +496,229 @@ impl EnterpriseHubClient {
             )
         })?;
         self.decode_hub_response(resp).await
+    }
+
+    // ========================================================================
+    // Project Space Knowledge Base & Schedule Registry (`Hub Spec 015`)
+    // ========================================================================
+
+    /// `PUT` to a Hub project-space endpoint, forwarding user session Bearer when available
+    /// and falling back to instance internal + member headers otherwise.
+    pub async fn put_project_json(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        user_bearer: Option<&str>,
+        path: &str,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let req = match user_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => self.http.put(&url).bearer_auth(tok).json(body),
+            None => self.apply_member_headers(self.http.put(&url).json(body), config, member_id),
+        };
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// `DELETE` a Hub project-space endpoint, forwarding user session Bearer when available
+    /// and falling back to instance internal + member headers otherwise.
+    pub async fn delete_project_json(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        user_bearer: Option<&str>,
+        path: &str,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let req = match user_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => self.http.delete(&url).bearer_auth(tok),
+            None => self.apply_member_headers(self.http.delete(&url), config, member_id),
+        };
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// `PUT` to a Hub project-space endpoint authenticated as `PRIMARY_BOT`.
+    pub async fn put_project_json_as_primary_bot(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        bot_id: &str,
+        path: &str,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let req = self.apply_primary_bot_headers(
+            self.http.put(&url).json(body),
+            config,
+            member_id,
+            bot_id,
+        )?;
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// `DELETE` a Hub project-space endpoint authenticated as `PRIMARY_BOT`.
+    pub async fn delete_project_json_as_primary_bot(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        bot_id: &str,
+        path: &str,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let req =
+            self.apply_primary_bot_headers(self.http.delete(&url), config, member_id, bot_id)?;
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// Stream raw upload body directly to Hub `POST /api/v1/projects/{id}/knowledge` without
+    /// buffering to disk or RAM. Returns `(axum::http::StatusCode, Value)` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_project_knowledge_stream(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        user_bearer: Option<&str>,
+        path: &str,
+        file_name_header: &str,
+        content_type: Option<&str>,
+        content_length: Option<&str>,
+        body: axum::body::Body,
+    ) -> ApiResult<(axum::http::StatusCode, Value)> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let stream = body.into_data_stream();
+        let req_body = reqwest::Body::wrap_stream(stream);
+        let mut req = match user_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => self.stream_http.post(&url).bearer_auth(tok),
+            None => self.apply_member_headers(self.stream_http.post(&url), config, member_id),
+        };
+        req = req.header(HEADER_FILE_NAME, file_name_header);
+        if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::CONTENT_TYPE, ct);
+        }
+        if let Some(cl) = content_length.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::CONTENT_LENGTH, cl);
+        }
+        let resp = req.body(req_body).send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project knowledge upload unreachable: {e}"),
+            )
+        })?;
+        let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
+            .unwrap_or(axum::http::StatusCode::OK);
+        let val = self.decode_hub_response(resp).await?;
+        Ok((status, val))
+    }
+
+    /// Stream response from Hub `GET /api/v1/projects/{id}/knowledge/{itemId}/content`
+    /// (`?mode=binary|text`), returning the raw `reqwest::Response` on 2xx for zero-copy proxy
+    /// streaming or decoding Hub errors into `ApiError` on non-2xx.
+    pub async fn stream_project_knowledge_content(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        user_bearer: Option<&str>,
+        path_and_query: &str,
+        range_header: Option<&str>,
+    ) -> ApiResult<reqwest::Response> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path_and_query.trim_start_matches('/'));
+        let mut req = match user_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => self.stream_http.get(&url).bearer_auth(tok),
+            None => self.apply_member_headers(self.stream_http.get(&url), config, member_id),
+        };
+        if let Some(range) = range_header.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::RANGE, range);
+        }
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project knowledge content unreachable: {e}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(self.decode_hub_response(resp).await.unwrap_err());
+        }
+        Ok(resp)
+    }
+
+    /// Download raw bytes of a project knowledge item authenticated as `PRIMARY_BOT`
+    /// (used by `ProjectSpaceReadKnowledge` for binary / `saveToWorkspace = true`).
+    pub async fn download_project_knowledge_as_primary_bot(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        bot_id: &str,
+        path_and_query: &str,
+    ) -> ApiResult<(Vec<u8>, Option<String>, Option<String>, Option<String>)> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path_and_query.trim_start_matches('/'));
+        let req =
+            self.apply_primary_bot_headers(self.stream_http.get(&url), config, member_id, bot_id)?;
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project knowledge content unreachable: {e}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(self.decode_hub_response(resp).await.unwrap_err());
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let content_disp = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let file_name_hdr = resp
+            .headers()
+            .get(HEADER_FILE_NAME)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| {
+                ApiError::unavailable(
+                    "hub_unreachable_fail_closed",
+                    format!("Failed reading project knowledge stream from Hub: {e}"),
+                )
+            })?
+            .to_vec();
+        Ok((bytes, content_type, content_disp, file_name_hdr))
     }
 
     // ========================================================================

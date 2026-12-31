@@ -385,6 +385,25 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
                 tools: cred_tools,
             });
         }
+        if ctx.run_origin == "routine"
+            && ctx.is_enterprise
+            && ctx.is_primary_bot
+            && ctx.project_id.is_some()
+        {
+            let mut ent_tools = vec![
+                contract_tool("ListProjectSeats", "enterprise", false, false),
+                contract_tool("ProjectSpaceListKnowledge", "enterprise", false, false),
+                contract_tool("ProjectSpaceReadKnowledge", "enterprise", false, true),
+            ];
+            ent_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            lazy_categories.push(InternalToolCategory {
+                id: "enterprise",
+                description:
+                    "Enterprise primary-bot project space inspection and knowledge base read tools."
+                        .to_owned(),
+                tools: ent_tools,
+            });
+        }
         return filter_plan(InternalToolPlan {
             direct_tools: tools,
             tier2_preloaded: Vec::new(),
