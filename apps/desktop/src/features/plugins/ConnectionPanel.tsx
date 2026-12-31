@@ -142,7 +142,14 @@ export function ConnectionPanel({
   onChanged,
 }: ConnectionPanelProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
-  const readonly = Boolean(plugin.enterpriseLocked) || disabled;
+  const readonly =
+    Boolean(plugin.enterpriseLocked) || Boolean(plugin.revokedByPolicy) || disabled;
+  // Spec 014 (R1 #1): When a plugin is revoked or Hub is paused/unavailable, block new connections
+  // and edits (`readonly = true`) while ALWAYS permitting cleanup (disconnect / delete account).
+  const allowCleanup =
+    !plugin.enterpriseLocked &&
+    (Boolean(plugin.revokedByPolicy) || plugin.canUninstall === true);
+  const canDeleteAccount = (!readonly || allowCleanup) && Boolean(api?.deletePluginConnectionAccount);
 
   const {
     manifest,
@@ -376,7 +383,7 @@ export function ConnectionPanel({
   };
 
   const handleDeleteAccount = (conn: PluginConnection) => {
-    if (!api?.deletePluginConnectionAccount || readonly) return;
+    if (!api?.deletePluginConnectionAccount || !canDeleteAccount) return;
     if (confirmDeleteId !== conn.id) {
       setConfirmDeleteId(conn.id);
       return;
@@ -523,7 +530,7 @@ export function ConnectionPanel({
               )}
             </div>
 
-            {!readonly && api?.deletePluginConnectionAccount && (
+            {canDeleteAccount && (
               confirmingDelete ? (
                 <Button
                   size="xs"
@@ -554,6 +561,20 @@ export function ConnectionPanel({
           )}
 
           {conn.lastError && <Banner tone="danger">{conn.lastError}</Banner>}
+
+          {readonly && allowCleanup && conn.status !== "disconnected" && api?.disconnectPluginConnection && (
+            <div className="bs-plugin-conn-actions" data-testid={`lifecycle-cleanup-bar-${conn.id}`}>
+              <Button
+                size="xs"
+                variant={confirmingDisconnect ? "danger" : "secondary"}
+                leftIcon={<Unplug strokeWidth={1.75} />}
+                disabled={isBusy}
+                onClick={() => handleDisconnect(conn)}
+              >
+                {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
+              </Button>
+            </div>
+          )}
 
           {!readonly &&
             !(
@@ -978,7 +999,7 @@ export function ConnectionPanel({
                     {badge.label}
                   </Badge>
 
-                  {!readonly && api?.deletePluginConnectionAccount && (
+                  {canDeleteAccount && (
                     confirmingDelete ? (
                       <Button
                         size="xs"

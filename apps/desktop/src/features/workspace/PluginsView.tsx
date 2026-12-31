@@ -205,6 +205,8 @@ export function PluginsView({
   const [plugins, setPlugins] = useState<PluginItem[] | null>(null);
   const [featuredIds, setFeaturedIds] = useState<string[]>([]);
   const [allowCustomSources, setAllowCustomSources] = useState<boolean | undefined>(undefined);
+  const [allowCustomMcp, setAllowCustomMcp] = useState<boolean | undefined>(undefined);
+  const [policyStatus, setPolicyStatus] = useState<"synced" | "unavailable" | undefined>(undefined);
   const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -212,6 +214,11 @@ export function PluginsView({
   const [focusSetup, setFocusSetup] = useState(false);
   const [skillEditor, setSkillEditor] = useState<PluginSkillSummary | "new" | null>(null);
   const [customMcpOpen, setCustomMcpOpen] = useState(false);
+
+  const canExploreOnline = Boolean(api?.getOnlineDirectory) && (!isEnterprise || allowCustomSources === true);
+  const canAddCustomMcp = !isEnterprise || allowCustomMcp === true;
+  const canManageSources = !isEnterprise || allowCustomSources === true;
+  const canOpenConnectorSettings = canAddCustomMcp || canManageSources;
 
   // App-first Online Market state
   const [onlineQuery, setOnlineQuery] = useState("");
@@ -230,11 +237,23 @@ export function PluginsView({
   // Third-party GitHub `botseat-plugin` community plugins surfaced directly inside "BotSeat Plugins".
   const [communityPlugins, setCommunityPlugins] = useState<OnlineDirectoryApp[]>([]);
   // Cached app count of the online market (server refreshes it daily).
-  const onlineStats = useOnlineDirectoryStats(api?.getOnlineDirectoryStats ? api : null);
+  // Spec 014 (H5): Do NOT probe public online directory stats when enterprise disables online sources.
+  const onlineStats = useOnlineDirectoryStats(
+    canExploreOnline && api?.getOnlineDirectoryStats ? api : null,
+  );
   const onlineReqSeqRef = useRef(0);
 
+  const communityLoadedApiRef = useRef<WorkspaceApi | null>(null);
   const loadCommunityPlugins = useCallback(async () => {
-    if (!api?.getOnlineDirectory) return;
+    if (!canExploreOnline || !api?.getOnlineDirectory) {
+      setCommunityPlugins([]);
+      communityLoadedApiRef.current = null;
+      return;
+    }
+    if (view === "explore" || communityLoadedApiRef.current === api) {
+      return;
+    }
+    communityLoadedApiRef.current = api;
     try {
       const page = await api.getOnlineDirectory({
         source: "github_community",
@@ -242,9 +261,10 @@ export function PluginsView({
       });
       setCommunityPlugins(page.items.filter((item) => item.source === "github_community"));
     } catch {
+      communityLoadedApiRef.current = null;
       // Community discovery is best-effort and must never block official plugins.
     }
-  }, [api]);
+  }, [api, canExploreOnline, view]);
 
   const loadOnlineDirectory = useCallback(
     async (q: string, cursor?: string, append = false) => {
@@ -286,10 +306,14 @@ export function PluginsView({
   // Initial load only. Gating on `onlineItems.length === 0` alone would refetch forever
   // whenever a search legitimately returns no results.
   useEffect(() => {
-    if (view === "explore" && !onlineLoaded && !onlineLoading) {
+    if (view === "explore" && !canExploreOnline) {
+      setView("featured");
+      return;
+    }
+    if (view === "explore" && canExploreOnline && !onlineLoaded && !onlineLoading) {
       void loadOnlineDirectory(onlineQuery);
     }
-  }, [view, onlineLoaded, onlineLoading, onlineQuery, loadOnlineDirectory]);
+  }, [view, canExploreOnline, onlineLoaded, onlineLoading, onlineQuery, loadOnlineDirectory]);
 
   const applyDingTalkStatus = useCallback(
     (items: PluginItem[], status: DingTalkStatus | null): PluginItem[] => {
@@ -332,19 +356,22 @@ export function PluginsView({
       ]);
       const cachedDt = getCachedDingTalkStatus(api);
       const nextPlugins = applyDingTalkStatus(center.plugins, cachedDt);
+      const browsableNext = nextPlugins.filter((p) => !p.revokedByPolicy);
       setPlugins(nextPlugins);
       setFeaturedIds((prev) => {
-        const validIds = new Set(nextPlugins.map((p) => p.id));
+        const validIds = new Set(browsableNext.map((p) => p.id));
         const kept = prev.filter((id) => validIds.has(id));
-        const targetCount = Math.min(FEATURED_RECOMMENDATION_COUNT, nextPlugins.length);
+        const targetCount = Math.min(FEATURED_RECOMMENDATION_COUNT, browsableNext.length);
         if (kept.length >= targetCount) {
           return kept.slice(0, targetCount);
         }
         const keptSet = new Set(kept);
-        const remaining = nextPlugins.filter((p) => !keptSet.has(p.id));
+        const remaining = browsableNext.filter((p) => !keptSet.has(p.id));
         return [...kept, ...pickRandomPluginIds(remaining, targetCount - kept.length)];
       });
       setAllowCustomSources(center.allowCustomPluginSources);
+      setAllowCustomMcp(center.allowCustomMcp);
+      setPolicyStatus(center.policyStatus);
       setSkills(skillList);
       setLoadError(null);
 
@@ -379,8 +406,12 @@ export function PluginsView({
   }, [reload, loadCommunityPlugins]);
 
   /** Run a mutation with a busy marker, then refresh everything. */
-  const mutate = async (key: string, action: () => Promise<unknown>) => {
-    if (busy || enterprisePaused) return false;
+  const mutate = async (
+    key: string,
+    action: () => Promise<unknown>,
+    allowWhenPaused = false,
+  ) => {
+    if (busy || (enterprisePaused && !allowWhenPaused)) return false;
     setBusy(key);
     dismissToast();
     try {
@@ -398,10 +429,19 @@ export function PluginsView({
   const toggleInstall = async (plugin: PluginItem) => {
     if (!api) return;
     const installing = !plugin.installed;
+    const allowPausedUninstall =
+      !installing &&
+      (plugin.canUninstall === true ||
+        Boolean(plugin.revokedByPolicy) ||
+        policyStatus === "unavailable");
     let updatedCenter: Awaited<ReturnType<WorkspaceApi["togglePluginInstall"]>> | null = null;
-    const ok = await mutate(plugin.id, async () => {
-      updatedCenter = await api.togglePluginInstall(plugin.id, installing);
-    });
+    const ok = await mutate(
+      plugin.id,
+      async () => {
+        updatedCenter = await api.togglePluginInstall(plugin.id, installing);
+      },
+      allowPausedUninstall,
+    );
     if (ok && installing) {
       let needsSetup = true;
       if (api.getPluginManagement) {
@@ -456,8 +496,12 @@ export function PluginsView({
   };
 
   const list = plugins ?? [];
+  // Spec 014: Revoked plugins are hidden from browsing views (featured/all/categories/search)
+  // and surfaced strictly in "Installed" with uninstall/disconnect cleanup preserved.
+  const browsableList = list.filter((p) => !p.revokedByPolicy);
   const installedList = list.filter((p) => p.installed);
   const visibleCommunityPlugins = useMemo(() => {
+    if (!canExploreOnline) return [];
     const knownKeys = new Set(list.map((p) => p.id.toLowerCase()));
     return communityPlugins.filter((app) => {
       if (app.installed) return false;
@@ -465,16 +509,16 @@ export function PluginsView({
       if (knownKeys.has(app.id.toLowerCase())) return false;
       return true;
     });
-  }, [communityPlugins, list]);
-  const botseatPluginsCount = list.length + visibleCommunityPlugins.length;
+  }, [canExploreOnline, communityPlugins, list]);
+  const botseatPluginsCount = browsableList.length + visibleCommunityPlugins.length;
   const countByCategory = useMemo(() => {
     const counts = new Map<PluginCategoryId, number>();
-    for (const p of plugins ?? []) {
+    for (const p of browsableList) {
       const c = p.category ?? "custom";
       counts.set(c, (counts.get(c) ?? 0) + 1);
     }
     return counts;
-  }, [plugins]);
+  }, [browsableList]);
 
   const normalizedQuery = query.trim().toLowerCase();
   const searching = normalizedQuery.length > 0;
@@ -495,7 +539,7 @@ export function PluginsView({
     setDetailId(null);
     setFocusSetup(false);
     if (next === "featured" && plugins) {
-      setFeaturedIds(pickRandomPluginIds(plugins));
+      setFeaturedIds(pickRandomPluginIds(browsableList));
     }
     if (next === "installed") {
       void reload();
@@ -623,7 +667,7 @@ export function PluginsView({
     }
 
     if (searching) {
-      const found = list.filter((p) =>
+      const found = browsableList.filter((p) =>
         matches(p.name, p.nameEn, p.description, p.descriptionEn, p.id),
       );
       const foundCommunity = visibleCommunityPlugins.filter((app) =>
@@ -649,7 +693,7 @@ export function PluginsView({
               icon={<Blocks strokeWidth={1.6} />}
               title={t("pcEmptySearch")}
               action={
-                api?.getOnlineDirectory ? (
+                canExploreOnline ? (
                   <Button
                     size="sm"
                     variant="primary"
@@ -662,7 +706,7 @@ export function PluginsView({
               }
             />
           )}
-          {(found.length > 0 || foundCommunity.length > 0) && api?.getOnlineDirectory && (
+          {(found.length > 0 || foundCommunity.length > 0) && canExploreOnline && (
             <div className="mt-4 flex justify-center">
               <Button
                 size="sm"
@@ -689,7 +733,7 @@ export function PluginsView({
     }
 
     if (view === "featured") {
-      const byId = new Map(list.map((p) => [p.id, p]));
+      const byId = new Map(browsableList.map((p) => [p.id, p]));
       const featured = featuredIds
         .map((id) => byId.get(id))
         .filter((p): p is PluginItem => Boolean(p));
@@ -714,7 +758,9 @@ export function PluginsView({
             </div>
           )}
           {PLUGIN_CATEGORIES.map((c) => {
-            const items = list.filter((p) => (p.category ?? "custom") === c.id && !featuredIdSet.has(p.id));
+            const items = browsableList.filter(
+              (p) => (p.category ?? "custom") === c.id && !featuredIdSet.has(p.id),
+            );
             return renderSection(
               t(c.label),
               items.slice(0, 4),
@@ -726,13 +772,16 @@ export function PluginsView({
               ) : undefined,
             );
           })}
+          {browsableList.length === 0 && (
+            <EmptyState icon={<Blocks strokeWidth={1.6} />} title={t("pcEmptyCategory")} />
+          )}
         </>
       );
     }
 
     if (view === "all") {
-      const officialList = list.filter((p) => !isThirdPartyPlugin(p));
-      const installedThirdParty = list.filter((p) => isThirdPartyPlugin(p));
+      const officialList = browsableList.filter((p) => !isThirdPartyPlugin(p));
+      const installedThirdParty = browsableList.filter((p) => isThirdPartyPlugin(p));
       return (
         <>
           {PLUGIN_CATEGORIES.map((c) =>
@@ -781,7 +830,7 @@ export function PluginsView({
 
     const category = view.slice("category:".length) as PluginCategoryId;
     return renderGrid(
-      list.filter((p) => (p.category ?? "custom") === category),
+      browsableList.filter((p) => (p.category ?? "custom") === category),
       "pcEmptyCategory",
     );
   };
@@ -1207,6 +1256,17 @@ export function PluginsView({
   );
 
   const attentionCount = installedList.filter((p) => ATTENTION_STATES.has(p.connectionStatus ?? "")).length;
+  const visibleCategories = PLUGIN_CATEGORIES.filter((c) => (countByCategory.get(c.id) ?? 0) > 0);
+
+  useEffect(() => {
+    if (
+      plugins !== null &&
+      view.startsWith("category:") &&
+      !visibleCategories.some((c) => view === `category:${c.id}`)
+    ) {
+      setView("featured");
+    }
+  }, [plugins, view, visibleCategories]);
 
   return (
     <PluginToastContext.Provider value={contextValue}>
@@ -1230,6 +1290,7 @@ export function PluginsView({
         {navItem("featured", <Sparkles strokeWidth={1.75} />, t("pcNavFeatured"))}
         {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), botseatPluginsCount)}
         {api?.getOnlineDirectory &&
+          canExploreOnline &&
           navItem(
             "explore",
             <Globe strokeWidth={1.75} />,
@@ -1238,16 +1299,20 @@ export function PluginsView({
               ? formatOnlineCount(locale, onlineStats.total, isOnlineStatsCapped(onlineStats))
               : undefined,
           )}
-        <div className="bs-plugin-rail-label">{t("pcNavCategories")}</div>
-        {PLUGIN_CATEGORIES.filter((c) => c.id !== "custom" || countByCategory.get("custom")).map((c) => {
-          const Icon = c.icon;
-          return navItem(
-            `category:${c.id}`,
-            <Icon strokeWidth={1.75} style={{ color: `hsl(${c.hue} ${c.sat}% 50%)` }} />,
-            t(c.label),
-            countByCategory.get(c.id),
-          );
-        })}
+        {visibleCategories.length > 0 && (
+          <>
+            <div className="bs-plugin-rail-label">{t("pcNavCategories")}</div>
+            {visibleCategories.map((c) => {
+              const Icon = c.icon;
+              return navItem(
+                `category:${c.id}`,
+                <Icon strokeWidth={1.75} style={{ color: `hsl(${c.hue} ${c.sat}% 50%)` }} />,
+                t(c.label),
+                countByCategory.get(c.id),
+              );
+            })}
+          </>
+        )}
         <div className="bs-plugin-rail-label">{t("pcNavMine")}</div>
         {navItem(
           "installed",
@@ -1259,20 +1324,22 @@ export function PluginsView({
         {showDevelopPlugins && (allowCustomSources ?? !isEnterprise) && api?.importPluginFiles
           ? navItem("develop", <Hammer strokeWidth={1.75} />, t("pcNavDevelop"))
           : null}
-        <div className="mt-auto pt-3">
-          <button
-            type="button"
-            className="bs-plugin-rail-add"
-            disabled={enterprisePaused}
-            onClick={() => {
-              setDetailId(null);
-              setCustomMcpOpen(true);
-            }}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
-            {t("pcAddCustomMcp")}
-          </button>
-        </div>
+        {canOpenConnectorSettings && (
+          <div className="mt-auto pt-3">
+            <button
+              type="button"
+              className="bs-plugin-rail-add"
+              disabled={enterprisePaused}
+              onClick={() => {
+                setDetailId(null);
+                setCustomMcpOpen(true);
+              }}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
+              {t("pcAddCustomMcp")}
+            </button>
+          </div>
+        )}
       </nav>
 
       <section className="bs-settings-body bs-plugin-body">
@@ -1307,6 +1374,15 @@ export function PluginsView({
           {enterprisePaused && (
             <div className="mb-4">
               <Banner tone="warning">{t("pcPaused")}</Banner>
+            </div>
+          )}
+          {isEnterprise && policyStatus === "unavailable" && (
+            <div className="mb-4" data-testid="enterprise-plugin-policy-unavailable-banner">
+              <Banner tone="warning">
+                {locale === "en-US"
+                  ? "Enterprise plugin policy is currently unavailable (fail-closed). Previously installed plugins can still be disconnected or uninstalled."
+                  : "企业插件策略暂不可用（已安全收口）。您仍可在「已安装」中断开连接或卸载历史插件。"}
+              </Banner>
             </div>
           )}
           <div key={searching ? "search" : view} className="bs-settings-view-enter">
@@ -1408,7 +1484,8 @@ export function PluginsView({
         bridge={bridge}
         locale={locale}
         busy={busy === "custom-mcp"}
-        allowCustomSources={allowCustomSources ?? !isEnterprise}
+        allowCustomMcp={canAddCustomMcp}
+        allowCustomSources={canManageSources}
         disabled={enterprisePaused}
         onSourcesChanged={reload}
         onOpenChange={setCustomMcpOpen}
@@ -1985,7 +2062,7 @@ function PluginDetailPanel({
                     </div>
 
                     <div className="shrink-0 flex items-center gap-2 pt-0.5">
-                      {plugin.enterpriseLocked ? (
+                      {plugin.enterpriseLocked && !plugin.revokedByPolicy && plugin.canUninstall !== true ? (
                         <Badge tone="enterprise">{t("pluginsEnterpriseReadonlyBadge")}</Badge>
                       ) : plugin.installed ? (
                         <Button
@@ -1993,7 +2070,7 @@ function PluginDetailPanel({
                           pill
                           variant={confirming ? "danger" : "secondary"}
                           loading={busy}
-                          disabled={disabled}
+                          disabled={disabled && plugin.canUninstall !== true && !plugin.revokedByPolicy}
                           onClick={() => (confirming ? onToggleInstall() : setConfirming(true))}
                         >
                           {confirming ? t("pcConfirmUninstall") : t("pcUninstall")}
@@ -2018,12 +2095,19 @@ function PluginDetailPanel({
                     {description}
                   </p>
 
-                  {(plugin.personalModeOnly || plugin.enterpriseLocked) && (
+                  {(plugin.personalModeOnly || plugin.enterpriseLocked || plugin.revokedByPolicy) && (
                     <div className="mt-4 space-y-2">
+                      {plugin.revokedByPolicy && (
+                        <Banner tone="warning" data-testid="plugin-revoked-by-policy-banner">
+                          {locale === "en-US"
+                            ? "This plugin has been revoked by enterprise policy. New connections and tool calls are blocked, while existing credentials remain available to disconnect or uninstall."
+                            : "该插件已被企业管理员收回或停用，已阻断新连接与工具调用；您本地保存的历史凭据已保留，可随时断开连接或卸载。"}
+                        </Banner>
+                      )}
                       {plugin.personalModeOnly && (
                         <Banner tone="info">{t("pcPersonalOnly")}</Banner>
                       )}
-                      {plugin.enterpriseLocked && (
+                      {plugin.enterpriseLocked && !plugin.revokedByPolicy && (
                         <Banner tone="enterprise">{t("pcEnterpriseLocked")}</Banner>
                       )}
                     </div>
@@ -2289,6 +2373,7 @@ function CustomConnectorModal({
   bridge,
   locale,
   busy,
+  allowCustomMcp = true,
   allowCustomSources = true,
   disabled = false,
   onSourcesChanged,
@@ -2303,6 +2388,7 @@ function CustomConnectorModal({
   bridge?: HostBridge;
   locale: Locale;
   busy: boolean;
+  allowCustomMcp?: boolean;
   allowCustomSources?: boolean;
   disabled?: boolean;
   onSourcesChanged?: () => Promise<unknown> | void;
@@ -2315,7 +2401,12 @@ function CustomConnectorModal({
   const t = (key: AppMessageKey) => translate(locale, key);
   const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const showSourcesTab = Boolean(allowCustomSources && api?.getPluginManagement);
-  const [tab, setTab] = useState<ConnectorTab>(showSourcesTab ? "sources" : "mcp");
+  const defaultTab: ConnectorTab = showSourcesTab
+    ? "sources"
+    : allowCustomMcp
+      ? "mcp"
+      : "pipedream";
+  const [tab, setTab] = useState<ConnectorTab>(defaultTab);
   const [sources, setSources] = useState<PluginSourceView[]>([]);
   const [sourcesLoading, setSourcesLoading] = useState(false);
 
@@ -2393,7 +2484,7 @@ function CustomConnectorModal({
 
   useEffect(() => {
     if (!open) return;
-    setTab(showSourcesTab ? "sources" : "mcp");
+    setTab(defaultTab);
     setMcpJsonMode(false);
     setMcpName("");
     setMcpUrl("");
@@ -2660,10 +2751,18 @@ function CustomConnectorModal({
               ...(showSourcesTab
                 ? [{ value: "sources" as const, label: t("pcConnectorTabSources") }]
                 : []),
-              { value: "mcp", label: t("pcConnectorTabMcp") },
-              { value: "openapi", label: t("pcConnectorTabOpenApi") },
-              { value: "pipedream", label: t("pcConnectorTabPipedream") },
-              { value: "composio", label: t("pcConnectorTabComposio") },
+              ...(allowCustomMcp
+                ? [
+                    { value: "mcp" as const, label: t("pcConnectorTabMcp") },
+                    { value: "openapi" as const, label: t("pcConnectorTabOpenApi") },
+                  ]
+                : []),
+              ...(allowCustomSources
+                ? [
+                    { value: "pipedream" as const, label: t("pcConnectorTabPipedream") },
+                    { value: "composio" as const, label: t("pcConnectorTabComposio") },
+                  ]
+                : []),
             ]}
           />
           <Tooltip content={tabTipText} side="left">
