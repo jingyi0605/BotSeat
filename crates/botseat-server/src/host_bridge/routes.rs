@@ -294,6 +294,26 @@ pub async fn enroll_machine(
         ));
     }
 
+    let existing_devices_count: u32 = if state.config.is_enterprise() {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM host_machines WHERE owner_user_id = $1 AND enabled = true",
+        )
+        .bind(&auth.user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+        u32::try_from(count.max(0)).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    state.enterprise_policy.check_host_bridge(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::HostBridgeOp::Enroll {
+            device_kind: Some(req.device_kind.as_str()),
+            current_device_count: existing_devices_count,
+        },
+    )?;
+
     let label = validate_machine_label(&req.label)?;
     let device_kind: HostDeviceKind = req.device_kind.trim().parse().map_err(|_| {
         ApiError::bad_request(
@@ -489,6 +509,19 @@ pub async fn authenticate_machine_channel(
             "env_host_machine_unauthorized",
             "Enterprise host-machine policy is disabled",
         ));
+    }
+    if state.config.is_enterprise()
+        && state
+            .enterprise_policy
+            .effective_policy()
+            .is_some_and(|s| !s.host_bridge.enabled)
+    {
+        return Err(botseat_core::enterprise::PolicyDenial::new(
+            botseat_hub_protocol::errors::ERR_POLICY_HOST_BRIDGE_FORBIDDEN,
+            "host_bridge.enabled",
+            "Host machine bridge is disabled by enterprise policy",
+        )
+        .into());
     }
 
     let raw_cred = headers
@@ -1519,6 +1552,12 @@ pub async fn internal_spawn_host_shell_job(
         .await?
         .ok_or_else(|| ApiError::not_found("machine_not_found", "Host machine not found"))?;
 
+    // Spec 017: enforce `host_bridge.allow_shell` at runtime even for existing grants.
+    state.enterprise_policy.check_host_bridge(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::HostBridgeOp::UseShell,
+    )?;
+
     // Strictly enforce `allow_host_shell = true`!
     HostMachineGrantService::assert_authorized(
         &state.pool,
@@ -1741,6 +1780,12 @@ pub async fn internal_init_file_transfer(
         .get_host_machine_by_any_id(machine_id)
         .await?
         .ok_or_else(|| ApiError::not_found("machine_not_found", "Host machine not found"))?;
+
+    // Spec 017: enforce `host_bridge.allow_file_transfer` at runtime even for existing grants.
+    state.enterprise_policy.check_host_bridge(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::HostBridgeOp::UseFileTransfer,
+    )?;
 
     // Strictly enforce `allow_file_transfer = true`!
     HostMachineGrantService::assert_authorized(

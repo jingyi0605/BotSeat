@@ -1298,6 +1298,7 @@ async fn signal_config_values_cannot_override_signal_cli_path_in_enterprise_or_p
                     space_type: SpaceType::Enterprise,
                     policy_state: botseat_core::SpacePolicyState::Active,
                     actor_ownership_epoch: None,
+                    client_type: None,
                 },
             )
         } else {
@@ -1315,6 +1316,7 @@ async fn signal_config_values_cannot_override_signal_cli_path_in_enterprise_or_p
                     space_type: SpaceType::Personal,
                     policy_state: botseat_core::SpacePolicyState::Active,
                     actor_ownership_epoch: None,
+                    client_type: None,
                 },
             )
         };

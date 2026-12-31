@@ -318,6 +318,10 @@ pub async fn get_public_ics_feed(
     State(state): State<AppState>,
     Path(token_ics): Path<String>,
 ) -> ApiResult<Response> {
+    state.enterprise_policy.check_calendar(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::CalendarPolicyOp::IcsFeed,
+    )?;
     let token = token_ics
         .strip_suffix(".ics")
         .ok_or_else(|| ApiError::not_found("calendar_feed_not_found", "Calendar feed not found"))?;

@@ -34,6 +34,7 @@ use botseat_worker::{
     SandboxExecutionDriver, WebSearchProvider, WorkerConfig, WorkerRuntime,
     build_driver_from_computer, enforce_startup_ownership_reconciliation_fail_closed,
     spawn_outcome_scheduler, sync_builtin_plugin_catalog_best_effort,
+    sync_enterprise_effective_policy,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
@@ -461,8 +462,16 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         .with_enterprise_owner_user_id(config.enterprise_owner_user_id.clone()),
     );
 
+    // Shared runtime enterprise policy state (mutable via Hub directives / disconnect / startup reconcile)
+    let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
+        config.effective_policy_state(),
+        config.extra_mandatory_client_capabilities.clone(),
+        !config.is_enterprise(),
+    ));
+
     let daemon_bot_executor: Arc<dyn botseat_worker::spec005::BotRunExecutor> = Arc::new(
         DaemonBotRunExecutor::new(pool.clone(), Arc::clone(&model_runtime))
+            .with_enterprise_policy(Arc::clone(&enterprise_policy), config.is_enterprise())
             .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
             .with_internal_voice_callback(internal_server_url.clone(), config.control_token.clone())
             .with_sandbox_runtime(
@@ -527,13 +536,6 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         );
     }
 
-    // Shared runtime enterprise policy state (mutable via Hub directives / disconnect / startup reconcile)
-    let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
-        config.effective_policy_state(),
-        config.extra_mandatory_client_capabilities.clone(),
-        !config.is_enterprise(),
-    ));
-
     // Spec 011 Enterprise startup protocol (`FP-080` Req 5.6, `FP-082` Req 7.2, `P1-1`):
     // 1. Reconcile authoritative Bot ownership with Hub (bounded exponential backoff) BEFORE
     //    opening background workers/triggers. On failure: Fail-Closed (`paused_unverified` +
@@ -564,6 +566,15 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 error!(
                     error = %err,
                     "Startup enterprise ownership reconciliation failed (Fail-Closed): policyState=paused_unverified and background worker consumption blocked until authority is verified"
+                );
+            }
+            // Synchronously fetch initial effective policy snapshot before opening HTTP/worker loops
+            // so enterprise instances do not start with a Fail-Open policy window.
+            if let Err(err) = sync_enterprise_effective_policy(&sync_cfg, &enterprise_policy).await
+            {
+                warn!(
+                    error = %err,
+                    "Initial enterprise effective policy sync failed; periodic worker poll will retry"
                 );
             }
             let catalog_cfg = sync_cfg.clone();

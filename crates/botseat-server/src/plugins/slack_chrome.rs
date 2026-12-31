@@ -168,6 +168,13 @@ async fn assert_cookie_capability_allowed(
     owner_user_id: &str,
     machine: &HostMachine,
 ) -> ApiResult<()> {
+    // Spec 017: enforce `host_bridge.allow_cookie_import` & `host_bridge.cookie_allowed_domains`.
+    state.enterprise_policy.check_host_bridge(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::HostBridgeOp::ImportCookie {
+            origin_host: Some("slack.com"),
+        },
+    )?;
     crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
         &state.pool,
         state.config.is_enterprise(),

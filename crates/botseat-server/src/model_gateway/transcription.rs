@@ -362,6 +362,12 @@ pub async fn post_transcription(
     Extension(auth): Extension<AuthContext>,
     req: Request<Body>,
 ) -> ApiResult<Json<Value>> {
+    state.enterprise_policy.check_voice(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::VoicePolicyOp::NoteTranscription,
+    )?;
+
     let _permit = state
         .model_gateway
         .transcription

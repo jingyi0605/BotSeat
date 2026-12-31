@@ -288,6 +288,21 @@ pub async fn patch_network_policy(
     Json(req): Json<PatchNetworkPolicyRequest>,
 ) -> ApiResult<Json<Value>> {
     let normalized = normalize_network_policy_rules(&req.rules)?;
+    // Spec 017: enforce `computer_network.*` enterprise policy before applying CAS mutation.
+    if state.config.is_enterprise() {
+        if req.mode == ComputerNetworkPolicyMode::Lan {
+            state.enterprise_policy.check_computer_network(
+                true,
+                botseat_core::enterprise::ComputerNetworkOp::SetLanMode,
+            )?;
+        }
+        for rule in &normalized {
+            state.enterprise_policy.check_computer_network(
+                true,
+                botseat_core::enterprise::ComputerNetworkOp::AllowCidr(&rule.cidr),
+            )?;
+        }
+    }
     let updated = apply_network_policy_cas(
         &state.pool,
         req.computer_id.as_deref(),

@@ -100,6 +100,7 @@ fn bot_auth_context(state: &AppState, bot: &Bot) -> AuthContext {
         space_type: bot.space_type,
         policy_state: SpacePolicyState::Active,
         actor_ownership_epoch: Some(bot.ownership_epoch),
+        client_type: None,
     }
 }
 

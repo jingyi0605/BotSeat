@@ -101,6 +101,8 @@ pub struct PushNotificationDispatcher {
     relay_url_override: Option<String>,
     relay_token_cache: Arc<Mutex<Option<(String, String)>>>,
     wakeup: Option<PushWakeup>,
+    enterprise_policy: Option<Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>>,
+    is_enterprise: bool,
 }
 
 impl PushNotificationDispatcher {
@@ -117,7 +119,19 @@ impl PushNotificationDispatcher {
                 .filter(|s| !s.trim().is_empty()),
             relay_token_cache: Arc::new(Mutex::new(None)),
             wakeup: None,
+            enterprise_policy: None,
+            is_enterprise: false,
         }
+    }
+
+    pub fn with_enterprise_policy(
+        mut self,
+        policy: Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>,
+        is_enterprise: bool,
+    ) -> Self {
+        self.enterprise_policy = Some(policy);
+        self.is_enterprise = is_enterprise;
+        self
     }
 
     /// Provide `BOTSEAT_AUTH_SECRET` so payload keys and relay credentials can be decrypted.
@@ -339,8 +353,40 @@ impl PushNotificationDispatcher {
         now: DateTime<Utc>,
     ) -> Result<DeviceOutcome, DbError> {
         let is_badge_sync = parsed.kind == "badge-sync";
+        // Spec 017: enforce `push.*` provider/route_mode policies and `notifications.allow_message_preview` masking.
+        let (provider_name, client_hint) = match device.provider {
+            PushProvider::Apns => ("apns", Some("mobile")),
+            PushProvider::Fcm => ("fcm", Some("mobile")),
+            PushProvider::UnifiedPush => ("unifiedpush", Some("mobile")),
+            PushProvider::LocalStream => ("local_stream", Some("desktop")),
+        };
+        let route_mode_name = match route.mode {
+            PushRouteMode::LocalOnly => "local_only",
+            PushRouteMode::Direct => "direct",
+            PushRouteMode::Relay => "relay",
+        };
+        if let Some(ref ep) = self.enterprise_policy
+            && ep
+                .check_push_notify(
+                    self.is_enterprise,
+                    botseat_core::enterprise::PushNotifyOp::DevicePush {
+                        provider: provider_name,
+                        route_mode: route_mode_name,
+                    },
+                )
+                .is_err()
+        {
+            return Ok(DeviceOutcome::Skipped);
+        }
+        let effective_plain_body = if let Some(ref ep) = self.enterprise_policy
+            && !ep.allow_notification_preview(self.is_enterprise, client_hint)
+        {
+            None
+        } else {
+            plain_body
+        };
         let key = self.payload_key(device);
-        let plain = build_envelope_plain(parsed, plain_body, now);
+        let plain = build_envelope_plain(parsed, effective_plain_body, now);
 
         match device.provider {
             PushProvider::LocalStream => {
@@ -375,7 +421,14 @@ impl PushNotificationDispatcher {
             PushProvider::Apns | PushProvider::Fcm => match route.mode {
                 PushRouteMode::LocalOnly => Ok(DeviceOutcome::Skipped),
                 PushRouteMode::Direct => Ok(self
-                    .deliver_direct(device, parsed, badge, plain_body, key.as_ref(), &plain)
+                    .deliver_direct(
+                        device,
+                        parsed,
+                        badge,
+                        effective_plain_body,
+                        key.as_ref(),
+                        &plain,
+                    )
                     .await),
                 PushRouteMode::Relay => {
                     self.deliver_via_relay(

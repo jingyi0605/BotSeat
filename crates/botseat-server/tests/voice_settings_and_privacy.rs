@@ -482,6 +482,7 @@ async fn enterprise_space_redacts_settings_blocks_mutations_and_routes_voice_via
         space_type: SpaceType::Enterprise,
         policy_state: botseat_core::SpacePolicyState::Active,
         actor_ownership_epoch: Some(1),
+        client_type: Some("desktop".to_owned()),
     };
 
     let bad_custom = state

@@ -54,6 +54,23 @@ pub async fn post_vnc_ticket(
         generation: None,
         computer_id: None,
     });
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::View,
+    )?;
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::Vnc,
+    )?;
+    if req.control_id.is_some() {
+        state.enterprise_policy.check_computer_access(
+            state.config.is_enterprise(),
+            auth.client_type.as_deref(),
+            botseat_core::enterprise::ComputerAccessOp::Control,
+        )?;
+    }
 
     // Strict Bot ownership check (`P1-1`): never issue VNC tickets for another user's bot!
     let mut binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
@@ -188,6 +205,16 @@ pub async fn post_screen_takeover(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::Takeover,
+    )?;
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::Control,
+    )?;
     let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
     let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
@@ -244,6 +271,23 @@ pub async fn post_screen_clipboard(
     {
         obj.insert("operation".to_owned(), action);
     }
+    let op_str = body
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("paste")
+        .to_ascii_lowercase();
+    let clip_action = if matches!(op_str.as_str(), "copy" | "read" | "get") {
+        botseat_core::enterprise::FileTransferAction::ClipboardCopy
+    } else {
+        botseat_core::enterprise::FileTransferAction::ClipboardPaste
+    };
+    state.enterprise_policy.check_file_transfer(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        clip_action,
+        None,
+        None,
+    )?;
     let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
     let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
@@ -288,6 +332,18 @@ pub async fn post_computer_handoff(
     Path(mid): Path<Uuid>,
     Json(req): Json<ComputerHandoffRequest>,
 ) -> ApiResult<Json<Value>> {
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::Handoff,
+    )?;
+    if req.action == "takeover" {
+        state.enterprise_policy.check_computer_access(
+            state.config.is_enterprise(),
+            auth.client_type.as_deref(),
+            botseat_core::enterprise::ComputerAccessOp::Takeover,
+        )?;
+    }
     if !matches!(req.action.as_str(), "takeover" | "complete" | "skip") {
         return Err(ApiError::bad_request(
             "invalid_handoff_action",
@@ -526,6 +582,16 @@ pub async fn get_screen_frame(
     Extension(auth): Extension<AuthContext>,
     Path(bot_id): Path<String>,
 ) -> ApiResult<Response> {
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::View,
+    )?;
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::FrameCapture,
+    )?;
     let Ok(resolved) = resolve_screen_target(&state, &auth, &bot_id).await? else {
         return Err(ApiError::unavailable(
             "screen_unavailable",
@@ -695,6 +761,11 @@ pub async fn post_screen_actions(
     Path(bot_id): Path<String>,
     Json(mut body): Json<Value>,
 ) -> ApiResult<Response> {
+    state.enterprise_policy.check_computer_access(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        botseat_core::enterprise::ComputerAccessOp::Control,
+    )?;
     let Ok(resolved) = resolve_screen_target(&state, &auth, &bot_id).await? else {
         return Err(ApiError::conflict(
             "screen_unavailable",

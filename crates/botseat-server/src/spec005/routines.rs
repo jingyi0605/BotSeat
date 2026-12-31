@@ -397,6 +397,41 @@ async fn create_routine_common(
     }
 
     let schedule_kind: RoutineScheduleKind = req.schedule_kind.parse()?;
+    let active_routine_count: u32 = if state.config.is_enterprise() {
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM routines WHERE owner_user_id = $1 AND enabled = true",
+        )
+        .bind(&auth.user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+        u32::try_from(cnt.max(0)).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    let requested_cron_count: u32 = if schedule_kind == RoutineScheduleKind::Cron {
+        req.schedules
+            .as_ref()
+            .map(|v| u32::try_from(v.len()).unwrap_or(u32::MAX))
+            .unwrap_or_else(|| u32::from(req.cron_expression.is_some()))
+    } else {
+        0
+    };
+    let requested_interval_secs: Option<u32> = if schedule_kind == RoutineScheduleKind::Interval {
+        req.interval_seconds
+            .and_then(|s| u32::try_from(s.max(0)).ok())
+    } else {
+        None
+    };
+    state.enterprise_policy.check_automation(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::AutomationOp::CreateOrEnableRoutine {
+            schedule_kind: req.schedule_kind.as_str(),
+            current_active_count: active_routine_count,
+            cron_count: requested_cron_count,
+            interval_seconds: requested_interval_secs,
+        },
+    )?;
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
     let owner_tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;
     let effective_tz = match req
@@ -906,6 +941,34 @@ pub async fn resume_routine(
             "Cannot resume a project schedule that is pending deletion",
         ));
     }
+    // Spec 017: re-validate `automation.*` policy before resuming a paused routine.
+    if state.config.is_enterprise() && !existing.enabled {
+        let active_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM routines WHERE owner_user_id = $1 AND enabled = true",
+        )
+        .bind(&auth.user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+        let cron_cnt = existing
+            .trigger_config
+            .get("schedules")
+            .and_then(Value::as_array)
+            .map(|a| u32::try_from(a.len()).unwrap_or(u32::MAX))
+            .unwrap_or_else(|| u32::from(existing.cron_expression.is_some()));
+        let interval_s = existing
+            .interval_seconds
+            .and_then(|s| u32::try_from(s.max(0)).ok());
+        state.enterprise_policy.check_automation(
+            true,
+            botseat_core::enterprise::AutomationOp::CreateOrEnableRoutine {
+                schedule_kind: existing.schedule_kind.as_str(),
+                current_active_count: u32::try_from(active_cnt.max(0)).unwrap_or(u32::MAX),
+                cron_count: cron_cnt,
+                interval_seconds: interval_s,
+            },
+        )?;
+    }
     let next_run = recompute_routine_next_run_at(&state.pool, &auth.user_id, &existing).await?;
     let repo = Spec005RoutineRepo::new(state.pool.clone());
     let mut updated = repo
@@ -1054,6 +1117,12 @@ pub async fn create_automation_webhook(
     let _ = verify_routine_owner(&state, &auth, req.routine_id).await?;
     let source_kind =
         validate_webhook_source_kind(req.source_kind.as_deref().unwrap_or("generic"))?.to_owned();
+    state.enterprise_policy.check_automation(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::AutomationOp::InboundWebhook {
+            source: &source_kind,
+        },
+    )?;
     let raw_secret = match req.secret.filter(|s| !s.trim().is_empty()) {
         Some(s) => s,
         None => generate_random_secret_token()?,
@@ -1323,6 +1392,14 @@ async fn handle_inbound_hook_inner(
         .await?
         .filter(|w| w.enabled)
         .ok_or_else(|| ApiError::not_found("webhook_not_found", "Automation webhook not found"))?;
+
+    // Spec 017: enforce `automation.allow_inbound_webhooks` & `allowed_webhook_sources` at trigger time.
+    state.enterprise_policy.check_automation(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::AutomationOp::InboundWebhook {
+            source: &wh.source_kind,
+        },
+    )?;
 
     // Step 1 (P1-7): Authenticate against RAW body bytes strictly by `source_kind` BEFORE parsing JSON!
     let secret_opt = Spec005RoutineRepo::decrypt_webhook_secret(&state.config.auth_secret, &wh)

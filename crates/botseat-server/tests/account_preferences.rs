@@ -33,6 +33,7 @@ async fn call(
             username: Some(actor.into()),
             display_name: None,
             email: None,
+            client_type: None,
         };
         let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
         builder = builder

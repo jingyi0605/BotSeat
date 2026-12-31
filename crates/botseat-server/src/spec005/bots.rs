@@ -344,6 +344,24 @@ pub async fn create_bot(
         SpacePolicyGuard::check_model_config_write(&auth.space_context())?;
     }
 
+    // Spec 017: enforce `agents.allow_companion_creation` and `agents.max_companion_bots`.
+    if state.config.is_enterprise() {
+        let existing_companions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bots WHERE owner_user_id = $1 AND status = 'active' AND is_primary = false",
+        )
+        .bind(&auth.user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+        state.enterprise_policy.check_agents(
+            true,
+            botseat_core::enterprise::AgentPolicyOp::CreateCompanionBot {
+                current_companion_count: u32::try_from(existing_companions.max(0))
+                    .unwrap_or(u32::MAX),
+            },
+        )?;
+    }
+
     let cleaned_recipe = if let Some(ref raw_recipe) = req.template_recipe {
         let parsed = parse_and_validate_recipe(raw_recipe, auth.space_type)?;
         Some(serde_json::to_value(parsed).unwrap_or_else(|_| json!({})))

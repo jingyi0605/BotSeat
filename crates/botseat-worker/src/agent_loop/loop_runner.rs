@@ -99,6 +99,8 @@ pub struct DynamicToolCatalog {
     lazy_namespaces: BTreeMap<String, Vec<ToolDescriptor>>,
     lazy_namespace_meta: BTreeMap<String, DynamicNamespaceMeta>,
     disabled_tools: BTreeSet<String>,
+    enterprise_policy: Option<Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>>,
+    is_enterprise: bool,
 }
 
 fn tool_find_tools() -> ToolDescriptor {
@@ -311,6 +313,15 @@ impl DynamicToolCatalog {
         self.disabled_tools = disabled;
     }
 
+    pub fn set_enterprise_policy(
+        &mut self,
+        policy: Option<Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>>,
+        is_enterprise: bool,
+    ) {
+        self.enterprise_policy = policy;
+        self.is_enterprise = is_enterprise;
+    }
+
     pub fn is_mcp_namespace(&self, namespace: &str) -> bool {
         self.lazy_namespace_meta
             .get(namespace)
@@ -424,6 +435,10 @@ impl DynamicToolCatalog {
                                     ns,
                                     &t.name,
                                 )
+                                && self.enterprise_policy.as_ref().is_none_or(|ep| {
+                                    ep.check_tool_allowed(self.is_enterprise, ns, &t.name)
+                                        .is_ok()
+                                })
                         })
                         .collect()
                 })
@@ -909,6 +924,10 @@ pub struct AgentTurnConfig {
     pub disabled_tools: BTreeSet<String>,
     /// Optional per-task default sandbox working directory (e.g. `/workspace/tasks/<task_id>`).
     pub default_working_directory: Option<String>,
+    /// Optional enterprise runtime policy for Spec 017 dynamic tool/step enforcement
+    /// (strictly evaluated in `FindTools`/`CallTool` without mutating top-level `tools` or Layer 0/1).
+    pub enterprise_policy: Option<Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>>,
+    pub is_enterprise: bool,
 }
 
 impl Default for AgentTurnConfig {
@@ -929,6 +948,8 @@ impl Default for AgentTurnConfig {
             freeze_sandbox_tools: None,
             disabled_tools: BTreeSet::new(),
             default_working_directory: None,
+            enterprise_policy: None,
+            is_enterprise: false,
         }
     }
 }
@@ -1136,6 +1157,8 @@ impl NativeAgentLoop {
             self.catalog.remove_lazy_category("desktop");
         }
         self.catalog.set_disabled_tools(cfg.disabled_tools.clone());
+        self.catalog
+            .set_enterprise_policy(cfg.enterprise_policy.clone(), cfg.is_enterprise);
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()
@@ -1168,7 +1191,12 @@ impl NativeAgentLoop {
         }
         static_available_tools.sort_by(|a, b| a.name.cmp(&b.name));
 
-        for step_index in 0..cfg.max_steps {
+        let effective_max_steps = cfg
+            .enterprise_policy
+            .as_ref()
+            .map(|p| p.max_agent_steps_per_turn(cfg.is_enterprise, cfg.max_steps))
+            .unwrap_or(cfg.max_steps);
+        for step_index in 0..effective_max_steps {
             if cancel.is_cancelled() {
                 return self
                     .finish_with_checkpoint(
@@ -1467,6 +1495,43 @@ impl NativeAgentLoop {
                                 )),
                             };
                         }
+                        if let Some(ref ep) = cfg.enterprise_policy {
+                            match ep.check_tool_allowed(cfg.is_enterprise, &ns, &tname) {
+                                Err(denial) => {
+                                    return PreparedCall {
+                                        idx,
+                                        raw_call_id: call.call_id.clone(),
+                                        raw_tool_name: call.tool_name.clone(),
+                                        effective_namespace: ns,
+                                        effective_tool_name: tname,
+                                        effective_args: norm,
+                                        is_mcp_target: false,
+                                        unwrap_error: Some(CoreError::forbidden(
+                                            denial.code,
+                                            denial.message,
+                                        )),
+                                    };
+                                }
+                                Ok(botseat_core::enterprise::ToolPolicyDecision::RequireApproval) => {
+                                    return PreparedCall {
+                                        idx,
+                                        raw_call_id: call.call_id.clone(),
+                                        raw_tool_name: call.tool_name.clone(),
+                                        effective_namespace: ns,
+                                        effective_tool_name: tname.clone(),
+                                        effective_args: norm,
+                                        is_mcp_target: false,
+                                        unwrap_error: Some(CoreError::forbidden(
+                                            "policy_approval_required",
+                                            format!(
+                                                "Tool '{tname}' requires explicit approval under enterprise policy"
+                                            ),
+                                        )),
+                                    };
+                                }
+                                Ok(botseat_core::enterprise::ToolPolicyDecision::Allow) => {}
+                            }
+                        }
                         let is_mcp = self.catalog.is_mcp_namespace(&ns) || tname.contains(':');
                         match repair_lenient_tool_arguments(norm.get("arguments")) {
                             Ok(repaired) => PreparedCall {
@@ -1508,6 +1573,57 @@ impl NativeAgentLoop {
                                     ),
                                 )),
                             };
+                        }
+                        if let Some(ref ep) = cfg.enterprise_policy
+                            && !matches!(call.tool_name.as_str(), FIND_TOOLS_NAME | CALL_TOOL_NAME)
+                        {
+                            let resolved_ns = self
+                                .catalog
+                                .static_tools
+                                .iter()
+                                .find(|t| t.name == call.tool_name)
+                                .map(|t| t.namespace.as_str())
+                                .unwrap_or("builtin");
+                            match ep.check_tool_allowed(
+                                cfg.is_enterprise,
+                                resolved_ns,
+                                &call.tool_name,
+                            ) {
+                                Err(denial) => {
+                                    return PreparedCall {
+                                        idx,
+                                        raw_call_id: call.call_id.clone(),
+                                        raw_tool_name: call.tool_name.clone(),
+                                        effective_namespace: String::new(),
+                                        effective_tool_name: call.tool_name.clone(),
+                                        effective_args: norm,
+                                        is_mcp_target: false,
+                                        unwrap_error: Some(CoreError::forbidden(
+                                            denial.code,
+                                            denial.message,
+                                        )),
+                                    };
+                                }
+                                Ok(botseat_core::enterprise::ToolPolicyDecision::RequireApproval) => {
+                                    return PreparedCall {
+                                        idx,
+                                        raw_call_id: call.call_id.clone(),
+                                        raw_tool_name: call.tool_name.clone(),
+                                        effective_namespace: String::new(),
+                                        effective_tool_name: call.tool_name.clone(),
+                                        effective_args: norm,
+                                        is_mcp_target: false,
+                                        unwrap_error: Some(CoreError::forbidden(
+                                            "policy_approval_required",
+                                            format!(
+                                                "Tool '{}' requires explicit approval under enterprise policy",
+                                                call.tool_name
+                                            ),
+                                        )),
+                                    };
+                                }
+                                Ok(botseat_core::enterprise::ToolPolicyDecision::Allow) => {}
+                            }
                         }
                         let is_mcp = call.tool_name.contains(':')
                             || matches!(
@@ -1840,7 +1956,7 @@ impl NativeAgentLoop {
         if final_text.trim().is_empty()
             && !sent_to_user_in_turn
             && !cancel.is_cancelled()
-            && steps_executed >= cfg.max_steps
+            && steps_executed >= effective_max_steps
         {
             messages.push(AgentTurnMessage::new(
                 "user",

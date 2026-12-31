@@ -624,6 +624,7 @@ async fn enterprise_hub_proxy_canonical_prefix_ed25519_shadow_session_and_426_ga
         username: Some("alice".to_owned()),
         display_name: Some("Alice Wang".to_owned()),
         email: Some("alice@acme.example".to_owned()),
+        client_type: Some("desktop".to_owned()),
     };
     let ctx_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
     let sig_b64 = URL_SAFE_NO_PAD.encode(kp.sign(ctx_b64.as_bytes()).as_ref());

@@ -492,6 +492,7 @@ async fn enterprise_task_settings_redacts_profiles_blocks_model_writes_and_allow
         username: Some("emp-42".to_owned()),
         display_name: None,
         email: None,
+        client_type: None,
     };
     let ctx_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
     let sig_b64 = URL_SAFE_NO_PAD.encode(kp.sign(ctx_b64.as_bytes()).as_ref());

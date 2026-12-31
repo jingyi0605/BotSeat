@@ -352,6 +352,20 @@ impl WorkerRuntime {
     /// Attach shared `EnterpriseRuntimePolicy` so Fail-Closed startup reconciliation or
     /// Hub disconnect (`paused_unverified`) blocks background job & routine execution (`P1-1`, `P1-6`).
     pub fn set_enterprise_policy(&mut self, policy: Arc<EnterpriseRuntimePolicy>) {
+        let is_ent = self.config.enterprise_id.is_some();
+        self.push_dispatcher = self
+            .push_dispatcher
+            .clone()
+            .with_enterprise_policy(Arc::clone(&policy), is_ent);
+        self.handlers.insert(
+            JobQueueName::Push,
+            (
+                1,
+                Arc::new(PushQueueHandler {
+                    dispatcher: self.push_dispatcher.clone(),
+                }),
+            ),
+        );
         self.enterprise_policy = Some(policy);
     }
 
@@ -1099,11 +1113,23 @@ impl WorkerRuntime {
             .enterprise_policy
             .as_ref()
             .is_some_and(|p| p.is_background_consumption_allowed(true))
-            && let Err(err) =
-                crate::enterprise::report_instance_presence(&self.pool, &sync_cfg).await
         {
-            // Presence is advisory. Older Hubs may not expose the endpoint yet.
-            tracing::debug!(error = %err, "Skipping instance presence update");
+            if let Some(rp) = self.enterprise_policy.as_deref()
+                && let Err(err) =
+                    crate::enterprise::sync_enterprise_effective_policy(&sync_cfg, rp).await
+            {
+                warn!(
+                    enterprise_id,
+                    error = %err,
+                    "Periodic enterprise effective policy sync failed; retaining cached snapshot"
+                );
+            }
+            if let Err(err) =
+                crate::enterprise::report_instance_presence(&self.pool, &sync_cfg).await
+            {
+                // Presence is advisory. Older Hubs may not expose the endpoint yet.
+                tracing::debug!(error = %err, "Skipping instance presence update");
+            }
         }
         Ok(())
     }

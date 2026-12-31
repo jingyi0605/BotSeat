@@ -9,7 +9,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use botseat_core::enterprise::VoicePolicyOp;
 use botseat_core::voice::{CreateVoiceSessionRequest, VOICE_SUBPROTOCOL};
+use botseat_db::repos::VoiceRepo;
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -82,6 +85,51 @@ async fn post_voice_session(
     headers: HeaderMap,
     Json(req): Json<CreateVoiceSessionRequest>,
 ) -> ApiResult<Response> {
+    if state.config.is_enterprise() {
+        let inferred_client_type =
+            auth.client_type
+                .as_deref()
+                .or(match req.client_platform.as_str() {
+                    "web" => Some("web"),
+                    "ios" | "android" => Some("mobile"),
+                    "macos" | "windows" | "linux" => Some("desktop"),
+                    _ => None,
+                });
+        let active_count = VoiceRepo::new(state.pool.clone())
+            .count_active_sessions(&auth.user_id, auth.session_id.as_deref(), Utc::now())
+            .await?;
+        state.enterprise_policy.check_voice(
+            true,
+            inferred_client_type,
+            VoicePolicyOp::Realtime {
+                current_concurrent_sessions: active_count.max(0) as u32,
+            },
+        )?;
+        let channel_kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
+                .bind(req.channel_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        if channel_kind.as_deref() == Some("group")
+            || req
+                .participant_bot_ids
+                .as_ref()
+                .is_some_and(|ids| ids.len() > 1)
+        {
+            let requested_participants = req
+                .participant_bot_ids
+                .as_ref()
+                .map(|ids| ids.len() as u32)
+                .unwrap_or(1);
+            state.enterprise_policy.check_voice(
+                true,
+                inferred_client_type,
+                VoicePolicyOp::GroupCall {
+                    requested_participants,
+                },
+            )?;
+        }
+    }
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let view = state.voice.create_session(&auth, &req, origin).await?;
     Ok(no_store_json(StatusCode::CREATED, view))

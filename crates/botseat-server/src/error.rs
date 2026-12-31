@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use botseat_core::enterprise::PolicyDenial;
 use botseat_core::{ApiErrorBody, ApiErrorEnvelope, CoreError};
 use botseat_db::DbError;
 use serde_json::Value;
@@ -146,6 +147,20 @@ impl IntoResponse for ApiError {
                 }
                 resp
             }
+        }
+    }
+}
+
+impl From<PolicyDenial> for ApiError {
+    fn from(denial: PolicyDenial) -> Self {
+        Self::Custom {
+            status: StatusCode::FORBIDDEN,
+            code: denial.code.to_owned(),
+            message: denial.message,
+            retryable: false,
+            details: Some(serde_json::json!({
+                "policyKey": denial.policy_key,
+            })),
         }
     }
 }

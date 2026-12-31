@@ -503,6 +503,12 @@ pub async fn ws_machine_browser_network(
     let (machine, conn_id) = authenticate_machine_channel(&state, &headers, true).await?;
     let cid = conn_id.expect("required");
 
+    // Spec 017: enforce `host_bridge.allow_browser_egress` and `external_egress_restricted`.
+    state.enterprise_policy.check_host_bridge(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::HostBridgeOp::UseBrowserEgress,
+    )?;
+
     let eligible = check_provider_eligible(
         &state.pool,
         state.config.is_enterprise(),

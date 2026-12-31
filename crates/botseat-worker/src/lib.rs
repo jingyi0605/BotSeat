@@ -33,7 +33,7 @@ pub use enterprise::{
     flush_enterprise_collab_outbox, poll_enterprise_policy_directives,
     poll_enterprise_policy_directives_with_plugin_policy,
     reconcile_enterprise_ownership_on_startup, retry_retired_agent_cleanups,
-    sync_builtin_plugin_catalog_best_effort,
+    sync_builtin_plugin_catalog_best_effort, sync_enterprise_effective_policy,
 };
 pub use model_provider::{
     RoutedModelRuntime, RoutedModelRuntimeConfig, TurnModelContext, VoiceSpeechStreamContext,

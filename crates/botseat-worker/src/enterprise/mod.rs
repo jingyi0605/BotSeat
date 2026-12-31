@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use botseat_core::CoreError;
 use botseat_core::enterprise::{
-    EnterprisePolicyDirective, EnterpriseRuntimePolicy, find_unknown_mandatory_policies,
+    EffectivePolicySnapshot, EnterprisePolicyDirective, EnterpriseRuntimePolicy,
+    find_unknown_mandatory_policies,
 };
 use botseat_core::enums::SpacePolicyState;
 use botseat_db::{
@@ -531,6 +532,7 @@ pub async fn poll_enterprise_policy_directives_with_plugin_policy(
     for dir in &directives {
         if let Some(rp) = runtime_policy {
             apply_runtime_policy_updates_from_value(rp, &dir.payload);
+            rp.apply_mandatory_directive(&dir.policy_type, &dir.payload);
         }
         let ptype = dir.policy_type.trim().to_ascii_lowercase();
         if matches!(
@@ -554,4 +556,96 @@ pub async fn poll_enterprise_policy_directives_with_plugin_policy(
     }
 
     Ok(directives.len())
+}
+
+/// Synchronize the member's unified CVAD/GPO `EffectivePolicySnapshot` from Hub
+/// (`GET /api/v1/internal/instances/effective-policy`) using `If-None-Match` ETag caching.
+///
+/// - Never mutates local `system_settings(features)` (strict runtime overlay separation).
+/// - On `304 Not Modified`, keeps the existing snapshot intact and returns `Ok(false)`.
+/// - On `404 Not Found` (pre-Spec 017 Hub), degrades gracefully without error.
+/// - On transient network errors, retains the last cached snapshot (Fail-Closed).
+pub async fn sync_enterprise_effective_policy(
+    cfg: &EnterpriseSyncConfig,
+    runtime_policy: &EnterpriseRuntimePolicy,
+) -> Result<bool, DbError> {
+    let Some(token) = cfg.hub_instance_token.as_deref() else {
+        return Ok(false);
+    };
+    let Some(member_id) = cfg.owner_user_id.as_deref() else {
+        return Ok(false);
+    };
+
+    let url = format!(
+        "{}/api/v1/internal/instances/effective-policy",
+        cfg.hub_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut req = client
+        .get(&url)
+        .header("x-hub-internal-token", token)
+        .header("x-botseat-enterprise-id", &cfg.enterprise_id)
+        .header("x-botseat-member-id", member_id);
+    if let Some(inst) = cfg.instance_id.as_deref() {
+        req = req.header("x-botseat-instance-id", inst);
+    }
+    if let Some(etag) = runtime_policy.effective_policy_etag() {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+
+    let resp = req.send().await.map_err(|err| {
+        DbError::Core(CoreError::unavailable(
+            "policy_sync_unreachable",
+            format!("Effective policy sync unreachable: {err}"),
+        ))
+    })?;
+
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(false);
+    }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // Older Hub without Spec 017 unified policy endpoint
+        return Ok(false);
+    }
+    if !resp.status().is_success() {
+        return Err(DbError::Core(CoreError::unavailable(
+            "policy_sync_failed",
+            format!(
+                "Effective policy sync returned HTTP {}",
+                resp.status().as_u16()
+            ),
+        )));
+    }
+
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let snap: EffectivePolicySnapshot = resp.json().await.map_err(|err| {
+        DbError::Core(CoreError::unavailable(
+            "policy_sync_malformed",
+            format!("Malformed EffectivePolicySnapshot JSON from Hub: {err}"),
+        ))
+    })?;
+    let rev = snap.policy_revision;
+    let final_etag = etag.or_else(|| {
+        if snap.content_etag.is_empty() {
+            None
+        } else {
+            Some(format!("\"{}\"", snap.content_etag))
+        }
+    });
+    runtime_policy.set_effective_policy(snap, final_etag);
+    info!(
+        enterprise_id = %cfg.enterprise_id,
+        policy_revision = rev,
+        "Synchronized unified enterprise effective policy snapshot"
+    );
+    Ok(true)
 }
