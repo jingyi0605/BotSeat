@@ -1542,4 +1542,168 @@ describe("WeChat external messaging binding settings (MessagingBlock)", () => {
       "不会重复发送",
     );
   });
+
+  it("syncs WeChat plugin header badge to ready after QR polling completes and reconciles stale plugin summary", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new DemoWorkspaceApi("personal");
+      await api.togglePluginInstall("wechat", true);
+      const mgmt = await api.getPluginManagement();
+      const wechatConn = mgmt.connections.find((c) => c.pluginKey === "wechat")!;
+
+      const qr1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+      let qrReady = false;
+      vi.spyOn(api, "pollPluginDeviceLink").mockImplementation(async (_id, req) => {
+        if (req.action === "start") {
+          return {
+            status: "pending",
+            deviceLink: { sessionId: "sid-wx-sync", qrCodeDataUrl: qr1, challengeGeneration: 1 },
+          };
+        }
+        qrReady = true;
+        return { status: "ready", deviceLink: null };
+      });
+      const origGetCfg = api.getPluginConnectionConfiguration.bind(api);
+      vi.spyOn(api, "getPluginConnectionConfiguration").mockImplementation(async (id) => {
+        const cfg = await origGetCfg(id);
+        if (id === wechatConn.id && qrReady) {
+          return {
+            ...cfg,
+            status: "ready",
+            values: {
+              ...cfg.values,
+              WECHAT_ILINK_BASE_URL: "https://ilinkai.weixin.qq.com",
+              WECHAT_ILINK_BOT_ID: "72c5ce9eb40c@im.bot",
+            },
+          };
+        }
+        return cfg;
+      });
+      const origGetCenter = api.getPluginCenter.bind(api);
+      const centerSpy = vi.spyOn(api, "getPluginCenter").mockImplementation(async () => {
+        const center = await origGetCenter();
+        return {
+          ...center,
+          plugins: center.plugins.map((p) =>
+            p.id === "wechat"
+              ? {
+                  ...p,
+                  connectionStatus: qrReady ? "ready" : "needs_auth",
+                  connected: qrReady,
+                }
+              : p,
+          ),
+        };
+      });
+
+      render(
+        <TooltipProvider>
+          <PluginsView api={api} locale="zh-CN" initialView="installed" isEnterprise={false} enterprisePaused={false} />
+        </TooltipProvider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open WeChat plugin detail panel (header initially shows "待授权")
+      const wechatRow = screen.getByRole("button", { name: /微信 iLink/ });
+      fireEvent.click(wechatRow);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Enter Level 2 account detail and start QR pairing
+      fireEvent.click(screen.getByTestId(`plugin-connection-open-${wechatConn.id}`));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "获取配对二维码" }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const reloadsBeforePoll = centerSpy.mock.calls.length;
+
+      // QR poll completes -> must trigger parent reload (`onChanged`) and hydrate bot ID
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(centerSpy.mock.calls.length).toBeGreaterThan(reloadsBeforePoll);
+
+      // Return to Level 1 plugin overview: both header badge and account row show "已连接"
+      fireEvent.click(screen.getByTestId("plugin-detail-back-to-plugin"));
+      const detailPanel = screen.getByTestId("plugin-detail-panel");
+      expect(within(detailPanel).queryByText("待授权")).toBeNull();
+      expect(within(detailPanel).getAllByText("已连接").length).toBeGreaterThanOrEqual(2);
+      expect(within(detailPanel).getByText(/72c5ce9eb40c@im\.bot/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles stale plugin header status when ConnectionPanel loads a live ready WeChat account", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("wechat", true);
+    const mgmt = await api.getPluginManagement();
+    const wechatConn = mgmt.connections.find((c) => c.pluginKey === "wechat")!;
+
+    // Simulate stale `/api/v0/plugins` snapshot reporting `needs_auth` while live management/config is `ready`
+    const origGetCenter = api.getPluginCenter.bind(api);
+    vi.spyOn(api, "getPluginCenter").mockImplementation(async () => {
+      const center = await origGetCenter();
+      return {
+        ...center,
+        plugins: center.plugins.map((p) =>
+          p.id === "wechat" ? { ...p, connectionStatus: "needs_auth", connected: false } : p,
+        ),
+      };
+    });
+    const origGetMgmt = api.getPluginManagement.bind(api);
+    vi.spyOn(api, "getPluginManagement").mockImplementation(async () => {
+      const snap = await origGetMgmt();
+      return {
+        ...snap,
+        connections: snap.connections.map((c) =>
+          c.id === wechatConn.id ? { ...c, status: "ready" } : c,
+        ),
+      };
+    });
+    const origGetCfg = api.getPluginConnectionConfiguration.bind(api);
+    vi.spyOn(api, "getPluginConnectionConfiguration").mockImplementation(async (id) => {
+      const cfg = await origGetCfg(id);
+      if (id === wechatConn.id) {
+        return {
+          ...cfg,
+          status: "ready",
+          values: {
+            WECHAT_ILINK_BASE_URL: "https://ilinkai.weixin.qq.com",
+            WECHAT_ILINK_BOT_ID: "72c5ce9eb40c@im.bot",
+          },
+        };
+      }
+      return cfg;
+    });
+
+    render(
+      <TooltipProvider>
+        <PluginsView api={api} locale="zh-CN" initialView="installed" isEnterprise={false} enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+
+    const wechatRow = await screen.findByRole("button", { name: /微信 iLink/ });
+    fireEvent.click(wechatRow);
+
+    const detailPanel = await screen.findByTestId("plugin-detail-panel");
+    await waitFor(() => {
+      expect(within(detailPanel).queryByText("待授权")).toBeNull();
+      expect(within(detailPanel).getAllByText("已连接").length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });
