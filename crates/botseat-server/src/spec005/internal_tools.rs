@@ -7248,183 +7248,30 @@ pub async fn post_internal_tool_call(
 
         // --------------------------------------------------------------------
         // Plugin & MCP Server Management (`Spec 004.2` Phase 4.2)
-        // (`SearchPlugins`, `GetPlugin`, `GetMcpServerStatus`, `InstallPlugin`,
-        // `UninstallPlugin`, `AuthenticateMcpServer`, `AddMcpServer`, `RestartMcpServers`)
+        // (`GetPluginStats`, `SearchPlugins`, `GetPlugin`, `GetMcpServerStatus`,
+        // `InstallPlugin`, `UninstallPlugin`, `AuthenticateMcpServer`, `AddMcpServer`,
+        // `RestartMcpServers`)
         // --------------------------------------------------------------------
+        "GetPluginStats" => {
+            Box::pin(crate::plugins::bot_tools::get_plugin_stats(&state, &bot)).await
+        }
+
         "SearchPlugins" => {
-            let query = req
-                .arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let query_lower = query.to_lowercase();
-            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
-            let installed = plugins_repo.list_installations().await?;
-            let sources = plugins_repo.list_sources().await?;
-
-            let mut results: Vec<Value> = Vec::new();
-            let mut seen_ids = std::collections::BTreeSet::new();
-
-            for inst in &installed {
-                let name = inst
-                    .manifest
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&inst.plugin_key);
-                let desc = inst
-                    .manifest
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if query_lower.is_empty()
-                    || inst.plugin_key.to_lowercase().contains(&query_lower)
-                    || name.to_lowercase().contains(&query_lower)
-                    || desc.to_lowercase().contains(&query_lower)
-                {
-                    seen_ids.insert(inst.plugin_key.clone());
-                    results.push(json!({
-                        "plugin_id": inst.plugin_key,
-                        "name": name,
-                        "description": desc,
-                        "version": inst.version,
-                        "installed": true,
-                        "status": inst.status.as_str(),
-                        "source": "installed",
-                    }));
-                }
-            }
-
-            for src in &sources {
-                if let Some(entries) = src.catalog_cache.get("plugins").and_then(Value::as_array) {
-                    for entry in entries {
-                        let pid = entry
-                            .get("id")
-                            .or_else(|| entry.get("pluginKey"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if pid.is_empty() || seen_ids.contains(pid) {
-                            continue;
-                        }
-                        let name = entry.get("name").and_then(Value::as_str).unwrap_or(pid);
-                        let desc = entry
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if query_lower.is_empty()
-                            || pid.to_lowercase().contains(&query_lower)
-                            || name.to_lowercase().contains(&query_lower)
-                            || desc.to_lowercase().contains(&query_lower)
-                        {
-                            seen_ids.insert(pid.to_owned());
-                            results.push(json!({
-                                "plugin_id": pid,
-                                "name": name,
-                                "description": desc,
-                                "installed": false,
-                                "source": src.name,
-                            }));
-                        }
-                    }
-                }
-            }
-
-            if !query.is_empty() {
-                for (slug, name) in crate::plugins::managed_snapshot::search(
-                    crate::plugins::managed_snapshot::Vendor::Pipedream,
-                    query,
-                    12,
-                ) {
-                    let pid = format!("pipedream:{slug}");
-                    if seen_ids.insert(pid.clone()) {
-                        results.push(json!({
-                            "plugin_id": pid,
-                            "name": name,
-                            "description": format!("Pipedream managed connector for {name}"),
-                            "installed": false,
-                            "source": "pipedream",
-                        }));
-                    }
-                }
-                for (slug, name) in crate::plugins::managed_snapshot::search(
-                    crate::plugins::managed_snapshot::Vendor::Composio,
-                    query,
-                    12,
-                ) {
-                    let pid = format!("composio:{slug}");
-                    if seen_ids.insert(pid.clone()) {
-                        results.push(json!({
-                            "plugin_id": pid,
-                            "name": name,
-                            "description": format!("Composio managed connector for {name}"),
-                            "installed": false,
-                            "source": "composio",
-                        }));
-                    }
-                }
-            }
-
-            Ok(Json(json!({
-                "ok": true,
-                "query": query,
-                "plugins": results,
-                "total": results.len(),
-            })))
+            Box::pin(crate::plugins::bot_tools::search_plugins(
+                &state,
+                &bot,
+                &req.arguments,
+            ))
+            .await
         }
 
         "GetPlugin" => {
-            let plugin_id = req
-                .arguments
-                .get("plugin_id")
-                .or_else(|| req.arguments.get("pluginId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::bad_request("missing_plugin_id", "GetPlugin requires plugin_id")
-                })?;
-            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
-            let installation = plugins_repo.get_installation(plugin_id).await?;
-            let connections = plugins_repo.list_connections(Some(plugin_id)).await?;
-            if let Some(inst) = installation {
-                return Ok(Json(json!({
-                    "ok": true,
-                    "installed": true,
-                    "plugin_id": inst.plugin_key,
-                    "version": inst.version,
-                    "status": inst.status.as_str(),
-                    "manifest": inst.manifest,
-                    "connections": connections.iter().map(|c| json!({
-                        "id": c.id,
-                        "accountLabel": c.account_label,
-                        "status": c.status.as_str(),
-                        "lastError": c.last_error,
-                    })).collect::<Vec<_>>(),
-                })));
-            }
-            for src in plugins_repo.list_sources().await? {
-                if let Some(entries) = src.catalog_cache.get("plugins").and_then(Value::as_array)
-                    && let Some(entry) = entries.iter().find(|e| {
-                        e.get("id")
-                            .or_else(|| e.get("pluginKey"))
-                            .and_then(Value::as_str)
-                            == Some(plugin_id)
-                    })
-                {
-                    return Ok(Json(json!({
-                        "ok": true,
-                        "installed": false,
-                        "plugin_id": plugin_id,
-                        "source": src.name,
-                        "manifest": entry,
-                        "connections": [],
-                    })));
-                }
-            }
-            Ok(Json(json!({
-                "ok": false,
-                "error": format!("Plugin '{plugin_id}' was not found in installed plugins or configured sources."),
-            })))
+            Box::pin(crate::plugins::bot_tools::get_plugin(
+                &state,
+                &bot,
+                &req.arguments,
+            ))
+            .await
         }
 
         "GetMcpServerStatus" => {
@@ -7498,89 +7345,18 @@ pub async fn post_internal_tool_call(
         }
 
         "InstallPlugin" => {
-            if bot.space_type == SpaceType::Enterprise {
-                return Err(ApiError::forbidden(
-                    "enterprise_plugin_policy",
-                    "Enterprise bots can only use Hub-approved plugins provisioned by the enterprise administrator",
-                ));
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: InstallPlugin is not allowed during background automation turns",
+                })));
             }
-            let plugin_id = req
-                .arguments
-                .get("plugin_id")
-                .or_else(|| req.arguments.get("pluginId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::bad_request("missing_plugin_id", "InstallPlugin requires plugin_id")
-                })?;
-            let values = req.arguments.get("values").cloned();
-            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
-            let now = Utc::now();
-            let existing = plugins_repo.get_installation(plugin_id).await?;
-            let manifest = existing
-                .as_ref()
-                .map(|i| i.manifest.clone())
-                .unwrap_or_else(|| {
-                    json!({
-                        "id": plugin_id,
-                        "name": plugin_id,
-                        "installedByBot": bot.id,
-                    })
-                });
-            let inst = PluginInstallation {
-                id: existing.as_ref().map(|i| i.id).unwrap_or_else(new_uuid_v7),
-                plugin_key: plugin_id.to_owned(),
-                version: existing
-                    .as_ref()
-                    .map(|i| i.version.clone())
-                    .unwrap_or_else(|| "1.0.0".to_owned()),
-                source_id: existing.and_then(|i| i.source_id),
-                status: PluginInstallationStatus::Installed,
-                manifest,
-                install_path: format!("managed://{plugin_id}"),
-                sha256: botseat_core::ids::sha256_hex(plugin_id.as_bytes()),
-                created_at: now,
-                updated_at: now,
-            };
-            plugins_repo.upsert_installation(&inst).await?;
-
-            let mut conn_id_out = None;
-            if let Some(vals) = values.filter(|v| v.is_object()) {
-                let existing_conns = plugins_repo.list_connections(Some(plugin_id)).await?;
-                let conn_id = if let Some(c) = existing_conns.first() {
-                    c.id
-                } else {
-                    let cid = new_uuid_v7();
-                    let conn = PluginConnection {
-                        id: cid,
-                        plugin_key: plugin_id.to_owned(),
-                        account_label: "default".to_owned(),
-                        status: PluginConnectionStatus::Ready,
-                        config: json!({ "source": "internal_tool" }),
-                        secrets_enc: None,
-                        device_link_state: None,
-                        poll_lease_owner: None,
-                        poll_lease_expires_at: None,
-                        last_error: None,
-                        created_at: now,
-                        updated_at: now,
-                    };
-                    plugins_repo.insert_connection(&conn).await?;
-                    cid
-                };
-                plugins_repo
-                    .set_connection_secrets(conn_id, &state.config.auth_secret, &vals)
-                    .await?;
-                conn_id_out = Some(conn_id);
-            }
-            state.wakeup.notify();
-            Ok(Json(json!({
-                "ok": true,
-                "plugin_id": plugin_id,
-                "status": "installed",
-                "connectionId": conn_id_out,
-            })))
+            Box::pin(crate::plugins::bot_tools::install_plugin(
+                &state,
+                &bot,
+                &req.arguments,
+            ))
+            .await
         }
 
         "UninstallPlugin" => {
