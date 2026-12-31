@@ -63,6 +63,8 @@ import type {
   OpenApiImportOptions,
   PipedreamAppSummary,
   PluginCategoryId,
+  PluginConnection,
+  PluginConnectionState,
   PluginItem,
   PluginSkillSummary,
   PluginSourceView,
@@ -149,6 +151,21 @@ const skillScopeOf = (skill: PluginSkillSummary): Exclude<SkillScope, "all"> =>
         : "shared";
 
 const ATTENTION_STATES = new Set(["needs_auth", "error", "revoked"]);
+const CONNECTION_STATUS_PRIORITY: readonly PluginConnectionState[] = [
+  "ready",
+  "needs_auth",
+  "error",
+  "revoked",
+  "disconnected",
+];
+
+function aggregatePluginConnectionStatus(
+  connections: readonly PluginConnection[],
+): PluginConnectionState | null {
+  return (
+    CONNECTION_STATUS_PRIORITY.find((st) => connections.some((c) => c.status === st)) ?? null
+  );
+}
 const FEATURED_RECOMMENDATION_COUNT = 6;
 
 /** Sample up to `count` unique plugin IDs uniformly at random (Fisher-Yates partial shuffle). */
@@ -375,6 +392,40 @@ export function PluginsView({
       setPlugins((prev) => (prev ? applyDingTalkStatus(prev, status) : prev));
     },
     [applyDingTalkStatus],
+  );
+
+  const handleConnectionsSync = useCallback(
+    (pluginId: string, conns: PluginConnection[]) => {
+      setPlugins((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const next = prev.map((p) => {
+          if (p.id !== pluginId || !p.installed) return p;
+          if (pluginId === "dingtalk-workspace" && conns.length === 0) {
+            return p;
+          }
+          const nextStatus = aggregatePluginConnectionStatus(conns);
+          const nextConnected = nextStatus === "ready";
+          const nextCount = conns.length;
+          if (
+            p.connectionStatus === nextStatus &&
+            p.connected === nextConnected &&
+            p.connectionCount === nextCount
+          ) {
+            return p;
+          }
+          changed = true;
+          return {
+            ...p,
+            connectionStatus: nextStatus,
+            connected: nextConnected,
+            connectionCount: nextCount,
+          };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [],
   );
 
   const dingTalkProbedApiRef = useRef<WorkspaceApi | null>(null);
@@ -1528,6 +1579,7 @@ export function PluginsView({
             }}
             onToggleInstall={() => void toggleInstall(detail)}
             onConnectionsChanged={() => void reload()}
+            onConnectionsSync={handleConnectionsSync}
             onDingTalkStatusChange={handleDingTalkStatusChange}
             onUseRecipe={onUseRecipe ? (prompt) => {
               setDetailId(null);
@@ -2048,6 +2100,7 @@ function PluginDetailPanel({
   onClose,
   onToggleInstall,
   onConnectionsChanged,
+  onConnectionsSync,
   onDingTalkStatusChange,
   onUseRecipe,
 }: {
@@ -2067,6 +2120,7 @@ function PluginDetailPanel({
   onClose: () => void;
   onToggleInstall: () => void;
   onConnectionsChanged: () => void;
+  onConnectionsSync?: (pluginId: string, connections: PluginConnection[]) => void;
   onDingTalkStatusChange?: (status: DingTalkStatus) => void;
   onUseRecipe?: (prompt: string) => void;
 }) {
@@ -2255,6 +2309,7 @@ function PluginDetailPanel({
                   onSelectConnection={setSelectedConnectionId}
                   hideInlineBack
                   onChanged={onConnectionsChanged}
+                  onConnectionsSync={onConnectionsSync}
                 />
               )}
 

@@ -75,6 +75,8 @@ export interface ConnectionPanelProps {
   /** Hide the inline back button when the parent modal topbar already renders navigation back to the plugin page. */
   hideInlineBack?: boolean;
   onChanged?: () => void;
+  /** Called whenever live connections finish loading or update so parent plugin badges stay consistent. */
+  onConnectionsSync?: (pluginId: string, connections: PluginConnection[]) => void;
 }
 
 function statusBadge(
@@ -140,6 +142,7 @@ export function ConnectionPanel({
   onSelectConnection,
   hideInlineBack = false,
   onChanged,
+  onConnectionsSync,
 }: ConnectionPanelProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
   const readonly =
@@ -159,6 +162,7 @@ export function ConnectionPanel({
     isZeroConfig,
     isSkillsOnly,
     connections,
+    syncedPluginKey,
     loading,
     error,
     busyById,
@@ -179,6 +183,13 @@ export function ConnectionPanel({
     primaryConnector?.setupInstructionsI18n,
     locale,
   );
+
+  const onConnectionsSyncRef = useRef(onConnectionsSync);
+  onConnectionsSyncRef.current = onConnectionsSync;
+  useEffect(() => {
+    if (!plugin.installed || loading || error || syncedPluginKey !== plugin.id) return;
+    onConnectionsSyncRef.current?.(plugin.id, connections);
+  }, [plugin.installed, plugin.id, loading, error, syncedPluginKey, connections]);
 
   const sectionRef = useRef<HTMLElement | null>(null);
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
