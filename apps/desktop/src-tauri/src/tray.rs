@@ -467,6 +467,60 @@ pub fn init_system_tray(app: &AppHandle) {
     install_windows_shutdown_hook(app);
 }
 
+/// Applies runtime enterprise tray icon & tooltip (Spec 018 P1).
+pub fn apply_branding_tray(
+    app: &AppHandle,
+    icon_rgba: Option<(Vec<u8>, u32, u32)>,
+    tooltip: Option<&str>,
+) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Some(tip) = tooltip {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    if let Some((rgba, w, h)) = icon_rgba {
+        let img = tauri::image::Image::new_owned(rgba, w, h);
+        let _ = tray.set_icon(Some(img));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tray.set_icon_as_template(true);
+        }
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tray.set_icon(Some(tauri::include_image!("icons/menu-bar-template.png")));
+            let _ = tray.set_icon_as_template(true);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(icon) = app.default_window_icon().cloned() {
+                let _ = tray.set_icon(Some(icon));
+            }
+        }
+    }
+}
+
+/// Restores the default BotSeat tray icon & tooltip when leaving Enterprise Space.
+pub fn reset_branding_tray(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let tooltip = app.config().product_name.as_deref().unwrap_or("BotSeat");
+    let _ = tray.set_tooltip(Some(tooltip));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray.set_icon(Some(tauri::include_image!("icons/menu-bar-template.png")));
+        let _ = tray.set_icon_as_template(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(icon) = app.default_window_icon().cloned() {
+            let _ = tray.set_icon(Some(icon));
+        }
+    }
+}
+
 /// Installs a lightweight Windows message hook for `WM_QUERYENDSESSION` / `WM_ENDSESSION`
 /// so OS shutdown/logoff/restart immediately sets `is_quitting` and is never blocked by close-to-tray.
 #[cfg(target_os = "windows")]

@@ -1,5 +1,6 @@
 pub mod auth_store;
 pub mod botdock;
+pub mod branding;
 pub mod chat_drafts;
 pub mod deep_link;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -161,6 +162,7 @@ pub fn run() {
                 );
             }
             app.manage(migration::MigrationState::new(migration_marker));
+            app.manage(branding::DesktopBrandingState::default());
             app.manage(auth_store);
             app.manage(prefs_store);
             app.manage(window_state_store);
@@ -264,6 +266,9 @@ pub fn run() {
             notifications::notification_route_click,
             #[cfg(target_os = "macos")]
             tray::tray_set_unread_count,
+            branding::branding_apply_chrome,
+            branding::branding_reset_chrome,
+            branding::branding_get_botdock_state,
             durable_send::durable_send_read,
             durable_send::durable_send_write,
             durable_send::durable_send_stage_file,
