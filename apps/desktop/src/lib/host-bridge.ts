@@ -22,6 +22,7 @@ import {
   writeWebAuthToken,
 } from "./web-auth-storage";
 import { normalizeOriginUrl, resolveRuntimeApiBaseUrl } from "./runtime-url";
+import type { EnterpriseBrandingChromePayload } from "./enterprise-branding";
 import type { AccentColor, AppearanceMode, Locale } from "./theme";
 import type {
   DurableSendJournal,
@@ -965,6 +966,8 @@ export interface HostBridge {
   subscribeDeepLink?(cb: (route: DeepLinkRouteEvent) => void): () => void;
   setTrayUnreadCount?(count: number): Promise<void>;
   subscribeTrayFirstHide?(cb: () => void): () => void;
+  applyEnterpriseBrandingChrome?(payload: EnterpriseBrandingChromePayload): Promise<void>;
+  resetEnterpriseBrandingChrome?(): Promise<void>;
   // Spec 013.1 — Desktop Host Bridge, Browser Network Sharing & Local Screen Control
   configureHostBridge?(req: {
     serverUrl: string;
@@ -1955,6 +1958,16 @@ export const hostBridge: HostBridge = {
   async setTrayUnreadCount(count): Promise<void> {
     if (!isTauriDesktop() || detectShortcutPlatform() !== "macos") return;
     await invoke<void>("tray_set_unread_count", { count });
+  },
+
+  async applyEnterpriseBrandingChrome(payload): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke<void>("branding_apply_chrome", { payload });
+  },
+
+  async resetEnterpriseBrandingChrome(): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke<void>("branding_reset_chrome");
   },
 
   subscribeTrayFirstHide(cb): () => void {

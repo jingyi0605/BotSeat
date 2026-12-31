@@ -4,6 +4,7 @@ import { Button } from "../components/ui/Button";
 import { ChunkErrorBoundary, lazyWithRetry } from "../components/ui/ChunkErrorBoundary";
 import { Spinner } from "../components/ui/Spinner";
 import { translate } from "../i18n";
+import { safeHttpUrl } from "../lib/enterprise-branding";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
 import { SignInFlow } from "./SignInFlow";
@@ -275,6 +276,25 @@ export function AuthGate(props: AuthGateProps) {
           <p className="text-caption text-[var(--text-secondary)]">
             {translate(props.locale, "enterpriseInstanceUnassignedHint")}
           </p>
+          {probedConfig?.branding?.enabled &&
+            (probedConfig.branding.workspace.supportContact ||
+              safeHttpUrl(probedConfig.branding.workspace.helpCenterUrl)) && (
+              <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-caption text-[var(--text-secondary)] space-y-1">
+                {probedConfig.branding.workspace.supportContact && (
+                  <div>{probedConfig.branding.workspace.supportContact}</div>
+                )}
+                {safeHttpUrl(probedConfig.branding.workspace.helpCenterUrl) && (
+                  <a
+                    href={safeHttpUrl(probedConfig.branding.workspace.helpCenterUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {props.locale === "zh-CN" ? "访问企业帮助中心" : "Enterprise Help Center"}
+                  </a>
+                )}
+              </div>
+            )}
           {(enterpriseName || accountLabel || probedServerUrl) && (
             <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 space-y-1 text-caption">
               {enterpriseName && (
@@ -354,6 +374,11 @@ export function AuthGate(props: AuthGateProps) {
           {probedServerUrl && (
             <div className="text-caption font-mono text-[var(--text-tertiary)] truncate">
               {displayHost(probedServerUrl)}
+            </div>
+          )}
+          {probedConfig?.branding?.enabled && probedConfig.branding.workspace.supportContact && (
+            <div className="text-caption text-[var(--text-secondary)]">
+              {probedConfig.branding.workspace.supportContact}
             </div>
           )}
           {errorMessage && (

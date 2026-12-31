@@ -4,6 +4,11 @@ import { hostBridge } from "../lib/host-bridge";
 import { AccountPreferenceContext, readAppearance, saveAppearance } from "../lib/account-preferences";
 import type { AccountPreferences } from "../lib/api-client";
 import { writePersonalSpaceName } from "../lib/space-names";
+import {
+  applyDesktopBrandingToDocument,
+  resolveDesktopBrandAssetRef,
+  resolveDesktopBrandAssetUrl,
+} from "../lib/enterprise-branding";
 import { applyThemeToDocument } from "../lib/theme";
 import type { GlassCapabilities } from "../lib/glass";
 import { AuthProvider, useAuth } from "../stores/auth";
@@ -22,7 +27,7 @@ export function App() {
 
 // AuthProvider remounts this subtree when the authenticated scope changes.
 function AccountApp() {
-  const { session, api } = useAuth();
+  const { session, probedConfig, probedServerUrl, phase, api } = useAuth();
   const { preferencesEventSeq, reconnectSeq, transport } = useWorkspace();
   const scope = session ? session.mode + ":" + session.authScope : "guest";
   const [device, setDevice] = useState(() => readAppearance(scope));
@@ -125,18 +130,88 @@ function AccountApp() {
 
   useLayoutEffect(() => setMicrophoneScope(scope, desktopHost), [scope, desktopHost]);
 
+  const activeEnterpriseBranding =
+    session?.spaceKind === "enterprise" && session.branding?.enabled
+      ? session.branding
+      : !session &&
+          (phase === "credentials" ||
+            phase === "enterprise_instance_provisioning" ||
+            phase === "enterprise_instance_unassigned" ||
+            phase === "enterprise_paused_offline") &&
+          probedConfig?.space.spaceKind === "enterprise" &&
+          probedConfig.branding?.enabled
+        ? probedConfig.branding
+        : null;
+  const brandingServerUrl = session?.serverUrl || probedServerUrl || "";
+
+  const effectiveAppearance =
+    activeEnterpriseBranding && !activeEnterpriseBranding.theme.allowUserThemeOverride
+      ? activeEnterpriseBranding.theme.defaultAppearance
+      : appearance;
+
   useLayoutEffect(() => {
     const apply = () => {
-      applyThemeToDocument({ appearance, locale, accent, glassDisabled, glassBackend });
+      const resolvedTheme = applyThemeToDocument({
+        appearance: effectiveAppearance,
+        locale,
+        accent,
+        glassDisabled,
+        glassBackend,
+      });
+      applyDesktopBrandingToDocument({
+        branding: activeEnterpriseBranding,
+        resolvedTheme,
+        serverUrl: brandingServerUrl,
+      });
       document.documentElement.dataset.hostMode = desktopHost ? "desktop" : "web";
-      if (desktopHost) void hostBridge.setNativeTheme(appearance);
+      if (desktopHost) void hostBridge.setNativeTheme(effectiveAppearance);
     };
     apply();
-    if (appearance !== "system" || typeof window.matchMedia !== "function") return;
+    if (effectiveAppearance !== "system" || typeof window.matchMedia !== "function") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     media.addEventListener?.("change", apply);
     return () => media.removeEventListener?.("change", apply);
-  }, [appearance, locale, accent, glassDisabled, glassBackend, desktopHost]);
+  }, [
+    effectiveAppearance,
+    locale,
+    accent,
+    glassDisabled,
+    glassBackend,
+    desktopHost,
+    activeEnterpriseBranding,
+    brandingServerUrl,
+  ]);
+
+  // Sync native runtime app icon (Dock/Taskbar/Window), window title, tray icon & BotDock
+  // ONLY when signed into an Enterprise Space with active branding; revert immediately otherwise.
+  useEffect(() => {
+    if (!desktopHost) return;
+    if (session?.spaceKind === "enterprise" && session.branding?.enabled && session.enterpriseId) {
+      const b = session.branding;
+      const appIconRef = resolveDesktopBrandAssetRef(b, "appIconLight", "appIconDark");
+      const trayRef = resolveDesktopBrandAssetRef(b, "trayIconMono");
+      const dockRef = resolveDesktopBrandAssetRef(b, "botDockMascot");
+      void hostBridge
+        .applyEnterpriseBrandingChrome?.({
+          enterpriseId: session.enterpriseId,
+          revision: b.revision,
+          brandName: b.identity.brandName.trim() || session.enterpriseName || "BotSeat",
+          shortName: b.identity.shortName.trim() || b.identity.brandName.trim() || session.enterpriseName || "BotSeat",
+          appIconUrl: resolveDesktopBrandAssetUrl(session.serverUrl, b, "appIconLight", "appIconDark"),
+          appIconSha256: appIconRef?.sha256 ?? null,
+          trayIconUrl: resolveDesktopBrandAssetUrl(session.serverUrl, b, "trayIconMono"),
+          trayIconSha256: trayRef?.sha256 ?? null,
+          botDockMascotUrl: resolveDesktopBrandAssetUrl(session.serverUrl, b, "botDockMascot"),
+          botDockMascotSha256: dockRef?.sha256 ?? null,
+          enableRuntimeAppIcon: b.client.enableRuntimeAppIcon,
+          enableRuntimeTrayIcon: b.client.enableRuntimeTrayIcon,
+          enableBotDockBranding: b.client.enableBotDockBranding,
+        })
+        .catch(() => {});
+    } else {
+      void hostBridge.resetEnterpriseBrandingChrome?.().catch(() => {});
+    }
+  }, [desktopHost, session?.spaceKind, session?.enterpriseId, session?.enterpriseName, session?.serverUrl, session?.branding]);
 
   return (
     <AccountPreferenceContext.Provider value={{ save, failed, streamBotReplies: remote?.streamBotReplies, spaceName: remote?.spaceName }}>
