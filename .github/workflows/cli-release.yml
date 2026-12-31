@@ -976,12 +976,80 @@ jobs:
           test -d "$ANDROID_NDK_HOME" || { echo "Android NDK not found at $ANDROID_NDK_HOME" >&2; exit 1; }
           bash scripts/mobile/build-ffi.sh --android
 
+      - name: Restore Android release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            [ -n "${!var:-}" ] || missing+=("$var")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              echo "::error::Missing Android release signing secrets for tag release: ${missing[*]}"
+              exit 1
+            fi
+            echo "::warning::Missing Android signing secrets (${missing[*]}); using ephemeral debug signing for non-tag dry run."
+            echo "BOTSEAT_ANDROID_RELEASE_SIGNED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          umask 077
+          keystore_path="$RUNNER_TEMP/botseat-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore_path"
+          test -s "$keystore_path" || { echo "::error::Decoded Android keystore is empty" >&2; exit 1; }
+          echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+          echo "BOTSEAT_ANDROID_RELEASE_SIGNED=1" >> "$GITHUB_ENV"
+
       - name: Build Android Release APK
         working-directory: apps/mobile
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEY_PASSWORD || '' }}
+          ANDROID_REQUIRE_RELEASE_SIGNING: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED }}
         run: |
           set -euo pipefail
           flutter pub get
           flutter build apk --release
+
+      - name: Verify Android APK signature
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEY_ALIAS || '' }}
+        run: |
+          set -euo pipefail
+          APK="apps/mobile/build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK" || { echo "Missing Android APK at $APK" >&2; exit 1; }
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          verify_out="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+          echo "$verify_out"
+          if [ "${BOTSEAT_ANDROID_RELEASE_SIGNED:-0}" = "1" ]; then
+            expected_sha256="$(
+              keytool -J-Duser.language=en -list -v \
+                -keystore "$ANDROID_KEYSTORE_PATH" \
+                -alias "$ANDROID_KEY_ALIAS" \
+                -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+              | awk -F'SHA256: ' '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}'
+            )"
+            actual_sha256="$(
+              printf '%s\n' "$verify_out" \
+              | awk -F'certificate SHA-256 digest: ' '/certificate SHA-256 digest:/{print tolower($2); exit}'
+            )"
+            if [ -z "$expected_sha256" ] || [ "$actual_sha256" != "$expected_sha256" ]; then
+              echo "::error::APK signing cert SHA-256 ($actual_sha256) does not match release keystore ($expected_sha256)"
+              exit 1
+            fi
+            echo "Verified APK signing certificate SHA-256 matches release keystore: $actual_sha256"
+          fi
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/botseat-release.keystore"
 
       - name: Stage Android APK artifact
         env:
