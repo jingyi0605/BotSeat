@@ -37,6 +37,8 @@ export interface UseConnectionsResult {
   isZeroConfig: boolean;
   isSkillsOnly: boolean;
   connections: PluginConnection[];
+  /** Plugin key whose connections were most recently loaded cleanly (null while loading or errored). */
+  syncedPluginKey: string | null;
   loading: boolean;
   error: string | null;
   busyById: Record<string, boolean>;
@@ -82,6 +84,7 @@ export function useConnections({
 }: UseConnectionsOptions): UseConnectionsResult {
   const [manifest, setManifest] = useState<PluginManifestSummary | null>(null);
   const [connections, setConnections] = useState<PluginConnection[]>([]);
+  const [syncedPluginKey, setSyncedPluginKey] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(active);
   const [error, setError] = useState<string | null>(null);
   const [busyCounts, setBusyCounts] = useState<Record<string, number>>({});
@@ -158,10 +161,12 @@ export function useConnections({
       if (!mountedRef.current) return;
       setManifest(inst?.manifest ?? null);
       setConnections(hydrated);
+      setSyncedPluginKey(pluginKey);
       setLoading(false);
       setError(null);
     } catch (err) {
       if (!mountedRef.current) return;
+      setSyncedPluginKey(null);
       setLoading(false);
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -169,9 +174,11 @@ export function useConnections({
 
   useEffect(() => {
     if (!active) {
+      setSyncedPluginKey(null);
       setLoading(false);
       return;
     }
+    setSyncedPluginKey(null);
     setLoading(true);
     setDeviceLinkNotices({});
     autoRotatedExpiredRef.current.clear();
@@ -314,7 +321,33 @@ export function useConnections({
 
         if (!mountedRef.current) return;
 
+        // Compute status transitions synchronously against the latest connections snapshot
+        // before calling `setConnections` (React 18/19 batches updater functions asynchronously,
+        // so mutating a flag inside `setConnections(prev => ...)` would still read `false` below).
+        const latestConnections = connectionsRef.current;
         let anyStatusChanged = false;
+        const qrReadyIds: string[] = [];
+        for (const conn of latestConnections) {
+          const qrUpd = qrUpdates.get(conn.id);
+          if (qrUpd) {
+            const nextStatus = qrUpd.status ?? conn.status;
+            const nextLastError =
+              qrUpd.lastError !== undefined ? qrUpd.lastError : conn.lastError;
+            if (nextStatus !== conn.status || nextLastError !== conn.lastError) {
+              anyStatusChanged = true;
+            }
+            if (nextStatus === "ready" && conn.status !== "ready") {
+              qrReadyIds.push(conn.id);
+            }
+            continue;
+          }
+
+          const stUpd = statusById.get(conn.id);
+          if (stUpd && (stUpd.status !== conn.status || stUpd.lastError !== conn.lastError)) {
+            anyStatusChanged = true;
+          }
+        }
+
         const nextNotices: Record<string, DeviceLinkNoticeKind> = {};
         for (const [cid, upd] of qrUpdates) {
           if (upd.notice) nextNotices[cid] = upd.notice;
@@ -350,9 +383,6 @@ export function useConnections({
               ) {
                 return conn;
               }
-              if (nextStatus !== conn.status || nextLastError !== conn.lastError) {
-                anyStatusChanged = true;
-              }
               mutated = true;
               return {
                 ...conn,
@@ -373,9 +403,6 @@ export function useConnections({
               ) {
                 return conn;
               }
-              if (stUpd.status !== conn.status || stUpd.lastError !== conn.lastError) {
-                anyStatusChanged = true;
-              }
               mutated = true;
               return {
                 ...conn,
@@ -389,6 +416,32 @@ export function useConnections({
           });
           return mutated ? nextList : prev;
         });
+
+        if (qrReadyIds.length > 0 && api.getPluginConnectionConfiguration) {
+          void Promise.all(
+            qrReadyIds.map(async (cid) => {
+              try {
+                const cfg = await api.getPluginConnectionConfiguration!(cid);
+                if (!mountedRef.current || cfg.status !== "ready") return;
+                setConnections((prev) =>
+                  prev.map((conn) =>
+                    conn.id === cid
+                      ? {
+                          ...conn,
+                          accountLabel: cfg.accountLabel || conn.accountLabel,
+                          values: cfg.values,
+                          secretsConfigured: cfg.secretsConfigured,
+                          instructions: cfg.instructions ?? conn.instructions ?? null,
+                        }
+                      : conn,
+                  ),
+                );
+              } catch {
+                // Best-effort metadata hydration after QR pairing completes
+              }
+            }),
+          );
+        }
 
         if (anyStatusChanged) {
           onChangedRef.current?.();
@@ -545,6 +598,7 @@ export function useConnections({
     isZeroConfig,
     isSkillsOnly,
     connections,
+    syncedPluginKey,
     loading,
     error,
     busyById,

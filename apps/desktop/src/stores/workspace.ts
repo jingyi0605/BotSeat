@@ -1470,7 +1470,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           )) {
             setPreferencesEventSeq((n) => n + 1);
           }
-          if (events.some(({ topic }) => topic === "plugin.installed" || topic === "plugin.uninstalled")) {
+          if (
+            events.some(
+              ({ topic }) =>
+                topic === "plugin.installed" ||
+                topic === "plugin.uninstalled" ||
+                topic === "plugin.custom_mcp.added" ||
+                topic === "plugin.connection.created" ||
+                topic === "plugin.connection.ready" ||
+                topic === "plugin.connection.disconnected",
+            )
+          ) {
             setPluginEventSeq((n) => n + 1);
           }
           if (deletedSideChats.length > 0) {
