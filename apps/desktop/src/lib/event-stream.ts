@@ -358,7 +358,23 @@ export class EventStreamClient {
       clearTimeout(connectTimer);
     }
 
+    if (this.stopped || signal.aborted) {
+      void response.body?.cancel().catch(() => {});
+      if (!attempt.signal.aborted) {
+        attempt.abort();
+      }
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
+      return;
+    }
+
     if (response.status === 401) {
+      void response.body?.cancel().catch(() => {});
+      if (!attempt.signal.aborted) {
+        attempt.abort();
+      }
       cleanup();
       if (this.attemptController === attempt) {
         this.attemptController = null;
@@ -371,10 +387,14 @@ export class EventStreamClient {
       const msg = `SSE stream unavailable (${response.status})`;
       try {
         if (isSseUnsupportedStatus(response.status)) {
+          void response.body?.cancel().catch(() => {});
           throw new SseUnsupportedError(msg);
         }
         throw await parseStreamHttpError(response, msg);
       } finally {
+        if (!attempt.signal.aborted) {
+          attempt.abort();
+        }
         cleanup();
         if (this.attemptController === attempt) {
           this.attemptController = null;
@@ -382,6 +402,9 @@ export class EventStreamClient {
       }
     }
     if (!response.body) {
+      if (!attempt.signal.aborted) {
+        attempt.abort();
+      }
       cleanup();
       if (this.attemptController === attempt) {
         this.attemptController = null;
@@ -399,6 +422,28 @@ export class EventStreamClient {
     let receivedAnyChunk = false;
     let idleTimedOut = false;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let streamClosed = false;
+    let cancelPromise: Promise<void> | null = null;
+
+    // Explicitly cancel the ReadableStream and abort the underlying fetch request so WebKit/WKWebView
+    // immediately closes the HTTP/1.1 TCP socket instead of leaking one of the 6 per-origin slots.
+    const closeStream = () => {
+      if (!streamClosed) {
+        streamClosed = true;
+        cancelPromise = reader.cancel().catch(() => {});
+      }
+      if (!attempt.signal.aborted) {
+        attempt.abort();
+      }
+    };
+
+    const onAttemptAbort = () => {
+      if (!streamClosed) {
+        streamClosed = true;
+        cancelPromise = reader.cancel().catch(() => {});
+      }
+    };
+    attempt.signal.addEventListener("abort", onAttemptAbort, { once: true });
 
     const resetIdleTimer = () => {
       if (idleTimer !== null) {
@@ -407,7 +452,7 @@ export class EventStreamClient {
       if (this.sseIdleTimeoutMs > 0) {
         idleTimer = setTimeout(() => {
           idleTimedOut = true;
-          attempt.abort();
+          closeStream();
         }, this.sseIdleTimeoutMs);
       }
     };
@@ -421,6 +466,7 @@ export class EventStreamClient {
           idleTimer = null;
         }
         if (done) {
+          streamClosed = true;
           if (!receivedAnyChunk) {
             throw new SseUnsupportedError("SSE stream closed empty");
           }
@@ -444,6 +490,8 @@ export class EventStreamClient {
           }
           if (parsed.topic === "snapshot.required") {
             const reason = String(parsed.payload?.reason ?? "cursor_gap");
+            // Release the old SSE socket before triggering bootstrap fetch so we never occupy two slots.
+            closeStream();
             const freshCursor = await this.callbacks.onSnapshotRequired(reason);
             this.updateCursor(freshCursor);
             return; // reconnect cleanly from fresh high-water mark
@@ -467,8 +515,17 @@ export class EventStreamClient {
       if (idleTimer !== null) {
         clearTimeout(idleTimer);
       }
+      attempt.signal.removeEventListener("abort", onAttemptAbort);
       this.connected = false;
-      reader.releaseLock();
+      closeStream();
+      if (cancelPromise) {
+        await cancelPromise;
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if reader lock was already released.
+      }
       cleanup();
       if (this.attemptController === attempt) {
         this.attemptController = null;
