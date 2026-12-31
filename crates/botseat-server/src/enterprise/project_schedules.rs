@@ -147,6 +147,38 @@ fn routine_to_hub_upsert(routine: &Routine, seat_id: &str) -> ApiResult<ProjectS
     })
 }
 
+fn routine_to_local_schedule_view(
+    project_id: &str,
+    seat_id: &str,
+    owner_member_id: &str,
+    routine: &Routine,
+    hub_synced: bool,
+) -> Value {
+    let schedule_kind = match routine.schedule_kind {
+        RoutineScheduleKind::Cron => "cron",
+        RoutineScheduleKind::Interval => "interval",
+        RoutineScheduleKind::Event => "event",
+    };
+    json!({
+        "scheduleId": routine.id.to_string(),
+        "projectId": project_id,
+        "seatId": seat_id,
+        "routineRef": routine.id.to_string(),
+        "ownerMemberId": owner_member_id,
+        "ownedByMe": true,
+        "name": routine.name,
+        "promptSummary": build_prompt_summary(&routine.prompt),
+        "scheduleKind": schedule_kind,
+        "cronExpression": routine.cron_expression,
+        "intervalSeconds": routine.interval_seconds,
+        "timezone": routine.timezone,
+        "status": if routine.enabled { "enabled" } else { "disabled" },
+        "nextRunAt": routine.next_run_at.map(|t| t.to_rfc3339()),
+        "updatedAt": routine.updated_at.to_rfc3339(),
+        "hubSynced": hub_synced,
+    })
+}
+
 fn row_to_routine(row: &sqlx::postgres::PgRow) -> ApiResult<Routine> {
     let kind_str: String = row.try_get("schedule_kind")?;
     let schedule_kind: RoutineScheduleKind = kind_str.parse()?;
@@ -1184,8 +1216,15 @@ pub async fn patch_project_schedule(
                 "upserted",
             )
             .await;
+            let fallback_view = routine_to_local_schedule_view(
+                &project_id,
+                &seat_id,
+                &auth.user_id,
+                &updated,
+                false,
+            );
             Ok(Json(json!({
-                "schedule": Value::Null,
+                "schedule": fallback_view,
                 "routine": updated,
                 "hubSynced": false,
                 "syncError": { "code": code, "message": msg },
@@ -1298,8 +1337,15 @@ pub async fn toggle_project_schedule(
                 "upserted",
             )
             .await;
+            let fallback_view = routine_to_local_schedule_view(
+                &project_id,
+                &seat_id,
+                &auth.user_id,
+                &updated,
+                false,
+            );
             Ok(Json(json!({
-                "schedule": Value::Null,
+                "schedule": fallback_view,
                 "routine": updated,
                 "hubSynced": false,
                 "syncError": { "code": code, "message": msg },
