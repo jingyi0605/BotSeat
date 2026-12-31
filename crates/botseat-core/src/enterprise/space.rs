@@ -3,8 +3,18 @@
 use std::collections::BTreeSet;
 use std::sync::RwLock;
 
+use botseat_hub_protocol::policy::EffectivePolicySnapshot;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::enterprise::runtime_policy_eval::{
+    AgentPolicyOp, AutomationOp, CalendarPolicyOp, ComputerAccessOp, ComputerNetworkOp,
+    CredentialOp, FileTransferAction, HostBridgeOp, MandatoryDirectiveOverlay, MemoryPolicyOp,
+    MessagingOp, PolicyDenial, PrivacyPolicyOp, PushNotifyOp, StoragePolicyOp, ToolPolicyDecision,
+    VoicePolicyOp, eval_agents, eval_automation, eval_calendar, eval_computer_access,
+    eval_computer_network, eval_credentials, eval_file_transfer, eval_host_bridge, eval_memory,
+    eval_messaging, eval_privacy, eval_push_notify, eval_storage, eval_tool_policy, eval_voice,
+};
 
 use crate::enums::{SpacePolicyState, SpaceType};
 use crate::error::CoreError;
@@ -217,6 +227,8 @@ pub struct RuntimePolicySnapshot {
 #[derive(Debug)]
 pub struct EnterpriseRuntimePolicy {
     inner: RwLock<RuntimePolicySnapshot>,
+    effective_policy: RwLock<Option<(EffectivePolicySnapshot, Option<String>)>>,
+    mandatory_overlay: RwLock<MandatoryDirectiveOverlay>,
 }
 
 impl EnterpriseRuntimePolicy {
@@ -236,6 +248,8 @@ impl EnterpriseRuntimePolicy {
                 ownership_reconciled,
                 consecutive_directive_poll_failures: 0,
             }),
+            effective_policy: RwLock::new(None),
+            mandatory_overlay: RwLock::new(MandatoryDirectiveOverlay::default()),
         }
     }
 
@@ -348,6 +362,470 @@ impl EnterpriseRuntimePolicy {
             guard.policy_state = SpacePolicyState::PausedUnverified;
         }
         guard.consecutive_directive_poll_failures
+    }
+
+    // ========================================================================
+    // Spec 017: Atomic EffectivePolicySnapshot & Mandatory Directives Overlay
+    // ========================================================================
+
+    pub fn set_effective_policy(&self, snap: EffectivePolicySnapshot, etag: Option<String>) {
+        let mut guard = self
+            .effective_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((snap, etag));
+    }
+
+    pub fn effective_policy(&self) -> Option<EffectivePolicySnapshot> {
+        self.effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(s, _)| s.clone())
+    }
+
+    pub fn effective_policy_etag(&self) -> Option<String> {
+        self.effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(_, etag)| etag.clone())
+    }
+
+    pub fn effective_policy_revision(&self) -> Option<i64> {
+        self.effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(s, _)| s.policy_revision)
+    }
+
+    /// Apply a mandatory policy directive from Hub `/policy-directives` so none of
+    /// `KNOWN_MANDATORY_POLICY_TYPES` are silently ignored.
+    pub fn apply_mandatory_directive(&self, policy_type: &str, payload: &serde_json::Value) {
+        let ptype = policy_type.trim().to_ascii_lowercase();
+        let mut guard = self
+            .mandatory_overlay
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = payload
+            .get("active")
+            .or_else(|| payload.get("enabled"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        match ptype.as_str() {
+            "external_egress_restricted" => {
+                guard.external_egress_restricted = active;
+            }
+            "approval_gate_required" => {
+                guard.approval_gate_required = active;
+            }
+            "compliance_rule_updated" => {
+                if let Some(rule) = payload
+                    .get("ruleText")
+                    .or_else(|| payload.get("instruction"))
+                    .or_else(|| payload.get("summary"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let trimmed = rule.trim();
+                    if !trimmed.is_empty() && !guard.compliance_rules.iter().any(|r| r == trimmed) {
+                        guard.compliance_rules.push(trimmed.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn mandatory_overlay(&self) -> MandatoryDirectiveOverlay {
+        self.mandatory_overlay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn check_tool_allowed(
+        &self,
+        is_enterprise: bool,
+        namespace: &str,
+        tool_name: &str,
+    ) -> Result<ToolPolicyDecision, PolicyDenial> {
+        if !is_enterprise {
+            return Ok(ToolPolicyDecision::Allow);
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_tool_policy(snap, &mandatory, namespace, tool_name)
+        } else if mandatory.approval_gate_required {
+            Ok(ToolPolicyDecision::RequireApproval)
+        } else {
+            Ok(ToolPolicyDecision::Allow)
+        }
+    }
+
+    pub fn check_file_transfer(
+        &self,
+        is_enterprise: bool,
+        client_type: Option<&str>,
+        action: FileTransferAction,
+        size_bytes: Option<u64>,
+        filename_or_ext: Option<&str>,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_file_transfer(snap, client_type, action, size_bytes, filename_or_ext)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_host_bridge(
+        &self,
+        is_enterprise: bool,
+        op: HostBridgeOp<'_>,
+    ) -> Result<Option<u32>, PolicyDenial> {
+        if !is_enterprise {
+            return Ok(None);
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_host_bridge(snap, &mandatory, op)
+        } else if mandatory.external_egress_restricted
+            && matches!(op, HostBridgeOp::UseBrowserEgress)
+        {
+            Err(PolicyDenial::new(
+                botseat_hub_protocol::errors::ERR_POLICY_HOST_BRIDGE_FORBIDDEN,
+                "host_bridge.allow_browser_egress",
+                "External egress restriction directive blocks host browser egress",
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn check_messaging(
+        &self,
+        is_enterprise: bool,
+        op: MessagingOp<'_>,
+    ) -> Result<bool, PolicyDenial> {
+        if !is_enterprise {
+            return Ok(false);
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_messaging(snap, &mandatory, op)
+        } else if mandatory.external_egress_restricted && matches!(op, MessagingOp::Outbound { .. })
+        {
+            Err(PolicyDenial::new(
+                botseat_hub_protocol::errors::ERR_POLICY_OUTBOUND_FORBIDDEN,
+                "messaging.allow_outbound",
+                "External egress restriction directive blocks external IM outbound",
+            ))
+        } else {
+            Ok(mandatory.approval_gate_required)
+        }
+    }
+
+    pub fn check_credentials(
+        &self,
+        is_enterprise: bool,
+        op: CredentialOp<'_>,
+    ) -> Result<Option<u32>, PolicyDenial> {
+        if !is_enterprise {
+            return Ok(None);
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_credentials(snap, op)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn check_automation(
+        &self,
+        is_enterprise: bool,
+        op: AutomationOp<'_>,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_automation(snap, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_computer_access(
+        &self,
+        is_enterprise: bool,
+        client_type: Option<&str>,
+        op: ComputerAccessOp,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_computer_access(snap, client_type, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_computer_network(
+        &self,
+        is_enterprise: bool,
+        op: ComputerNetworkOp<'_>,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_computer_network(snap, &mandatory, op)
+        } else if mandatory.external_egress_restricted
+            && matches!(op, ComputerNetworkOp::SetLanMode)
+        {
+            Err(PolicyDenial::new(
+                botseat_hub_protocol::errors::ERR_POLICY_FORBIDDEN,
+                "computer_network.allow_lan_mode",
+                "External egress restriction directive blocks LAN mode",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_agents(
+        &self,
+        is_enterprise: bool,
+        op: AgentPolicyOp<'_>,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_agents(snap, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_storage(
+        &self,
+        is_enterprise: bool,
+        op: StoragePolicyOp<'_>,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_storage(snap, &mandatory, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_calendar(
+        &self,
+        is_enterprise: bool,
+        op: CalendarPolicyOp,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_calendar(snap, &mandatory, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_push_notify(
+        &self,
+        is_enterprise: bool,
+        op: PushNotifyOp<'_>,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let mandatory = self.mandatory_overlay();
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_push_notify(snap, &mandatory, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn allow_notification_preview(
+        &self,
+        is_enterprise: bool,
+        client_type: Option<&str>,
+    ) -> bool {
+        if !is_enterprise {
+            return true;
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_none_or(|(snap, _)| {
+            snap.bucket_for_client_type(client_type)
+                .notifications
+                .allow_message_preview
+        })
+    }
+
+    pub fn check_memory(
+        &self,
+        is_enterprise: bool,
+        op: MemoryPolicyOp,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_memory(snap, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_voice(
+        &self,
+        is_enterprise: bool,
+        client_type: Option<&str>,
+        op: VoicePolicyOp,
+    ) -> Result<Option<u32>, PolicyDenial> {
+        if !is_enterprise {
+            return Ok(None);
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_voice(snap, client_type, op)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn check_privacy(
+        &self,
+        is_enterprise: bool,
+        client_type: Option<&str>,
+        op: PrivacyPolicyOp,
+    ) -> Result<(), PolicyDenial> {
+        if !is_enterprise {
+            return Ok(());
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref snap, _)) = *guard {
+            eval_privacy(snap, client_type, op)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn allow_persistent_always_allow(&self, is_enterprise: bool) -> bool {
+        if !is_enterprise {
+            return true;
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_none_or(|(snap, _)| snap.messaging.allow_persistent_always_allow)
+    }
+
+    pub fn allow_local_skill_import(&self, is_enterprise: bool) -> bool {
+        if !is_enterprise {
+            return true;
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_none_or(|(snap, _)| snap.tools.allow_local_skill_import)
+    }
+
+    pub fn max_agent_steps_per_turn(&self, is_enterprise: bool, default_steps: usize) -> usize {
+        if !is_enterprise {
+            return default_steps;
+        }
+        let guard = self
+            .effective_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|(snap, _)| snap.agents.max_agent_steps_per_turn)
+            .map(|v| (v as usize).max(1).min(default_steps))
+            .unwrap_or(default_steps)
     }
 }
 

@@ -9,9 +9,11 @@ pub mod handover_bundle;
 pub mod outbound_sanitizer;
 pub mod plugin_policy;
 pub mod policy;
+pub mod runtime_policy_eval;
 pub mod space;
 pub mod template_sanitizer;
 
+pub use botseat_hub_protocol::policy::EffectivePolicySnapshot;
 pub use delegation_origin::{
     DelegationScope, ForwardDelegationInput, OriginChain, is_terminal_delegation_status,
     validate_delegation_transition, validate_forward_delegation_origin_chain,
@@ -38,6 +40,12 @@ pub use plugin_policy::{
 pub use policy::{
     EnterprisePolicyDirective, KNOWN_MANDATORY_POLICY_TYPES, PolicyEnforcement,
     find_unknown_mandatory_policies, is_known_mandatory_policy_type,
+};
+pub use runtime_policy_eval::{
+    AgentPolicyOp, AutomationOp, CalendarPolicyOp, ComputerAccessOp, ComputerNetworkOp,
+    CredentialOp, FileTransferAction, HostBridgeOp, MandatoryDirectiveOverlay, MemoryPolicyOp,
+    MessagingOp, PolicyDenial, PrivacyPolicyOp, PushNotifyOp, StoragePolicyOp, ToolPolicyDecision,
+    VoicePolicyOp,
 };
 pub use space::{
     EXECUTION_ENVIRONMENT_CAPABILITIES, EnterpriseRuntimePolicy,
