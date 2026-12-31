@@ -1360,6 +1360,33 @@ export function WorkspaceShell({
     isEnterprise && selectedProjectId
       ? participatingProjects.find((p) => p.projectId === selectedProjectId) ?? null
       : null;
+  const projectReadStateRef = useRef({
+    serverUnread,
+    unreadCount: selectedProject?.unreadCount ?? 0,
+  });
+  projectReadStateRef.current = {
+    serverUnread,
+    unreadCount: selectedProject?.unreadCount ?? 0,
+  };
+  const handleMarkProjectChatRead = useCallback(
+    (cid: string) => {
+      const { serverUnread: unreadMap, unreadCount } = projectReadStateRef.current;
+      const u = unreadMap?.[cid];
+      // Project messages (e.g. system notices or relayed human posts) may not create
+      // channel notifications, so also mark read when the project itself reports unread.
+      // Empty cursors let the server advance to the latest message/notification.
+      if (api?.markChannelRead && (u || unreadCount > 0)) {
+        void api
+          .markChannelRead(cid, u?.throughSequence ?? "", u?.throughNotificationSequence ?? "")
+          .then(() => {
+            refreshUnread();
+            reloadEnterpriseProjects();
+          })
+          .catch(() => {});
+      }
+    },
+    [api, refreshUnread, reloadEnterpriseProjects],
+  );
 
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
@@ -2795,6 +2822,7 @@ export function WorkspaceShell({
                 ref={projectChatRef}
                 project={selectedProject}
                 client={enterpriseClient}
+                authScope={session?.authScope ?? "default"}
                 locale={locale}
                 paused={enterprisePaused}
                 refreshSeq={enterprisePanelRefresh + (localCid ? (channelEventSeq[localCid] ?? 0) : 0)}
@@ -2817,21 +2845,7 @@ export function WorkspaceShell({
                   reloadEnterpriseProjects();
                   void refreshSnapshot();
                 }}
-                onMarkRead={(cid) => {
-                  const u = serverUnread?.[cid];
-                  // Project messages (e.g. system notices or relayed human posts) may not create
-                  // channel notifications, so also mark read when the project itself reports unread.
-                  // Empty cursors let the server advance to the latest message/notification.
-                  if (api?.markChannelRead && (u || selectedProject.unreadCount > 0)) {
-                    void api
-                      .markChannelRead(cid, u?.throughSequence ?? "", u?.throughNotificationSequence ?? "")
-                      .then(() => {
-                        refreshUnread();
-                        reloadEnterpriseProjects();
-                      })
-                      .catch(() => {});
-                  }
-                }}
+                onMarkRead={handleMarkProjectChatRead}
               />
             );
           }

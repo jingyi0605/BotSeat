@@ -41,6 +41,7 @@ import {
   type MessageGroupPosition,
 } from "../chat/transcript";
 import { generateUuidV4 } from "../../lib/uuid-polyfill";
+import { readCachedProjectChat, writeCachedProjectChat } from "../../lib/workspace-cache";
 import type { Locale } from "../../lib/theme";
 import type { EntKey } from "../../i18n/enterprise";
 import type { EnterpriseClient } from "./client";
@@ -64,6 +65,8 @@ export interface ProjectChatViewHandle {
 export interface ProjectChatViewProps {
   project: ProjectSummaryView;
   client: EnterpriseClient;
+  /** Session auth scope used to key per-account cached project timelines (matching ChatView). */
+  authScope?: string;
   locale: Locale;
   paused: boolean;
   /** Bumps on `enterprise.project.*` / `channel.message.*` SSE events or reconnect. */
@@ -644,6 +647,7 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     {
       project,
       client,
+      authScope = "default",
       locale,
       paused,
       refreshSeq,
@@ -658,12 +662,32 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     ref,
   ) {
   const t = useEntT(locale);
-  const [messages, setMessages] = useState<ProjectMessageView[]>([]);
-  const [seats, setSeats] = useState<ProjectSeatView[]>([]);
-  const [participants, setParticipants] = useState<ProjectParticipantView[]>([]);
-  const [loading, setLoading] = useState(true);
+  const currentCacheKey = `${authScope}:${project.projectId}`;
+  const cachedSnapshot = useMemo(
+    () =>
+      authScope !== "default"
+        ? readCachedProjectChat(authScope, project.projectId)
+        : null,
+    [authScope, project.projectId],
+  );
+  const hasCachedMessages = Boolean(cachedSnapshot && cachedSnapshot.messages.length > 0);
+  const [messages, setMessages] = useState<ProjectMessageView[]>(() =>
+    hasCachedMessages ? cachedSnapshot!.messages : [],
+  );
+  const [seats, setSeats] = useState<ProjectSeatView[]>(() =>
+    hasCachedMessages ? cachedSnapshot!.seats : [],
+  );
+  const [participants, setParticipants] = useState<ProjectParticipantView[]>(() =>
+    hasCachedMessages ? cachedSnapshot!.participants : [],
+  );
+  const [dataScopeKey, setDataScopeKey] = useState<string | null>(() =>
+    hasCachedMessages ? currentCacheKey : null,
+  );
+  const [loading, setLoading] = useState(() => !hasCachedMessages);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
-  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(
+    () => hasCachedMessages && cachedSnapshot!.messages[0].sequence > 1,
+  );
   const [error, setError] = useState<unknown>(null);
 
   // Composer + @ mention picker state
@@ -680,9 +704,21 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const loadGen = useRef(0);
-  const lastLoadedSeqRef = useRef(0);
-  const earliestLoadedSeqRef = useRef<number | null>(null);
+  const lastLoadedSeqRef = useRef(
+    hasCachedMessages
+      ? cachedSnapshot!.messages.reduce((max, m) => Math.max(max, m.sequence), 0)
+      : 0,
+  );
+  const earliestLoadedSeqRef = useRef<number | null>(
+    hasCachedMessages ? cachedSnapshot!.messages[0].sequence : null,
+  );
   const lastHandledRefreshSeqRef = useRef(refreshSeq);
+  const refreshSeqRef = useRef(refreshSeq);
+  refreshSeqRef.current = refreshSeq;
+  const onMarkReadRef = useRef(onMarkRead);
+  onMarkReadRef.current = onMarkRead;
+  const localChannelIdRef = useRef(project.localChannelId);
+  localChannelIdRef.current = project.localChannelId;
 
   const catchUpForward = useCallback(
     async (startAfter: number, gen: number) => {
@@ -714,21 +750,28 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     async (opts?: { silent?: boolean; mode?: "initial" | "incremental" | "refresh_tail" }) => {
       const gen = ++loadGen.current;
       const mode = opts?.mode ?? "initial";
+      const scopeKey = `${authScope}:${project.projectId}`;
       if (!opts?.silent) setLoading(true);
+      // Refresh seats in parallel without blocking timeline rendering when messages arrive first.
+      void client
+        .listProjectSeats(project.projectId)
+        .then((seatsData) => {
+          if (loadGen.current !== gen) return;
+          setSeats(seatsData.seats);
+          setParticipants(seatsData.participants);
+        })
+        .catch(() => {
+          /* Keep existing seat/participant state on transient seat fetch errors. */
+        });
       try {
         const lastSeq = lastLoadedSeqRef.current;
         let incoming: ProjectMessageView[];
         let localChannelId: string | null = null;
-        let seatRes;
 
         if (mode === "refresh_tail" && lastSeq > 0) {
           // 1. Catch up forward from `lastSeq` first so newer messages are never truncated.
-          const [forwardRes, seatsData] = await Promise.all([
-            catchUpForward(lastSeq, gen),
-            client.listProjectSeats(project.projectId),
-          ]);
+          const forwardRes = await catchUpForward(lastSeq, gen);
           if (loadGen.current !== gen || !forwardRes) return;
-          seatRes = seatsData;
           localChannelId = forwardRes.localChannelId;
 
           // 2. Refresh recent card statuses with a bounded look-back window merged by messageId.
@@ -743,21 +786,15 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
           }
           incoming = [...lookbackRes.messages, ...forwardRes.messages];
         } else if (mode === "incremental" && lastSeq > 0) {
-          const [forwardRes, seatsData] = await Promise.all([
-            catchUpForward(lastSeq, gen),
-            client.listProjectSeats(project.projectId),
-          ]);
+          const forwardRes = await catchUpForward(lastSeq, gen);
           if (loadGen.current !== gen || !forwardRes) return;
-          seatRes = seatsData;
           localChannelId = forwardRes.localChannelId;
           incoming = forwardRes.messages;
         } else {
-          const [msgRes, seatsData] = await Promise.all([
-            client.listProjectMessages(project.projectId, { limit: MESSAGE_PAGE_SIZE }),
-            client.listProjectSeats(project.projectId),
-          ]);
+          const msgRes = await client.listProjectMessages(project.projectId, {
+            limit: MESSAGE_PAGE_SIZE,
+          });
           if (loadGen.current !== gen) return;
-          seatRes = seatsData;
           localChannelId = msgRes.localChannelId;
           incoming = msgRes.messages;
         }
@@ -782,19 +819,36 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
             return merged;
           });
         }
-        setSeats(seatRes.seats);
-        setParticipants(seatRes.participants);
+        setDataScopeKey(scopeKey);
         setError(null);
-        const localCid = localChannelId ?? project.localChannelId;
-        if (localCid) onMarkRead?.(localCid);
+        const localCid = localChannelId ?? localChannelIdRef.current;
+        if (localCid) onMarkReadRef.current?.(localCid);
       } catch (err) {
-        if (loadGen.current === gen) setError(err);
+        if (loadGen.current === gen) {
+          setDataScopeKey(scopeKey);
+          setError(err);
+        }
       } finally {
         if (loadGen.current === gen) setLoading(false);
       }
     },
-    [catchUpForward, client, project.projectId, project.localChannelId, onMarkRead],
+    [authScope, catchUpForward, client, project.projectId],
   );
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
+
+  // Persist non-empty timeline/seats to per-scope cache so switching back avoids loading flicker.
+  useEffect(() => {
+    if (authScope === "default" || dataScopeKey !== currentCacheKey || messages.length === 0) {
+      return;
+    }
+    writeCachedProjectChat(authScope, {
+      projectId: project.projectId,
+      messages,
+      seats,
+      participants,
+    });
+  }, [authScope, currentCacheKey, dataScopeKey, project.projectId, messages, seats, participants]);
 
   const loadEarlierMessages = useCallback(async () => {
     const earliest = earliestLoadedSeqRef.current;
@@ -843,31 +897,52 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     }
   }, [client, project.projectId, loadingEarlier, hasOlderMessages]);
 
-  // Reset state when switching projects
+  // Reset and hydrate state ONLY when switching projects or auth scope (never on parent re-renders).
   useEffect(() => {
-    setMessages([]);
-    setSeats([]);
-    setParticipants([]);
+    const scopeKey = `${authScope}:${project.projectId}`;
+    const cached =
+      authScope !== "default"
+        ? readCachedProjectChat(authScope, project.projectId)
+        : null;
     setDraft("");
     setSelectedMentions([]);
     setMentionQuery(null);
     setMentionTriggerIndex(null);
+    setError(null);
     setSendError(null);
-    setHasOlderMessages(false);
     setLoadingEarlier(false);
-    lastLoadedSeqRef.current = 0;
-    earliestLoadedSeqRef.current = null;
-    lastHandledRefreshSeqRef.current = refreshSeq;
-    void loadData({ mode: "initial" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `refreshSeq` is handled by the incremental SSE effect below
-  }, [project.projectId, loadData]);
+    lastHandledRefreshSeqRef.current = refreshSeqRef.current;
+
+    if (cached && cached.messages.length > 0) {
+      setMessages(cached.messages);
+      setSeats(cached.seats);
+      setParticipants(cached.participants);
+      setDataScopeKey(scopeKey);
+      setLoading(false);
+      const maxSeq = cached.messages.reduce((max, m) => Math.max(max, m.sequence), 0);
+      lastLoadedSeqRef.current = maxSeq;
+      const earliest = cached.messages[0].sequence;
+      earliestLoadedSeqRef.current = earliest;
+      setHasOlderMessages(earliest > 1);
+      void loadDataRef.current({ silent: true, mode: "refresh_tail" });
+    } else {
+      setMessages([]);
+      setSeats([]);
+      setParticipants([]);
+      setDataScopeKey(null);
+      setHasOlderMessages(false);
+      lastLoadedSeqRef.current = 0;
+      earliestLoadedSeqRef.current = null;
+      void loadDataRef.current({ mode: "initial" });
+    }
+  }, [authScope, project.projectId]);
 
   // Live incremental refresh on SSE events (`enterprise.project.*`, `channel.message.*`)
   useEffect(() => {
     if (refreshSeq <= 0 || refreshSeq === lastHandledRefreshSeqRef.current) return;
     lastHandledRefreshSeqRef.current = refreshSeq;
-    void loadData({ silent: true, mode: "incremental" });
-  }, [refreshSeq, loadData]);
+    void loadDataRef.current({ silent: true, mode: "incremental" });
+  }, [refreshSeq]);
 
   const archived = project.status === "ARCHIVED";
 
@@ -1094,10 +1169,10 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
         window.setTimeout(() => textareaRef.current?.focus(), 0);
       },
       refresh() {
-        void loadData({ mode: "refresh_tail" });
+        void loadDataRef.current({ silent: true, mode: "refresh_tail" });
       },
     }),
-    [archived, paused, loadData],
+    [archived, paused],
   );
 
   const canReviewDelivery = (msg: ProjectMessageView): boolean => {
@@ -1162,6 +1237,7 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
         }
         return merged;
       });
+      setDataScopeKey(currentCacheKey);
       setDraft("");
       setSelectedMentions([]);
       setMentionQuery(null);
@@ -1272,8 +1348,19 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     );
   };
 
+  const displayedMessages =
+    dataScopeKey === currentCacheKey
+      ? messages
+      : hasCachedMessages
+        ? cachedSnapshot!.messages
+        : [];
+  const isInitialLoading =
+    dataScopeKey !== currentCacheKey
+      ? !hasCachedMessages
+      : loading && messages.length === 0;
+
   const renderMessage = (msg: ProjectMessageView, index: number) => {
-    const prev = messages[index - 1];
+    const prev = displayedMessages[index - 1];
     const showGap = Boolean(msg.createdAt) && shouldShowIdleGapTimestamp(prev?.createdAt, msg.createdAt);
     const gapEl = showGap ? (
       <IdleGapTimestamp
@@ -1320,7 +1407,7 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     const mine = isMine(msg);
     const from = mine ? "user" : "assistant";
     const isCard = msg.messageType === "task_card" || msg.messageType === "delivery_card";
-    const position = groupPositionAt(messages, index);
+    const position = groupPositionAt(displayedMessages, index);
     const isBot = msg.senderKind === "PRIMARY_BOT";
     const senderName =
       isBot && msg.ownerDisplay ? `${msg.senderDisplay} · ${msg.ownerDisplay}` : msg.senderDisplay;
@@ -1500,13 +1587,13 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
             </div>
           ) : null}
 
-          {loading && messages.length === 0 ? (
+          {isInitialLoading ? (
             <ChatLoadingState label={translate(locale, "chatLoading")} />
-          ) : messages.length === 0 ? (
+          ) : displayedMessages.length === 0 ? (
             <ChatEmptyState title={project.name} hint={t("projectMentionHint")} />
           ) : (
             <div className="bs-transcript" data-testid="project-chat-transcript">
-              {messages.map((msg, index) => renderMessage(msg, index))}
+              {displayedMessages.map((msg, index) => renderMessage(msg, index))}
             </div>
           )}
         </div>
