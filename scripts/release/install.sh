@@ -162,12 +162,50 @@ normalize_tag() {
   esac
 }
 
+# Read vX.Y.Z[-pre][+build] tags (one per line) on stdin and print the highest by SemVer
+# precedence. GitHub lists releases in an order that is not SemVer-aware (e.g. v0.1.0-beta.9
+# before v0.1.0-beta.10), so never trust the first entry of a listing.
+pick_newest_tag() {
+  awk '
+    function cmp_pre(a, b,    na, nb, pa, pb, i, an, bn) {
+      if (a == b) return 0
+      if (a == "") return 1
+      if (b == "") return -1
+      na = split(a, pa, "."); nb = split(b, pb, ".")
+      for (i = 1; i <= na && i <= nb; i++) {
+        if (pa[i] == pb[i]) continue
+        an = (pa[i] ~ /^[0-9]+$/); bn = (pb[i] ~ /^[0-9]+$/)
+        if (an && bn) return (pa[i] + 0 > pb[i] + 0) ? 1 : -1
+        if (an) return -1
+        if (bn) return 1
+        return (pa[i] > pb[i]) ? 1 : -1
+      }
+      return (na > nb) ? 1 : (na < nb ? -1 : 0)
+    }
+    function cmp_tag(a, b,    va, vb, ca, cb, i) {
+      split(a, va, "-"); split(b, vb, "-")
+      split(substr(va[1], 2), ca, "."); split(substr(vb[1], 2), cb, ".")
+      for (i = 1; i <= 3; i++) if (ca[i] + 0 != cb[i] + 0) return (ca[i] + 0 > cb[i] + 0) ? 1 : -1
+      return cmp_pre(pre_of(a), pre_of(b))
+    }
+    function pre_of(t,    p) {
+      sub(/\+.*/, "", t)
+      p = index(t, "-")
+      return p ? substr(t, p + 1) : ""
+    }
+    /^v[0-9]+\.[0-9]+\.[0-9]+/ {
+      if (best == "" || cmp_tag($0, best) > 0) best = $0
+    }
+    END { if (best != "") print best }
+  '
+}
+
 # Print the newest published vX.Y.Z* tag (including prereleases); print nothing if none is found.
 lookup_beta_tag() {
   # Prefer releases.atom on github.com to avoid anonymous api.github.com 60 req/hr 403 rate limits.
   _atom=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
     "$github_base/$repo_slug/releases.atom" 2>/dev/null || true)
-  _tag=$(printf '%s' "$_atom" | grep -oE '/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+[^"<]*' | head -n 1 | sed 's#^/releases/tag/##' || true)
+  _tag=$(printf '%s' "$_atom" | grep -oE '/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+[^"<]*' | sed 's#^/releases/tag/##' | pick_newest_tag || true)
   if [ -n "$_tag" ]; then
     tlog "beta lookup: releases.atom -> $_tag"
     printf '%s' "$_tag"
@@ -177,27 +215,30 @@ lookup_beta_tag() {
   _payload=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
     "$github_api_base/repos/$repo_slug/releases?per_page=20" 2>/dev/null || true)
   [ -n "$_payload" ] || { tlog "beta lookup: api.github.com request failed"; return 0; }
+  # Each branch prints every published (non-draft) vX.Y.Z* tag; pick_newest_tag chooses.
   if has_cmd python3; then
-    _tag=$(printf '%s' "$_payload" | python3 -c '
+    _tags=$(printf '%s' "$_payload" | python3 -c '
 import json, re, sys
 for entry in json.load(sys.stdin):
     name = entry.get("tag_name") or ""
     if not entry.get("draft") and re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+", name):
         print(name)
-        break
 ' 2>/dev/null || true)
   elif has_cmd jq; then
-    _tag=$(printf '%s' "$_payload" | jq -r '[.[] | select(.draft != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' 2>/dev/null || true)
+    _tags=$(printf '%s' "$_payload" | jq -r '.[] | select(.draft != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+"))) | .tag_name' 2>/dev/null || true)
   elif has_cmd node; then
-    _tag=$(printf '%s' "$_payload" | node -e '
+    _tags=$(printf '%s' "$_payload" | node -e '
 const fs = require("node:fs");
 const items = JSON.parse(fs.readFileSync(0, "utf8"));
-const match = items.find((item) => !item.draft && /^v\d+\.\d+\.\d+/.test(item.tag_name || ""));
-if (match) console.log(match.tag_name);
+for (const item of items) {
+  if (!item.draft && /^v\d+\.\d+\.\d+/.test(item.tag_name || "")) console.log(item.tag_name);
+}
 ' 2>/dev/null || true)
   else
-    _tag=$(printf '%s' "$_payload" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+    # Without a JSON parser drafts cannot be told apart; anonymous API listings omit drafts anyway.
+    _tags=$(printf '%s' "$_payload" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
   fi
+  _tag=$(printf '%s\n' "$_tags" | pick_newest_tag || true)
   tlog "beta lookup: api.github.com -> ${_tag:-none}"
   printf '%s' "$_tag"
 }

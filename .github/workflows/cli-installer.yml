@@ -75,3 +75,8 @@ jobs:
             exit 1
           }
           Write-Host "install.ps1 PowerShell parser check passed."
+
+      - name: Verify install.ps1 tag selection on Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/release/test-install-ps1-tags.ps1
