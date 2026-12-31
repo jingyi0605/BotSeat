@@ -35,6 +35,54 @@ pub struct EnterpriseSyncConfig {
     pub owner_user_id: Option<String>,
 }
 
+/// Send only an activity bit. A live execution lease covers both chat and background work.
+pub async fn report_instance_presence(
+    pool: &PgPool,
+    cfg: &EnterpriseSyncConfig,
+) -> Result<(), DbError> {
+    let (Some(owner), Some(instance), Some(token)) = (
+        cfg.owner_user_id.as_deref(),
+        cfg.instance_id.as_deref(),
+        cfg.hub_instance_token.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let working: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM bot_run_leases l JOIN bots b ON b.id = l.bot_id
+           WHERE l.expires_at > NOW() AND b.owner_user_id = $1
+             AND b.space_type = 'enterprise' AND b.status = 'active'
+             AND b.enterprise_lifecycle = 'active'
+         )",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+
+    let url = format!(
+        "{}/api/v1/internal/instances/presence",
+        cfg.hub_url.trim_end_matches('/')
+    );
+    reqwest::Client::new()
+        .post(url)
+        .timeout(Duration::from_secs(2))
+        .header("x-hub-internal-token", token)
+        .header("x-botseat-enterprise-id", &cfg.enterprise_id)
+        .header("x-botseat-member-id", owner)
+        .header("x-botseat-instance-id", instance)
+        .json(&json!({"working": working}))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| {
+            DbError::Core(CoreError::unavailable(
+                "presence_unavailable",
+                format!("Instance presence report failed: {err}"),
+            ))
+        })?;
+    Ok(())
+}
+
 /// Startup authoritative ownership reconciliation (`FP-080` Req 5.6).
 /// Single attempt against Hub `POST /api/v1/internal/handovers/reconcile-ownership`.
 pub async fn reconcile_enterprise_ownership_on_startup(

@@ -626,12 +626,28 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
                 contract_tool("ReviewProjectDeliverable", "enterprise", false, true),
             ]);
         }
+        let delegation_chat = is_primary
+            && ctx.is_primary_bot
+            && ctx.is_enterprise
+            && !is_group
+            && ctx.channel_kind == Some(ChannelKind::BotDm)
+            && ctx.run_origin == "user"
+            && has_channel;
+        if delegation_chat {
+            ent_tools.extend([
+                contract_tool("FindEnterpriseColleagues", "enterprise", false, true),
+                contract_tool("ListEnterpriseDelegations", "enterprise", false, true),
+                contract_tool("PrepareEnterpriseDelegation", "enterprise", false, true),
+            ]);
+        }
         ent_tools.sort_by(|a, b| a.name.cmp(&b.name));
         lazy_categories.push(InternalToolCategory {
             id: "enterprise",
-            description:
-                "Enterprise templates, skills and owner-authorized primary bot project collaboration."
-                    .to_owned(),
+            description: if delegation_chat {
+                "Enterprise templates, skills and owner-authorized primary bot project collaboration. For human colleague delegation, find a colleague or list existing work, then prepare a private confirmation card. Only the employee can confirm.".to_owned()
+            } else {
+                "Enterprise templates, skills and owner-authorized primary bot project collaboration.".to_owned()
+            },
             tools: ent_tools,
         });
     }
@@ -1803,6 +1819,31 @@ mod tests {
             is_silent_digest: false,
             user_message_id: None,
         }
+    }
+
+    #[test]
+    fn delegation_chat_is_only_for_the_foreground_enterprise_primary_dm() {
+        let has = |ctx: &InternalToolTurnContext| {
+            build_internal_tool_plan(ctx)
+                .all_tools()
+                .iter()
+                .any(|t| t.name == "PrepareEnterpriseDelegation")
+        };
+        let mut ctx = sample_dm_ctx();
+        assert!(!has(&ctx));
+        ctx.is_enterprise = true;
+        assert!(has(&ctx));
+        ctx.is_primary_bot = false;
+        assert!(!has(&ctx));
+        ctx.is_primary_bot = true;
+        ctx.is_subagent = true;
+        assert!(!has(&ctx));
+        ctx.is_subagent = false;
+        ctx.run_origin = "routine".into();
+        assert!(!has(&ctx));
+        ctx.run_origin = "user".into();
+        ctx.channel_kind = Some(ChannelKind::Group);
+        assert!(!has(&ctx));
     }
 
     #[test]

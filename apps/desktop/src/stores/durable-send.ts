@@ -52,6 +52,7 @@ export interface EnqueueSendParams {
   content: string;
   replyToId?: string | null;
   replyPreview?: ReplyQuoteSnapshot | null;
+  delegationRecipientId?: string;
   attachments?: IncomingAttachmentFile[];
   nonce?: string;
 }
@@ -63,6 +64,7 @@ export interface EnqueuePreStagedParams {
   stagedAttachments: StagedAttachmentRef[];
   replyToId?: string | null;
   replyPreview?: ReplyQuoteSnapshot | null;
+  delegationRecipientId?: string;
 }
 
 export interface DurableSendSchedulerOptions {
@@ -255,6 +257,7 @@ export class DurableSendScheduler {
       nonce: params.nonce ?? `msg-${createUuidV4()}`,
       channelId: params.channelId,
       content: params.content,
+      ...(params.delegationRecipientId && { delegationRecipientId: params.delegationRecipientId }),
       replyToId: params.replyToId ?? null,
       replyPreview: params.replyToId ? (params.replyPreview ?? null) : null,
       attachments: stagedRefs,
@@ -301,6 +304,7 @@ export class DurableSendScheduler {
       nonce: params.nonce,
       channelId: params.channelId,
       content: params.content,
+      ...(params.delegationRecipientId && { delegationRecipientId: params.delegationRecipientId }),
       replyToId: params.replyToId ?? null,
       replyPreview: params.replyToId ? (params.replyPreview ?? null) : null,
       attachments: params.stagedAttachments.map((a) => ({ ...a })),
@@ -431,6 +435,7 @@ export class DurableSendScheduler {
             entry.replyToId ?? null,
             {
               clientId: entry.nonce,
+              ...(entry.delegationRecipientId && { delegationRecipientId: entry.delegationRecipientId }),
               replyPreview: entry.replyPreview ?? null,
               attachments: entry.attachments
                 .filter((a) => Boolean(a.uploadedAssetSha256))

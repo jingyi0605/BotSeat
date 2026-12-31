@@ -22,6 +22,17 @@ pub struct DelegationScope {
     pub max_forward_depth: u32,
 }
 
+impl DelegationScope {
+    /// Hub stores a u32 ceiling and saturates its hop counter. The maximum
+    /// therefore represents an unbounded chain even on older Hub versions.
+    pub const UNLIMITED_FORWARD_DEPTH: u32 = u32::MAX;
+
+    pub fn permits_next_hop(&self, hop_count: u32) -> bool {
+        self.max_forward_depth == Self::UNLIMITED_FORWARD_DEPTH
+            || hop_count < self.max_forward_depth
+    }
+}
+
 fn default_max_forward_depth() -> u32 {
     DEFAULT_MAX_FORWARD_DEPTH
 }
@@ -102,7 +113,10 @@ pub fn validate_forward_delegation_origin_chain(
 
     let max_depth = origin.origin_scope_ceiling.max_forward_depth;
     let next_hop = origin.hop_count.saturating_add(1);
-    if next_hop > max_depth {
+    if !origin
+        .origin_scope_ceiling
+        .permits_next_hop(origin.hop_count)
+    {
         return Err(CoreError::forbidden(
             "delegation_scope_exceeded",
             format!("Forwarding hop depth {next_hop} exceeds maxForwardDepth {max_depth}"),
@@ -243,6 +257,40 @@ mod tests {
             hop_count: 0,
             visited_user_ids: vec!["emp-a".to_owned()],
         }
+    }
+
+    #[test]
+    fn unbounded_handoffs_preserve_cycle_checks_and_legacy_ceilings() {
+        let mut chain = sample_origin();
+        let mut input = ForwardDelegationInput {
+            current_recipient_user_id: "emp-b".into(),
+            next_recipient_user_id: "peer-1".into(),
+            claimed_origin_initiator_user_id: None,
+            claimed_origin_outcome_ref: None,
+            requested_scope: DelegationScope::default(),
+        };
+        for limit in [0, 2] {
+            chain.origin_scope_ceiling.max_forward_depth = limit;
+            chain.hop_count = limit;
+            let err = validate_forward_delegation_origin_chain(&chain, &input).unwrap_err();
+            assert_eq!(err.code(), "delegation_scope_exceeded");
+        }
+        chain.hop_count = 0;
+        chain.origin_scope_ceiling.max_forward_depth = DelegationScope::UNLIMITED_FORWARD_DEPTH;
+        for hop in 1..=20 {
+            input.next_recipient_user_id = format!("peer-{hop}");
+            chain = validate_forward_delegation_origin_chain(&chain, &input).unwrap();
+            assert_eq!(chain.hop_count, hop);
+            input
+                .current_recipient_user_id
+                .clone_from(&input.next_recipient_user_id);
+        }
+        input.next_recipient_user_id = "peer-1".into();
+        let err = validate_forward_delegation_origin_chain(&chain, &input).unwrap_err();
+        assert_eq!(err.code(), "delegation_origin_mismatch");
+        chain.hop_count = u32::MAX;
+        input.next_recipient_user_id = "new-peer".into();
+        assert!(validate_forward_delegation_origin_chain(&chain, &input).is_ok());
     }
 
     #[test]

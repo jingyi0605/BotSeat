@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Input, Modal, Select, Textarea } from "../../components/ui";
+import { Button, Modal, Select, Textarea } from "../../components/ui";
+import { colleagueSelectOptions } from "./ColleagueTag";
 import { generateUuidV4 } from "../../lib/uuid-polyfill";
 import type { EnterpriseClient } from "./client";
-import { ErrorBar, FieldLabel, splitList, useLoad, type EntT } from "./shared";
+import { ErrorBar, FieldLabel, useLoad, type EntT } from "./shared";
 import type { DelegationView } from "./types";
 
 export interface NewDelegationDialogProps {
@@ -25,14 +26,9 @@ export function NewDelegationDialog({
   initialRecipientId,
   onCreated,
 }: NewDelegationDialogProps) {
-  const directory = useLoad(() => client.directory(), open, [client]);
+  const directory = useLoad(() => client.delegationDirectory(), open, [client]);
   const [recipient, setRecipient] = useState("");
-  const [title, setTitle] = useState("");
   const [instructions, setInstructions] = useState("");
-  const [risk, setRisk] = useState<"low" | "medium" | "high">("medium");
-  const [project, setProject] = useState("");
-  const [resources, setResources] = useState("");
-  const [depth, setDepth] = useState("3");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   // One idempotency key per opened dialog: a double click can never create two delegations.
@@ -42,36 +38,34 @@ export function NewDelegationDialog({
     if (!open) return;
     idemKey.current = generateUuidV4();
     setRecipient(initialRecipientId ?? "");
+    setInstructions("");
     setError(null);
   }, [open, initialRecipientId]);
 
   const members = (directory.data ?? []).filter((m) => m.delegatable);
-  const valid = Boolean(recipient && title.trim() && instructions.trim());
+  const member = members.find((m) => m.userId === recipient);
+  const description = instructions.trim();
+  const valid = Boolean(member && description);
 
   const submit = async () => {
+    if (!member || !description || busy || paused) return;
     setBusy(true);
     setError(null);
     try {
-      const member = (directory.data ?? []).find((m) => m.userId === recipient);
-      const depthNum = Math.max(0, Math.min(10, Number.parseInt(depth, 10) || 0));
+      const firstLine = Array.from(description.split(/[\r\n]/, 1)[0].trim());
+      const title = firstLine.length > 48 ? firstLine.slice(0, 47).join("") + "…" : firstLine.join("");
       const created = await client.createDelegation({
         recipientUserId: recipient,
-        ...(member ? { recipientMemberType: member.memberType } : {}),
-        title: title.trim(),
-        instructions: instructions.trim(),
-        riskLevel: risk,
+        recipientMemberType: member.memberType,
+        title,
+        instructions: description,
+        riskLevel: "medium",
         scopeCeiling: {
-          ...(project.trim() ? { projectId: project.trim() } : {}),
-          allowedResources: splitList(resources),
-          maxForwardDepth: depthNum,
+          allowedResources: [],
         },
         idempotencyKey: idemKey.current,
       });
       onCreated(created);
-      setTitle("");
-      setInstructions("");
-      setProject("");
-      setResources("");
       onOpenChange(false);
     } catch (err) {
       setError(err);
@@ -86,7 +80,7 @@ export function NewDelegationDialog({
       onOpenChange={onOpenChange}
       title={t("newDelegation")}
       description={t("newDelegationDesc")}
-      size="lg"
+      size="md"
       footer={
         <>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
@@ -98,49 +92,26 @@ export function NewDelegationDialog({
         </>
       }
     >
-      <div className="space-y-3 px-5 pb-2">
+      <div className="space-y-3">
         <ErrorBar error={directory.error} t={t} onRetry={directory.reload} />
         <div>
           <FieldLabel>{t("recipient")}</FieldLabel>
           <Select
             value={recipient}
+            className={member ? "bs-colleague-select" : undefined}
             onValueChange={setRecipient}
             searchable
             placeholder={t("chooseColleague")}
             aria-label={t("recipient")}
-            options={members.map((m) => ({ value: m.userId, label: m.displayName, description: m.userId }))}
+            options={colleagueSelectOptions(members)}
           />
         </div>
-        <Input label={t("delegationTitle")} value={title} onChange={(e) => setTitle(e.target.value)} />
         <Textarea
           label={t("delegationInstructions")}
           rows={4}
+          required
           value={instructions}
           onChange={(e) => setInstructions(e.target.value)}
-        />
-        <div>
-          <FieldLabel>{t("risk")}</FieldLabel>
-          <Select
-            value={risk}
-            onValueChange={(v) => setRisk(v as "low" | "medium" | "high")}
-            aria-label={t("risk")}
-            options={[
-              { value: "low", label: t("riskLow") },
-              { value: "medium", label: t("riskMedium") },
-              { value: "high", label: t("riskHigh") },
-            ]}
-          />
-        </div>
-        <p className="text-[12px] text-[var(--text-tertiary)]">{t("scopeCeilingHint")}</p>
-        <Input label={t("scopeProject")} value={project} onChange={(e) => setProject(e.target.value)} />
-        <Input label={t("scopeResourcesHint")} value={resources} onChange={(e) => setResources(e.target.value)} />
-        <Input
-          label={t("maxForwardDepth")}
-          type="number"
-          min={0}
-          max={10}
-          value={depth}
-          onChange={(e) => setDepth(e.target.value)}
         />
         <ErrorBar error={error} t={t} />
       </div>

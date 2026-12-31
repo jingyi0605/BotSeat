@@ -517,10 +517,13 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "ReviewProjectDeliverable",
     "SendProjectMessage",
     "SubmitProjectDeliverable",
+    "FindEnterpriseColleagues",
     "GetEnterpriseTemplate",
     "InstallEnterpriseSkill",
     "InstallEnterpriseTemplate",
     "InvokeEnterpriseTemplate",
+    "ListEnterpriseDelegations",
+    "PrepareEnterpriseDelegation",
     "SearchEnterpriseTemplates",
     // Tier 3 sandbox, desktop & browser
     "AwaitShell",

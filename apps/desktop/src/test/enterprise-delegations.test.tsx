@@ -103,6 +103,7 @@ describe("DelegationsPanel", () => {
     });
     const card = await screen.findByTestId("delegation-d-1");
     fireEvent.click(within(card).getByRole("button", { name: T("reportProgress") }));
+    expect(within(card).getAllByRole("textbox")).toHaveLength(1);
     const send = within(card).getByRole("button", { name: T("send") });
     expect(send).toBeDisabled();
     fireEvent.change(within(card).getByLabelText(T("summaryRequired")), { target: { value: "Halfway" } });
@@ -113,6 +114,7 @@ describe("DelegationsPanel", () => {
     // After progress the card is in_progress; delivery is still available.
     fireEvent.click(await within(screen.getByTestId("delegation-d-1")).findByRole("button", { name: T("deliver") }));
     const deliverCard = screen.getByTestId("delegation-d-1");
+    expect(within(deliverCard).getAllByRole("textbox")).toHaveLength(1);
     fireEvent.change(within(deliverCard).getByLabelText(T("summaryRequired")), { target: { value: "Done" } });
     fireEvent.click(within(deliverCard).getAllByRole("button", { name: T("deliver") }).at(-1)!);
     await waitFor(() => expect(find("POST", `${BASE}/d-1/deliver`)).toHaveLength(1));
@@ -310,6 +312,22 @@ describe("DelegationsPanel", () => {
     expect(screen.getByRole("button", { name: T("newDelegation") })).toBeDisabled();
   });
 
+  it("shows the handoff count without a numeric ceiling and still allows forwarding", async () => {
+    const received = delegationRow({
+      status: "accepted",
+      origin_scope_ceiling: {
+        originInitiatorUserId: "alice", originOutcomeRef: "oc-1", visitedUserIds: ["alice"],
+        originScopeCeiling: { allowedResources: [], maxForwardDepth: 0xffff_ffff }, hopCount: 14,
+      },
+    });
+    mount({ [`GET ${BASE}`]: { delegations: [received] } });
+    const card = await screen.findByTestId("delegation-d-1");
+    fireEvent.click(within(card).getByRole("button", { name: T("expand") }));
+    expect(within(card).getByText("14")).toBeVisible();
+    expect(card).not.toHaveTextContent("4294967295");
+    expect(within(card).getByRole("button", { name: T("forward") })).toBeEnabled();
+  });
+
   it("reveals the origin chain details only when the card is expanded", async () => {
     mount({ [`GET ${BASE}`]: { delegations: [inboundPending] } });
     const card = await screen.findByTestId("delegation-d-1");
@@ -317,6 +335,25 @@ describe("DelegationsPanel", () => {
     fireEvent.click(within(card).getByRole("button", { name: T("expand") }));
     expect(within(card).getByText(T("originInitiator"))).toBeVisible();
     expect(within(card).getByText("Summarize Q3")).toBeVisible();
+  });
+
+  it("shortens long single-line titles without cutting the instructions or splitting Unicode", async () => {
+    const { find } = mount({
+      [`GET ${BASE}`]: { delegations: [] },
+      "GET /api/enterprise/collab/directory": {
+        members: [{ userId: "carol", displayName: "Carol", memberType: "member", delegatable: true }],
+      },
+      [`POST ${BASE}`]: { delegation: delegationRow({ direction: "outbound" }) },
+    }, { composeFor: "carol" });
+    const dialog = await screen.findByRole("dialog");
+    const instructions = "🌍".repeat(51);
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: instructions } });
+    const submit = within(dialog).getByRole("button", { name: T("sendDelegation") });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(find("POST", BASE)[0].body).toMatchObject({
+      title: "🌍".repeat(47) + "…", instructions,
+    }));
   });
 
   it("creates a delegation with one idempotency key and switches to Sent", async () => {
@@ -342,12 +379,26 @@ describe("DelegationsPanel", () => {
       { composeFor: "carol" },
     );
     const dialog = await screen.findByRole("dialog", { name: T("newDelegation") });
-    fireEvent.change(within(dialog).getByLabelText(T("delegationTitle")), { target: { value: "Brand new" } });
-    fireEvent.change(within(dialog).getByLabelText(T("delegationInstructions")), { target: { value: "Do it" } });
+    expect(dialog).not.toHaveTextContent(T("risk"));
+    expect(dialog).not.toHaveTextContent("No extra resource access");
+    expect(dialog).not.toHaveTextContent(T("maxForwardDepth"));
+    expect(within(dialog).getAllByRole("textbox")).toHaveLength(1);
+    expect(find("GET", "/api/enterprise/collab/directory?forDelegation=true")).toHaveLength(1);
+    const recipient = within(dialog).getByRole("combobox", { name: T("recipient") });
+    await waitFor(() => expect(recipient).toHaveClass("bs-colleague-select"));
+    expect(recipient.querySelector(".bs-colleague-avatar")).toHaveTextContent("C");
+    const input = within(dialog).getByLabelText(T("delegationInstructions"));
+    fireEvent.change(input, { target: { value: "   " } });
+    expect(within(dialog).getByRole("button", { name: T("sendDelegation") })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "  Brand new\nDo it  " } });
     fireEvent.click(within(dialog).getByRole("button", { name: T("sendDelegation") }));
     await waitFor(() => expect(find("POST", BASE)).toHaveLength(1));
     const body = find("POST", BASE)[0].body as Record<string, unknown>;
-    expect(body).toMatchObject({ recipientUserId: "carol", title: "Brand new", instructions: "Do it" });
+    expect(body).toMatchObject({
+      recipientUserId: "carol", title: "Brand new", instructions: "Brand new\nDo it", riskLevel: "medium",
+      scopeCeiling: { allowedResources: [] },
+    });
+    expect(body.scopeCeiling).not.toHaveProperty("maxForwardDepth");
     expect(typeof body.idempotencyKey).toBe("string");
     await waitFor(() => expect(screen.getByText("Brand new")).toBeVisible());
     await waitFor(() => expect(screen.getByRole("radio", { name: /Sent/ })).toBeChecked());

@@ -33,7 +33,7 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
-fn require_enterprise_collab(state: &AppState) -> ApiResult<String> {
+pub(super) fn require_enterprise_collab(state: &AppState) -> ApiResult<String> {
     if !state.config.is_enterprise() {
         return Err(ApiError::forbidden(
             "enterprise_collab_disabled",
@@ -52,7 +52,7 @@ fn require_enterprise_collab(state: &AppState) -> ApiResult<String> {
 /// - Force `controllableBot = false`
 /// - Strip any remote bot IDs or direct bot links
 /// - Force `delegatable = false` for `guest` members
-fn sanitize_directory_entry(raw: &Value) -> Value {
+pub(super) fn sanitize_directory_entry(raw: &Value) -> Value {
     let mut obj = raw.as_object().cloned().unwrap_or_default();
     for forbidden in [
         "botId",
@@ -85,6 +85,8 @@ fn sanitize_directory_entry(raw: &Value) -> Value {
 #[derive(Debug, Deserialize)]
 pub struct DirectoryQuery {
     pub q: Option<String>,
+    #[serde(default, rename = "forDelegation")]
+    pub for_delegation: bool,
 }
 
 /// `GET /api/enterprise/collab/directory`
@@ -94,6 +96,15 @@ pub async fn get_directory(
     Query(q): Query<DirectoryQuery>,
 ) -> ApiResult<Json<Value>> {
     let _ent_id = require_enterprise_collab(&state)?;
+    if q.for_delegation {
+        let members = super::delegation_chat::directory(
+            &state,
+            &auth.user_id,
+            super::delegation_chat::DirectoryLookup::Picker,
+        )
+        .await?;
+        return Ok(Json(json!({"members":members})));
+    }
     let path = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(term) => format!(
             "/api/v1/collab/directory?q={}",
@@ -418,7 +429,12 @@ pub async fn create_delegation(
     let origin_chain = OriginChain {
         origin_initiator_user_id: auth.user_id.clone(),
         origin_outcome_ref: origin_outcome_ref.clone(),
-        origin_scope_ceiling: req.scope_ceiling.clone(),
+        // Only new human delegations start without a hop limit. Forwarding
+        // continues to use the original ceiling stored with the parent.
+        origin_scope_ceiling: DelegationScope {
+            max_forward_depth: DelegationScope::UNLIMITED_FORWARD_DEPTH,
+            ..req.scope_ceiling
+        },
         hop_count: 0,
         visited_user_ids: vec![auth.user_id.clone(), req.recipient_user_id.clone()],
     };
@@ -1393,6 +1409,9 @@ fn build_hub_lifecycle_payload_patch(item: &InboundHubCollabEvent) -> Value {
         }),
     );
     if let Some(obj) = item.payload.as_object() {
+        if let Some(feedback) = obj.get("feedback").or_else(|| obj.get("reworkReason")) {
+            patch.insert("acceptanceFeedback".to_owned(), feedback.clone());
+        }
         for key in [
             "delivery",
             "deliverySummary",
@@ -1645,6 +1664,7 @@ pub async fn internal_ingest_collab_events(
                 {
                     tracing::warn!(delegation_id=%saved.id,"Auto-accepted delegation is awaiting local assignment");
                 }
+                super::delegation_chat::notify(&state, &saved, &item.hub_event_id).await;
 
                 let _ = ev_repo
                     .append(&NewEvent {
@@ -1677,6 +1697,8 @@ pub async fn internal_ingest_collab_events(
                         .await?
                     {
                         HubDelegationSyncOutcome::Updated(updated) => {
+                            super::delegation_chat::notify(&state, &updated, &item.hub_event_id)
+                                .await;
                             updated_delegations.push(hub_del_id.clone());
                             let _ = ev_repo
                                 .append(&NewEvent {

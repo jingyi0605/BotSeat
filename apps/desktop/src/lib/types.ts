@@ -2096,6 +2096,7 @@ export interface StagedAttachmentRef {
 }
 
 export interface DurableSendEntry {
+  delegationRecipientId?: string;
   nonce: string;
   channelId: string;
   content: string;

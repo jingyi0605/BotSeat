@@ -3009,9 +3009,11 @@
   }
 
   /* ==========================================================================
-   * Composer Inline @ Mention / Skill Popover
+   * Composer mentions and enterprise colleague picker
    * ======================================================================== */
   .bs-mention-popover {
+    display: flex;
+    flex-direction: column;
     position: absolute;
     left: 0;
     bottom: calc(100% + 8px);
@@ -3022,6 +3024,228 @@
     border-radius: 12px;
     animation: bs-pop-in var(--duration-normal) var(--ease-spring);
     --pop-from: translateY(4px);
+  }
+
+  .bs-colleague-picker {
+    max-height: min(328px, 55dvh);
+    background: var(--bg-surface-card);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-overlay);
+  }
+
+  .bs-composer-textarea.bs-inline-composer {
+    position: relative;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    -webkit-user-select: text;
+    user-select: text;
+    cursor: text;
+  }
+
+  .bs-inline-composer:has(> br:only-child)::before {
+    position: absolute;
+    color: var(--text-tertiary);
+    content: attr(data-placeholder);
+    pointer-events: none;
+  }
+
+  /* WebKit needs an invisible position for the caret after a noneditable node. */
+  .bs-inline-composer img.ProseMirror-separator {
+    display: inline;
+    margin: 0;
+    width: 0;
+    height: 1px;
+    border: 0;
+  }
+
+  .bs-inline-composer .bs-inline-tag {
+    display: inline-flex;
+    max-width: calc(100% - 6px);
+    vertical-align: middle;
+    margin: 1px 3px;
+    line-height: 1;
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .bs-inline-composer .bs-colleague-tag {
+    padding-block: 1px;
+    font-size: 13px;
+  }
+
+  .bs-inline-composer .bs-inline-task {
+    padding-left: 8px;
+    color: var(--text-primary);
+    background: var(--bg-surface-card);
+    border-color: var(--border-subtle);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .bs-inline-task > svg {
+    color: var(--status-info-fg);
+  }
+
+  .bs-colleague-avatar {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 21px;
+    height: 21px;
+    border-radius: 50%;
+    color: var(--avatar-fg);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    box-shadow: var(--avatar-rim);
+  }
+
+  .bs-colleague-tag,
+  .bs-settings-select.bs-colleague-select {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 3px 10px 3px 4px;
+    border: 1px solid color-mix(in srgb, var(--status-info-dot) 16%, var(--border-hairline));
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--status-info-bg) 62%, var(--bg-surface-card));
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 18px;
+    white-space: nowrap;
+  }
+
+  .bs-colleague-position {
+    flex-shrink: 3;
+    border-left: 1px solid var(--border-subtle);
+    padding-left: 6px;
+    color: var(--text-secondary);
+  }
+
+  .bs-colleague-remove {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    margin-right: -6px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .bs-colleague-remove:hover,
+  .bs-colleague-remove:focus-visible {
+    color: var(--text-primary);
+    background: var(--bg-surface-active);
+  }
+
+  .bs-colleague-remove:focus-visible {
+    outline: 2px solid var(--accent);
+  }
+
+  .bs-delegation-record {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: fit-content;
+    min-width: 0;
+    max-width: min(100%, 28rem);
+    margin-block: 2px;
+    padding: 10px 12px 8px;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    background: var(--bg-surface-card);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .bs-delegation-copy {
+    position: relative;
+    display: block;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .bs-delegation-copy::after {
+    content: attr(data-copy) " ";
+    visibility: hidden;
+  }
+
+  .bs-delegation-copy textarea {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    resize: none;
+    border: 0;
+    border-radius: 4px;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    letter-spacing: inherit;
+    white-space: inherit;
+    overflow-wrap: inherit;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .bs-delegation-copy textarea:enabled:hover {
+    background: var(--bg-surface-subtle);
+  }
+
+  .bs-delegation-copy textarea:focus {
+    outline: 1px solid var(--accent);
+    outline-offset: 2px;
+    background: var(--bg-surface-card);
+  }
+
+  .bs-delegation-record .bs-colleague-tag {
+    gap: 5px;
+    padding: 2px 8px 2px 3px;
+  }
+
+  .bs-delegation-record .bs-colleague-avatar {
+    width: 18px;
+    height: 18px;
+  }
+
+  .bs-delegation-scope {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 3px 10px;
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--text-secondary);
+  }
+
+  .bs-delegation-scope > span:not(.bs-badge) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+  }
+
+  .bs-delegation-scope svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
+  }
+
+  .bs-mention-results {
+    position: relative;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   /* ==========================================================================

@@ -1070,6 +1070,15 @@ impl WorkerRuntime {
                 error = %err,
                 "Periodic enterprise policy directive poll failed"
             );
+        } else if self
+            .enterprise_policy
+            .as_ref()
+            .is_some_and(|p| p.is_background_consumption_allowed(true))
+            && let Err(err) =
+                crate::enterprise::report_instance_presence(&self.pool, &sync_cfg).await
+        {
+            // Presence is advisory. Older Hubs may not expose the endpoint yet.
+            tracing::debug!(error = %err, "Skipping instance presence update");
         }
         Ok(())
     }

@@ -21,6 +21,7 @@ export interface DelegationsPanelProps {
   composeFor: string | null;
   onComposeHandled: () => void;
   onChanged: () => void;
+  onChat?: (prompt: string) => void;
 }
 
 const FINISHED = new Set(["verified_accepted", "rejected", "cancelled", "revoked_aborted"]);
@@ -44,6 +45,7 @@ export function DelegationsPanel({
   composeFor,
   onComposeHandled,
   onChanged,
+  onChat,
 }: DelegationsPanelProps) {
   const [direction, setDirection] = useState<DelegationDirection>("inbound");
   const [composeOpen, setComposeOpen] = useState(false);
@@ -87,17 +89,20 @@ export function DelegationsPanel({
         loading={list.loading}
         onRefresh={list.reload}
         t={t}
-        actions={
+        actions={<div className="flex flex-wrap gap-2">
+          {onChat && <Button size="sm" variant="primary" disabled={paused} onClick={() => onChat(t("chatPrompt"))}>
+            {t("chatDelegate")}
+          </Button>}
           <Button
             size="sm"
-            variant="primary"
+            variant={onChat ? "secondary" : "primary"}
             disabled={paused}
             leftIcon={<Plus className="size-3.5" />}
             onClick={() => setComposeOpen(true)}
           >
             {t("newDelegation")}
           </Button>
-        }
+        </div>}
       />
       <SegmentedControl
         ariaLabel={t("navDelegations")}
@@ -128,6 +133,7 @@ export function DelegationsPanel({
                 <DelegationCard
                   key={d.id}
                   delegation={d}
+                  onChat={onChat}
                   client={client}
                   t={t}
                   locale={locale}
