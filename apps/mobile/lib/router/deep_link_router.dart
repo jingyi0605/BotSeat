@@ -75,7 +75,9 @@ abstract final class DeepLinkRouter {
 
     switch (kind) {
       case 'enterprise':
-        if (rest.isEmpty || rest[0].toLowerCase() != 'join') return null;
+        if (rest.isEmpty) return null;
+        final action = rest[0].toLowerCase();
+        if (action != 'join' && action != 'open') return null;
         final rawHub = uri.queryParameters['hub'];
         String? validatedHub;
         if (rawHub != null && rawHub.trim().isNotEmpty) {
@@ -89,7 +91,7 @@ abstract final class DeepLinkRouter {
           validatedInvite = rawInvite;
         }
         return DeepLinkResolution(
-          routeName: AppRoutes.login,
+          routeName: action == 'open' ? AppRoutes.directory : AppRoutes.login,
           enterpriseHubUrl: validatedHub,
           enterpriseInviteCode: validatedInvite,
         );

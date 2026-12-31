@@ -1,12 +1,17 @@
 package com.botseat.android
 
+import android.app.ActivityManager
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -337,6 +342,69 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            BRANDING_ICON_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "updateTaskAppearance" -> {
+                    val label = call.argument<String>("label").orEmpty().ifBlank { "BotSeat" }
+                    val iconBytes = call.argument<ByteArray>("iconBytes")
+                    runCatching {
+                        val bmp = iconBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                        @Suppress("DEPRECATION")
+                        setTaskDescription(ActivityManager.TaskDescription(label, bmp))
+                        true
+                    }.onSuccess { result.success(it) }
+                        .onFailure { result.success(false) }
+                }
+                "resetTaskAppearance" -> {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        setTaskDescription(ActivityManager.TaskDescription(null, null))
+                        true
+                    }.onSuccess { result.success(it) }
+                        .onFailure { result.success(false) }
+                }
+                "pinEnterpriseShortcut" -> {
+                    val shortcutId = call.argument<String>("shortcutId").orEmpty().ifBlank { "enterprise_space" }
+                    val shortLabel = call.argument<String>("shortLabel").orEmpty().ifBlank { "BotSeat" }
+                    val longLabel = call.argument<String>("longLabel").orEmpty().ifBlank { shortLabel }
+                    val deepLinkUrl = call.argument<String>("deepLinkUrl").orEmpty().trim()
+                    val iconBytes = call.argument<ByteArray>("iconBytes")
+                    if (!deepLinkUrl.startsWith("botseat://", ignoreCase = true)) {
+                        result.success(false)
+                    } else if (!ShortcutManagerCompat.isRequestPinShortcutSupported(applicationContext)) {
+                        result.success(false)
+                    } else {
+                        ioExecutor.execute {
+                            val bmp = iconBytes?.let {
+                                runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull()
+                            }
+                            mainHandler.post {
+                                val ok = runCatching {
+                                    val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLinkUrl)).apply {
+                                        setPackage(applicationContext.packageName)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                    }
+                                    val builder = ShortcutInfoCompat.Builder(applicationContext, shortcutId)
+                                        .setShortLabel(shortLabel)
+                                        .setLongLabel(longLabel)
+                                        .setIntent(launchIntent)
+                                    if (bmp != null) {
+                                        builder.setIcon(IconCompat.createWithBitmap(bmp))
+                                    }
+                                    ShortcutManagerCompat.requestPinShortcut(applicationContext, builder.build(), null)
+                                }.getOrDefault(false)
+                                result.success(ok)
+                            }
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             PLATFORM_SECURITY_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -399,6 +467,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         const val PLATFORM_SECURITY_CHANNEL = "com.botseat.mobile/platform_security"
         const val PUSH_AND_SHARE_CHANNEL = "com.botseat.mobile/push_and_share"
+        const val BRANDING_ICON_CHANNEL = "com.botseat.mobile/branding_icon"
         const val PUSH_PREFS = PushTokenStore.PREFS_NAME
         private const val MAX_SHARED_FILE_BYTES = 100L * 1024L * 1024L
     }

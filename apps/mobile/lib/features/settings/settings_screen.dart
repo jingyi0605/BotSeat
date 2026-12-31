@@ -9,6 +9,7 @@ import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_router.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 
 /// Settings root (`/settings`, mockup 02-settings.html).
@@ -353,6 +354,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
             message: s.tr('不会回退到个人服务器；恢复连接后自动继续。', 'No fallback to your personal server; resumes after reconnecting.'),
           ),
         if (_query.text.trim().isEmpty) AccountSpaceCard(controller: controller),
+        if (enterprise && controller.enterpriseBranding != null)
+          _group(
+            s.tr('企业品牌与程序图标', 'Enterprise Branding & App Icon'),
+            <(String, Widget)>[
+              if (controller.enterpriseBranding!.enableRuntimeAppIcon)
+                (
+                  s.tr('添加企业桌面图标', 'Add Enterprise Home Screen Icon'),
+                  GroupedRow(
+                    key: const ValueKey<String>('settings-enterprise-home-icon'),
+                    icon: BotSeatIcons.image,
+                    title: defaultTargetPlatform == TargetPlatform.iOS
+                        ? s.tr('安装企业桌面图标（描述文件）', 'Install Enterprise Home Icon')
+                        : s.tr('添加企业桌面图标', 'Pin Enterprise Home Icon'),
+                    subtitle: defaultTargetPlatform == TargetPlatform.iOS
+                        ? s.tr(
+                            '通过企业描述文件在主屏幕添加企业专属图标入口',
+                            'Adds an enterprise-branded Home Screen shortcut via Safari profile',
+                          )
+                        : s.tr(
+                            '使用企业自定义图标在桌面创建直达企业空间的快捷入口',
+                            'Creates a Home Screen shortcut using the enterprise custom icon',
+                          ),
+                    trailing: Icon(BotSeatIcons.chevronRight, size: 18, color: p.muted),
+                    onTap: () {
+                      final b = controller.enterpriseBranding!;
+                      final label = b.shortName.isNotEmpty
+                          ? b.shortName
+                          : (b.brandName.isNotEmpty ? b.brandName : controller.effectiveBrandName);
+                      if (defaultTargetPlatform == TargetPlatform.iOS) {
+                        final clipUrl = b.iosWebClipUrl(controller.serverUrl);
+                        if (clipUrl != null) {
+                          PlatformBrandIconChannel.openIosWebClipInstallUrl(clipUrl);
+                        }
+                      } else {
+                        final deepLink =
+                            'botseat://app/v1/enterprise/open?hub=${Uri.encodeComponent(controller.serverUrl)}';
+                        PlatformBrandIconChannel.pinEnterpriseShortcut(
+                          shortcutId: 'enterprise_${controller.activeSpace?.id ?? "default"}',
+                          shortLabel: label,
+                          longLabel: b.brandName.isNotEmpty ? b.brandName : label,
+                          deepLinkUrl: deepLink,
+                          iconBytes: controller.brandAppIconBytes,
+                        );
+                      }
+                    },
+                  ),
+                ),
+              if (controller.enterpriseBranding!.supportContact.isNotEmpty)
+                (
+                  s.tr('企业 IT 支持', 'Enterprise IT Support'),
+                  GroupedRow(
+                    icon: BotSeatIcons.info,
+                    title: s.tr('IT 支持', 'IT Support'),
+                    subtitle: controller.enterpriseBranding!.supportContact,
+                  ),
+                ),
+            ],
+          ),
         _group(s.appearanceAndLanguage, appearanceRows),
         _group(s.tr('偏好', 'Preferences'), preferences),
         _group(
@@ -390,8 +449,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 6),
         Center(
           child: Text(
-            s.tr('BotSeat ${settings.appVersion} · 服务端 ${settings.serverVersion}',
-                'BotSeat ${settings.appVersion} · Server ${settings.serverVersion}'),
+            (controller.enterpriseBranding?.copyrightText.isNotEmpty ?? false)
+                ? '${controller.enterpriseBranding!.copyrightText} · ${settings.appVersion}'
+                : (controller.enterpriseBranding?.hidePoweredBy ?? false)
+                    ? '${controller.effectiveBrandName} ${settings.appVersion}'
+                    : s.tr('BotSeat ${settings.appVersion} · 服务端 ${settings.serverVersion}',
+                        'BotSeat ${settings.appVersion} · Server ${settings.serverVersion}'),
             key: const ValueKey<String>('settings-version'),
             style: theme.typography.caption.copyWith(color: p.faint),
           ),

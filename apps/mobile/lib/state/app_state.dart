@@ -1,16 +1,21 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../design_system/bot_avatar.dart';
+import '../design_system/branding_watermark.dart';
 import '../features/updates/app_update_service.dart';
 import '../features/updates/update_indicator.dart';
 import '../design_system/glass_quality_controller.dart';
 import '../design_system/haptics.dart';
 import '../design_system/theme_tokens.dart';
 import '../l10n/app_strings.dart';
+import 'enterprise_branding.dart';
 import 'models.dart';
 import 'seed_data.dart';
 
+export 'enterprise_branding.dart';
 export 'models.dart';
 export 'seed_data.dart';
 
@@ -189,7 +194,15 @@ class AppController extends ChangeNotifier {
   set reduceGlass(bool value) => glassQuality.reduceTransparencyAndMotion = value;
 
   Brightness resolveBrightness(Brightness platform) {
-    switch (_themePreference) {
+    final branding = enterpriseBranding;
+    final effectivePref = (branding != null && !branding.allowUserThemeOverride)
+        ? switch (branding.defaultAppearance) {
+            'light' => ThemePreference.light,
+            'dark' => ThemePreference.dark,
+            _ => ThemePreference.system,
+          }
+        : _themePreference;
+    switch (effectivePref) {
       case ThemePreference.system:
         return platform;
       case ThemePreference.light:
@@ -197,6 +210,23 @@ class AppController extends ChangeNotifier {
       case ThemePreference.dark:
         return Brightness.dark;
     }
+  }
+
+  AccentColor get effectiveAccent {
+    final branding = enterpriseBranding;
+    if (branding != null && !branding.allowUserThemeOverride) {
+      switch (branding.accentColor) {
+        case 'blue':
+          return AccentColor.blue;
+        case 'purple':
+          return AccentColor.purple;
+        case 'green':
+          return AccentColor.green;
+        case 'black':
+          return AccentColor.black;
+      }
+    }
+    return _accent;
   }
 
   // ---------------------------------------------------------------------------
@@ -240,8 +270,76 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  EnterpriseBrandingProfile? _enterpriseBranding;
+  Uint8List? _brandAppIconBytes;
+
+  EnterpriseBrandingProfile? get enterpriseBranding =>
+      isEnterprise && (_enterpriseBranding?.enabled ?? false) ? _enterpriseBranding : null;
+
+  Uint8List? get brandAppIconBytes => isEnterprise ? _brandAppIconBytes : null;
+
+  Color? get activeBrandingCustomAccent => enterpriseBranding?.parseCustomAccentColor();
+
+  String get effectiveBrandName {
+    final b = enterpriseBranding;
+    if (b != null && b.brandName.isNotEmpty) return b.brandName;
+    if (isEnterprise) {
+      final ent = activeSpace?.enterpriseName?.trim();
+      if (ent != null && ent.isNotEmpty) return ent;
+    }
+    return 'BotSeat';
+  }
+
+  /// Applies enterprise branding exclusively for Enterprise Spaces as a non-destructive
+  /// overlay (never mutates personal `_themePreference` or `_accent`) and updates native
+  /// runtime task appearance when enabled (Spec 018).
+  void applyEnterpriseBranding(EnterpriseBrandingProfile? profile, {String? serverUrl}) {
+    if (!isEnterprise || profile == null || !profile.enabled) {
+      clearEnterpriseBranding();
+      return;
+    }
+    _enterpriseBranding = profile;
+    notifyListeners();
+
+    final baseUrl = (serverUrl ?? _serverUrl).trim();
+    final iconUrl = profile.resolveAssetUrl(baseUrl, 'appIconLight', fallbackSlot: 'appIconDark');
+    unawaited(_syncBrandIconAndTaskChrome(profile, iconUrl));
+  }
+
+  Future<void> _syncBrandIconAndTaskChrome(
+    EnterpriseBrandingProfile profile,
+    String? iconUrl,
+  ) async {
+    Uint8List? iconBytes;
+    if (iconUrl != null) {
+      iconBytes = await EnterpriseBrandingAssetLoader.fetch(iconUrl);
+    }
+    if (_enterpriseBranding?.revision != profile.revision || !isEnterprise) return;
+    if (iconBytes != null) {
+      _brandAppIconBytes = iconBytes;
+      notifyListeners();
+    }
+    if (profile.enableRuntimeAppIcon) {
+      final label = profile.shortName.isNotEmpty
+          ? profile.shortName
+          : (profile.brandName.isNotEmpty ? profile.brandName : effectiveBrandName);
+      unawaited(PlatformBrandIconChannel.updateTaskAppearance(label: label, iconBytes: iconBytes));
+    }
+  }
+
+  void clearEnterpriseBranding({bool notify = true}) {
+    final hadBranding = _enterpriseBranding != null || _brandAppIconBytes != null;
+    _enterpriseBranding = null;
+    _brandAppIconBytes = null;
+    if (hadBranding) {
+      unawaited(PlatformBrandIconChannel.resetTaskAppearance());
+      if (notify) notifyListeners();
+    }
+  }
+
   void signOut() {
     _user = null;
+    clearEnterpriseBranding(notify: false);
     resetParallelTasksAndSideChats(notify: false);
     notifyListeners();
   }
@@ -272,6 +370,8 @@ class AppController extends ChangeNotifier {
     _activeSpaceId = target.id;
     _serverUrl = target.serverUrl;
     _enterpriseFailClosed = false;
+    // Always clear previous enterprise branding on any space change (prevents personal & cross-enterprise leaks)
+    clearEnterpriseBranding(notify: false);
     resetParallelTasksAndSideChats(notify: false);
     notifyListeners();
   }
@@ -926,8 +1026,30 @@ class _AppDesignHostState extends State<AppDesignHost> {
         );
         final theme = BotSeatThemeData(
           brightness: resolvedBrightness,
-          accentColor: controller.accent,
+          accentColor: controller.effectiveAccent,
+          customAccentColor: controller.activeBrandingCustomAccent,
         );
+        final branding = controller.enterpriseBranding;
+        final watermarkText = (branding != null && branding.watermarkEnabled)
+            ? branding.formatWatermarkText(
+                displayName: controller.user?.displayName,
+                email: controller.user?.username,
+                enterpriseName: controller.activeSpace?.enterpriseName,
+              )
+            : '';
+        final Widget content = watermarkText.isNotEmpty
+            ? Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  widget.child,
+                  BrandingWatermarkOverlay(
+                    text: watermarkText,
+                    opacity: branding!.watermarkOpacity,
+                    angleDegrees: branding.watermarkAngle,
+                  ),
+                ],
+              )
+            : widget.child;
         return GlassQualityScope(
           controller: controller.glassQuality,
           child: BotAvatarImageScope(
@@ -935,7 +1057,7 @@ class _AppDesignHostState extends State<AppDesignHost> {
             resolve: controller.avatarBytesFor,
             child: BotSeatTheme(
               data: theme,
-              child: ColoredBox(color: theme.palette.background, child: widget.child),
+              child: ColoredBox(color: theme.palette.background, child: content),
             ),
           ),
         );

@@ -49,7 +49,7 @@ impl MobileHttpClient {
     pub fn build_url(server_url: &str, api_path: &str) -> String {
         let base = server_url.trim().trim_end_matches('/');
         let path = api_path.trim_start_matches('/');
-        if path.starts_with("api/v0/") {
+        if path.starts_with("api/v0/") || path.starts_with("api/v1/") {
             format!("{base}/{path}")
         } else if let Some(rest) = path.strip_prefix("api/") {
             format!("{base}/api/v0/{rest}")

@@ -344,6 +344,11 @@ class LiveBackendService extends ChangeNotifier {
       controller.switchSpace(active.spacePartitionKey);
       await _activateDraftScope(active.spacePartitionKey);
       await appearance.restore();
+      if (active.spaceKind == ffi_types.MobileSpaceKind.enterprise) {
+        unawaited(refreshEnterpriseBranding(active.serverUrl));
+      } else {
+        controller.clearEnterpriseBranding();
+      }
       unawaited(_hydrateAndStream());
       return true;
     } catch (err) {
@@ -357,6 +362,22 @@ class LiveBackendService extends ChangeNotifier {
   Future<void> _hydrateAndStream() async {
     await syncActiveSpace();
     await startLiveStreams();
+  }
+
+  /// Fetches public enterprise branding from Hub (`/api/v0/auth/config`) and applies it
+  /// to the active Enterprise Space (Spec 018). Fails silently so login/chat is never blocked.
+  Future<void> refreshEnterpriseBranding(String serverUrl) async {
+    try {
+      final raw = await ffi.probeServer(
+        serverUrl: serverUrl.trim(),
+        spaceKind: ffi_types.MobileSpaceKind.enterprise,
+      );
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final branding = EnterpriseBrandingProfile.tryParse(map['branding']);
+      controller.applyEnterpriseBranding(branding, serverUrl: serverUrl);
+    } catch (_) {
+      // Offline or legacy Hub: keep existing cached branding or defaults cleanly.
+    }
   }
 
   /// Called immediately after `POST /api/v0/auth/login` succeeds via Rust Core.
@@ -375,6 +396,11 @@ class LiveBackendService extends ChangeNotifier {
     );
     await _activateDraftScope(session.spacePartitionKey);
     await appearance.restore();
+    if (session.spaceKind == ffi_types.MobileSpaceKind.enterprise) {
+      unawaited(refreshEnterpriseBranding(session.serverUrl));
+    } else {
+      controller.clearEnterpriseBranding();
+    }
     await syncActiveSpace();
     await startLiveStreams();
   }
@@ -2819,6 +2845,11 @@ class LiveBackendService extends ChangeNotifier {
       controller.switchSpace(session.spacePartitionKey);
       await _activateDraftScope(session.spacePartitionKey);
       await appearance.restore();
+      if (session.spaceKind == ffi_types.MobileSpaceKind.enterprise) {
+        unawaited(refreshEnterpriseBranding(session.serverUrl));
+      } else {
+        controller.clearEnterpriseBranding();
+      }
       if (session.hasToken) {
         controller.setConnectionMode(ConnectionMode.liveBackend);
         await syncActiveSpace();
@@ -5555,10 +5586,14 @@ class FfiSignInDelegate implements SignInDelegate {
         spaceKind: enterprise ? ffi_types.MobileSpaceKind.enterprise : ffi_types.MobileSpaceKind.personal,
       );
       final map = jsonDecode(raw) as Map<String, dynamic>;
+      final spaceObj = map['space'] is Map ? map['space'] as Map : null;
+      final enterpriseName = (map['enterpriseName'] ?? spaceObj?['enterpriseName'])?.toString();
+      final branding = enterprise ? EnterpriseBrandingProfile.tryParse(map['branding']) : null;
       return ServerProbeResult(
         ok: true,
         serverVersion: (map['version'] ?? map['serverVersion'] ?? 'live').toString(),
-        enterpriseName: map['enterpriseName']?.toString(),
+        enterpriseName: enterpriseName,
+        branding: branding,
       );
     } catch (err) {
       return ServerProbeResult(ok: false, error: formatMobileError(err));
