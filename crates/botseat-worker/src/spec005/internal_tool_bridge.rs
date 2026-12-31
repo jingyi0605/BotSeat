@@ -605,11 +605,22 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
             contract_tool("InstallEnterpriseSkill", "enterprise", false, false),
             contract_tool("InvokeEnterpriseTemplate", "enterprise", false, false),
         ];
+        if is_primary && ctx.is_primary_bot && ctx.is_enterprise && !ctx.is_subagent {
+            ent_tools.extend([
+                contract_tool("ListProjectSeats", "enterprise", false, true),
+                contract_tool("ReadProjectMessage", "enterprise", false, true),
+                contract_tool("SendProjectMessage", "enterprise", false, true),
+                contract_tool("AssignProjectTask", "enterprise", false, true),
+                contract_tool("ReportProjectProgress", "enterprise", false, true),
+                contract_tool("SubmitProjectDeliverable", "enterprise", false, true),
+                contract_tool("ReviewProjectDeliverable", "enterprise", false, true),
+            ]);
+        }
         ent_tools.sort_by(|a, b| a.name.cmp(&b.name));
         lazy_categories.push(InternalToolCategory {
             id: "enterprise",
             description:
-                "Enterprise Hub-governed role templates, workflow templates, and enterprise skills."
+                "Enterprise templates, skills and owner-authorized primary bot project collaboration."
                     .to_owned(),
             tools: ent_tools,
         });
@@ -900,6 +911,9 @@ pub fn render_platform_tool_guidance_with_caps(
     if !is_auto {
         let mut cap_lines = vec!["<platform_capabilities>".to_owned()];
         if ctx.is_primary_bot {
+            if ctx.is_enterprise {
+                cap_lines.push("For a cross-owner project requested by your owner, use the enterprise namespace. Ask for the project ID shown in Project collaboration, then use ListProjectSeats to check mutual approval. AssignProjectTask accepts low-risk summary work only. Never use same-owner SendToAgent for cross-instance work. Stop if approval is absent, expired or revoked.".to_owned());
+            }
             cap_lines.push("- Primary Bot rules: you can create companion bots (`CreateAgent`) and query real workspace token usage (`GetTokenUsage`) via `CallTool(\"builtin\", ...)`. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool. Always use `<active_bots_data>` or `ListAgents` as the sole source of truth for active bots.".to_owned());
         } else {
             cap_lines.push("- Bot rules: only the owner's primary bot can create new bots or query workspace token usage; deleting a bot is strictly a manual action by the owner in the UI. Always use `<active_bots_data>` or `ListAgents` as the sole source of truth for active bots.".to_owned());
@@ -1879,6 +1893,33 @@ mod tests {
                 .iter()
                 .all(|t| !botseat_core::library::is_forbidden_bot_delete_tool_name(&t.name))
         );
+    }
+
+    #[test]
+    fn cross_instance_tools_require_an_enterprise_primary() {
+        let mut ctx = sample_dm_ctx();
+        for (enterprise, primary, subagent, expected) in [
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            ctx.is_enterprise = enterprise;
+            ctx.is_primary_bot = primary;
+            ctx.is_subagent = subagent;
+            let tools = build_internal_tool_descriptors(&ctx);
+            for name in [
+                "ListProjectSeats",
+                "ReadProjectMessage",
+                "SendProjectMessage",
+                "AssignProjectTask",
+                "ReportProjectProgress",
+                "SubmitProjectDeliverable",
+                "ReviewProjectDeliverable",
+            ] {
+                assert_eq!(tools.iter().any(|t| t.name == name), expected, "{name}");
+            }
+        }
     }
 
     #[test]
