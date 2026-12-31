@@ -67,6 +67,7 @@ pub const BASE_PARENT_ONLY_TOOLS: &[&str] = &[
     "SetMcpInstructions",
     "SearchPlugins",
     "GetPlugin",
+    "GetPluginStats",
     "GetMcpServerStatus",
     "DraftExternalMessage",
     "FindIMessageChats",

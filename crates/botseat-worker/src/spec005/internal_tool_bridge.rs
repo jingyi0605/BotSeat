@@ -527,8 +527,7 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
 
     // Plugin & MCP management (unified under `builtin` namespace)
     push_builtin("DraftExternalMessage");
-    push_builtin("SearchPlugins");
-    push_builtin("GetPlugin");
+    push_builtin("GetPluginStats");
     push_builtin("GetMcpServerStatus");
     push_builtin("InstallPlugin");
     push_builtin("UninstallPlugin");
@@ -539,6 +538,17 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
     push_builtin("RemoveMcpAccount");
     push_builtin("SetMcpInstructions");
     push_builtin("RestartMcpServers");
+
+    // SearchPlugins and GetPlugin return third-party online directory metadata (GitHub/ModelScope/MCP Registry)
+    // and MUST be fenced with `untrusted_output: true`.
+    for untrusted_plugin_tool in ["SearchPlugins", "GetPlugin"] {
+        if !builtin_tools
+            .iter()
+            .any(|t| t.name == untrusted_plugin_tool)
+        {
+            builtin_tools.push(contract_tool(untrusted_plugin_tool, "builtin", false, true));
+        }
+    }
 
     if has_messages {
         for untrusted_name in [

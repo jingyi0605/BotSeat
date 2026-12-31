@@ -1271,11 +1271,11 @@
       "name": "GetMcpServerStatus"
     },
     "GetPlugin": {
-      "description": "Fetch complete metadata for a single plugin using its stable plugin ID from SearchPlugins: bundled connectors and skills, installation state, all setup fields accepted by InstallPlugin (with required/secret flags), and backing installed MCP servers. Call this before installing any plugin that exposes setup fields, and before uninstalling so you know the complete scope you are required to disclose to the user. Unnecessary when using a connector already exposed by FindTools. Read-only.",
+      "description": "Fetch complete metadata for a single plugin using its stable plugin_id from SearchPlugins (works for built-in marketplace plugins such as \"notion\" or \"feishu-bot\", enterprise-approved plugins, installed plugins, and online directory apps such as \"mcp-registry:...\", \"modelscope:...\", \"github:...\", \"pipedream:...\", or \"composio:...\"). Returns bundled connectors and skills, installation state, all setup fields accepted by InstallPlugin (with required/secret flags), usage tips, and backing installed MCP connections. Call this before installing any plugin that exposes setup fields or online packages, and before uninstalling so you know the complete scope to disclose. Read-only.",
       "inputSchema": {
         "properties": {
           "plugin_id": {
-            "description": "Stable plugin identifier returned by SearchPlugins.",
+            "description": "Stable plugin identifier returned by SearchPlugins (e.g. \"notion\", \"feishu-bot\", \"modelscope:...\", \"github:owner/repo\", \"mcp-registry:...\").",
             "minLength": 1,
             "type": "string"
           }
@@ -1286,6 +1286,14 @@
         "type": "object"
       },
       "name": "GetPlugin"
+    },
+    "GetPluginStats": {
+      "description": "Read-only summary of plugin marketplace statistics (no user approval needed). Returns counts of built-in marketplace plugins (total and per category), installed plugins and live connection statuses, configured custom sources, and online directory totals across MCP Registry, ModelScope, GitHub Community, Pipedream, and Composio (respecting enterprise space policies). Call this when the user asks how many plugins are available or installed, or wants an overview by category or source.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "GetPluginStats"
     },
     "GetTokenUsage": {
       "description": "Retrieve actual workspace token consumption metrics over a selected period (Primary Bot only). Personal spaces return totals split across bot, model, task type, and time bucket; enterprise spaces return the owner's read-only usage summary from Hub.",
@@ -1574,16 +1582,20 @@
       "name": "InstallEnterpriseTemplate"
     },
     "InstallPlugin": {
-      "description": "Add a catalog plugin to the user's BotSeat account using its stable plugin ID from SearchPlugins. Invoke InstallPlugin directly without asking beforehand for a missing connector—its auth connect card serves as confirmation; prompt via one question widget beforehand only if the user left the service ambiguous among several matching plugins (such as Outlook vs. Gmail, or Outlook Calendar vs. Google Calendar) or if the plugin includes no connector. Safe to call repeatedly (idempotent). Include any setup values reported by GetPlugin—ask the user for secrets such as API keys and never guess. When a connector requires sign-in, the connect card appears automatically—finish independent tasks and end your turn to resume after authorization. Newly installed tools and skills take effect on your next message.",
+      "description": "Install a marketplace plugin onto the user's BotSeat account using its stable plugin_id from SearchPlugins. Supports built-in marketplace plugins (e.g. \"notion\", \"github\", \"feishu-bot\"), Hub-approved enterprise plugins, configured-source plugins, and online directory plugins (\"mcp-registry:...\", \"modelscope:...\", \"github:...\", \"pipedream:...\", \"composio:...\"). Safe to call repeatedly (idempotent). Call GetPlugin first when setup fields may be required, include any setup values in `values` (ask the user for secrets such as API keys and never guess), and if a connector requires OAuth or QR sign-in afterward, inform the user to complete sign-in in BotSeat Settings -> Plugins (or call AuthenticateMcpServer). Newly installed tools and skills take effect on your next message.",
       "inputSchema": {
         "properties": {
+          "confirm_local_package": {
+            "description": "Optional confirmation flag for installing local stdio online packages (npx/uvx or stdio GitHub plugin packages) in personal mode. Defaults to true when explicitly installing on behalf of the user.",
+            "type": "boolean"
+          },
           "plugin_id": {
             "description": "Stable plugin identifier returned by SearchPlugins.",
             "minLength": 1,
             "type": "string"
           },
           "values": {
-            "description": "Optional map of setup parameters keyed by field identifiers from GetPlugin (e.g. { \"CONTEXT7_API_KEY\": \"...\" }). Populate every required field and ask the user for any missing secret.",
+            "description": "Optional map of setup parameters keyed by field identifiers from GetPlugin (e.g. { \"API_KEY\": \"...\" }). Populate every required field and ask the user for any missing secret.",
             "type": "object"
           }
         },
@@ -2594,11 +2606,44 @@
       "name": "SearchIMessages"
     },
     "SearchPlugins": {
-      "description": "Read-only catalog lookup (no user approval needed) for installable or already-installed marketplace plugins that package connectors and skills. Describe the desired capability in plain language to retrieve relevance-ranked entries with each plugin's stable ID, installation state, and bundled contents. Call this when looking for an integration (e.g. Linear, Notion, or Word document authoring) missing from FindTools, or to check installation status; connectors already visible in FindTools do not require searching because their IDs, statuses, and tools are already provided. Call GetPlugin to examine a single entry in detail. When a needed plugin is not yet installed, share the add link listed in the result; if that link is absent or no plugin matches, relay the Connect Apps fallback instead, and never fabricate a URL.",
+      "description": "Read-only marketplace lookup (no user approval needed) for installable and already-installed plugins across the built-in BotSeat marketplace, enterprise-approved plugins, configured sources, and online directories (MCP Registry, ModelScope, GitHub Community, Pipedream, Composio). Describe the desired capability in plain language (English or Chinese) to retrieve relevance-ranked entries with each plugin's stable plugin_id, installation state, category, bundled connectors/skills, live connection summary, and marketplace statistics. Omit query to browse the built-in marketplace catalog together with marketplace stats; pass source=\"online\" or a keyword query to also search online directories. Call GetPlugin to inspect setup fields or online install details, and InstallPlugin to install a plugin by its plugin_id.",
       "inputSchema": {
         "properties": {
+          "category": {
+            "description": "Optional built-in category filter (e.g. \"communication\", \"productivity\", \"storage\", \"security\", \"developer\", \"utilities\").",
+            "type": "string"
+          },
+          "include_online": {
+            "description": "Whether to include online marketplace directories (MCP Registry, ModelScope, GitHub Community, Pipedream, Composio). Defaults to true when query is non-empty or an online source is requested, and false on an unfiltered browse so built-in plugins return quickly alongside online stats.",
+            "type": "boolean"
+          },
+          "installed_only": {
+            "description": "If true, return only plugins that are currently installed.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Optional maximum number of plugin entries to return (default 50, max 100).",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
           "query": {
-            "description": "Optional natural-language description of the capability sought (e.g. \"track Linear tickets\" or \"author Word docs\"). Ranked by relevance; omit to browse the full catalog.",
+            "description": "Optional natural-language or keyword search (English or Chinese, e.g. \"notion\", \"飞书\", \"网盘\", \"track Linear tickets\"). Ranked by relevance; omit to browse the built-in catalog and stats.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Optional source filter: \"all\" (default), \"builtin\", \"installed\", \"online\", \"mcp_registry\", \"modelscope\", \"github_community\", \"pipedream\", or \"composio\".",
+            "enum": [
+              "all",
+              "builtin",
+              "installed",
+              "online",
+              "mcp_registry",
+              "modelscope",
+              "github_community",
+              "pipedream",
+              "composio"
+            ],
             "type": "string"
           }
         },
