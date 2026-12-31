@@ -6,16 +6,38 @@
 # 4. Refresh `/usr/share/botseat/apt-baseline` and `/usr/share/botseat/apt-sources-baseline`
 # 5. Refresh `/usr/lib/botseat/build-id`
 
-ARG BASE_IMAGE=ghcr.io/botseat/botseat-computer:0.1.0
+ARG BASE_IMAGE=ghcr.io/jingyi0605/botseat-computer:latest
 FROM ${BASE_IMAGE}
 
-ARG CUSTOM_BUILD_ID=custom-botseat-computer-0.1.0
+ARG CUSTOM_BUILD_ID=
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ripgrep jq && \
-    rm -rf /var/lib/apt/lists/* && \
+# Optional corporate air-gapped customization (bake CA outside /usr/local since /usr/local is a runtime volume):
+# COPY corp-root-ca.crt /usr/share/ca-certificates/corp/corp-root-ca.crt
+# RUN printf 'corp/corp-root-ca.crt\n' >> /etc/ca-certificates.conf && \
+#     update-ca-certificates && \
+#     sed -i 's|http://deb.debian.org/debian|https://mirrors.corp.local/debian|g' /etc/apt/sources.list.d/debian.sources
+
+# Disable persistence hooks during `docker build` so base packages aren't recorded into /usr/local.
+RUN apt-get -o Dir::Cache::Archives=/var/cache/apt/archives \
+            -o Dir::State::Lists=/var/lib/apt/lists \
+            -o DPkg::Pre-Invoke::= \
+            -o DPkg::Post-Invoke::= \
+            -o APT::Update::Post-Invoke::= \
+            update && \
+    apt-get -o Dir::Cache::Archives=/var/cache/apt/archives \
+            -o Dir::State::Lists=/var/lib/apt/lists \
+            -o DPkg::Pre-Invoke::= \
+            -o DPkg::Post-Invoke::= \
+            install -y --no-install-recommends ripgrep jq && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /usr/local/var/lib/botseat && \
     dpkg-query -W -f='${Package}\n' | sort -u > /usr/share/botseat/apt-baseline && \
-    find /etc/apt/sources.list /etc/apt/sources.list.d -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline && \
-    printf '%s\n' "${CUSTOM_BUILD_ID}" > /usr/lib/botseat/build-id
+    find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg \
+         /etc/apt/trusted.gpg.d /etc/apt/preferences.d /usr/share/keyrings \
+         -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline && \
+    if [ -n "${CUSTOM_BUILD_ID}" ]; then \
+        printf '%s\n' "${CUSTOM_BUILD_ID}" > /usr/lib/botseat/build-id; \
+    else \
+        cat /proc/sys/kernel/random/uuid > /usr/lib/botseat/build-id; \
+    fi
 
 ENTRYPOINT ["/usr/lib/botseat/botseat-box-init"]

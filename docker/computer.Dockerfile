@@ -187,15 +187,15 @@ RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked
         iproute2 \
         iptables \
         procps && \
-    pip install --no-cache-dir --break-system-packages \
+    pip install --no-cache-dir --break-system-packages --target /usr/lib/botseat/python \
         python-pptx python-docx xlsxwriter pillow pandas && \
+    printf '%s\n' 'import sys; sys.path.insert(min([i for i, d in enumerate(sys.path) if d.startswith("/usr/local/lib/python") or d == sys.modules["site"].USER_SITE] + [len(sys.path)]), "/usr/lib/botseat/python")' \
+        > /usr/lib/python3/dist-packages/botseat.pth && \
     groupadd -g 1000 box && \
     useradd -m -u 1000 -g 1000 -s /bin/bash box && \
     mkdir -p /usr/lib/botseat /usr/share/botseat /usr/share/botseat-desktop \
              /workspace /workspace/slides \
-             /home/box/.botseat /home/box/sand-data /home/box/box-store \
-             /usr/local/var/lib/botseat/apt/archives/partial \
-             /usr/local/var/lib/botseat/apt/lists/partial && \
+             /home/box/.botseat /home/box/sand-data /home/box/box-store && \
     convert -size 1280x800 'gradient:#35383c-#151719' /tmp/botseat-wallpaper-base.png && \
     convert -size 1280x800 xc:none \
         -fill none \
@@ -206,13 +206,11 @@ RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked
         /tmp/botseat-wallpaper-ribbon.png && \
     composite /tmp/botseat-wallpaper-ribbon.png /tmp/botseat-wallpaper-base.png \
         /usr/share/botseat-desktop/wallpaper.png && \
-    rm -f /tmp/botseat-wallpaper-base.png /tmp/botseat-wallpaper-ribbon.png && \
-    dpkg-query -W -f='${Package}\n' | sort -u > /usr/share/botseat/apt-baseline && \
-    find /etc/apt/sources.list /etc/apt/sources.list.d -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline
+    rm -f /tmp/botseat-wallpaper-base.png /tmp/botseat-wallpaper-ribbon.png
 
 FROM ${COMPUTER_BASE} AS runtime
 
-ARG BOTSEAT_BUILD_ID=botseat-computer-0.1.0
+ARG BOTSEAT_BUILD_ID=
 
 COPY --from=builder /out/botseat-box-init /usr/lib/botseat/botseat-box-init
 COPY --from=builder /out/botseat-computer /usr/lib/botseat/botseat-computer
@@ -220,17 +218,45 @@ COPY --from=builder /out/botseat-installs /usr/lib/botseat/botseat-installs
 COPY docker/desktop /usr/share/botseat-desktop
 COPY docker/fonts/64-botseat-cjk-aliases.conf /etc/fonts/conf.d/64-botseat-cjk-aliases.conf
 COPY docker/botseat-screen-launch /usr/lib/botseat/botseat-screen-launch
-COPY docker/apt-keep-installs.conf /etc/apt/apt.conf.d/99-botseat-keep-installs
-COPY docker/dpkg-keep-installs.cfg /etc/dpkg/dpkg.cfg.d/99-botseat-keep-installs
+COPY docker/apt-keep-installs.conf /etc/apt/apt.conf.d/90botseat-keep-installs
+COPY docker/dpkg-keep-installs.cfg /etc/dpkg/dpkg.cfg.d/botseat-keep-installs
 
-RUN printf '%s\n' "${BOTSEAT_BUILD_ID}" > /usr/lib/botseat/build-id && \
+# Keep image tools ahead of `/usr/local` in PATH across sudo and login shells so bots'
+# installs in `/usr/local` never shadow core system binaries, and preserve corporate
+# proxy / custom CA / package mirror env vars across `sudo`.
+RUN printf '%s\n' \
+        'Defaults secure_path="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"' \
+        'Defaults env_keep += "HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE PIP_CERT NODE_EXTRA_CA_CERTS PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_TRUSTED_HOST UV_DEFAULT_INDEX UV_INDEX_URL NPM_CONFIG_REGISTRY"' \
+        > /etc/sudoers.d/botseat-paths && \
+    chmod 0440 /etc/sudoers.d/botseat-paths && \
+    sed -i \
+        -e 's#PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"#PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"#' \
+        -e 's#PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"#PATH="/usr/bin:/bin:/usr/local/bin:/usr/local/games:/usr/games"#' \
+        /etc/profile && \
+    sed -i -E \
+        -e 's#^(ENV_SUPATH[[:space:]]+PATH=).*#\1/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin#' \
+        -e 's#^(ENV_PATH[[:space:]]+PATH=).*#\1/usr/bin:/bin:/usr/local/bin:/usr/local/games:/usr/games#' \
+        /etc/login.defs && \
     ln -sf /usr/lib/botseat/botseat-installs /usr/bin/botseat-installs && \
     ln -sf /usr/lib/botseat/botseat-screen-launch /usr/bin/botseat-screen-launch && \
     chown -R box:box /usr/share/botseat-desktop && \
     chmod 0755 /usr/lib/botseat/botseat-box-init \
                /usr/lib/botseat/botseat-computer \
                /usr/lib/botseat/botseat-installs \
-               /usr/lib/botseat/botseat-screen-launch
+               /usr/lib/botseat/botseat-screen-launch && \
+    dpkg-query -W -f='${Package}\n' | sort -u > /usr/share/botseat/apt-baseline && \
+    find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg \
+         /etc/apt/trusted.gpg.d /etc/apt/preferences.d /usr/share/keyrings \
+         -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline && \
+    if find /usr/local -mindepth 1 ! -type d ! -path /usr/local/man | grep .; then \
+        echo "ERROR: image must ship no files in /usr/local (mounted as persistent volume at runtime)" >&2; \
+        exit 1; \
+    fi && \
+    if [ -n "${BOTSEAT_BUILD_ID}" ]; then \
+        printf '%s\n' "${BOTSEAT_BUILD_ID}" > /usr/lib/botseat/build-id; \
+    else \
+        cat /proc/sys/kernel/random/uuid > /usr/lib/botseat/build-id; \
+    fi
 
 ENV BOTSEAT_COMPUTER_PORT=8790 \
     BOTSEAT_AGENT_UID=1000 \
