@@ -176,12 +176,35 @@ class _FakeSpec023Backend extends LiveBackendService {
             'duplicate': false,
           });
         }
+        if (segs.length == 5 && method == 'DELETE') {
+          final finishedIds = tasksById.values
+              .where((t) =>
+                  t['botId'] == botId &&
+                  t['status'] != 'queued' &&
+                  t['status'] != 'running' &&
+                  t['status'] != 'waiting_approval')
+              .map((t) => t['id'].toString())
+              .toList(growable: false);
+          for (final id in finishedIds) {
+            tasksById.remove(id);
+            taskMessagesById.remove(id);
+          }
+          return jsonEncode(<String, Object?>{
+            'deletedIds': finishedIds,
+            'deletedCount': finishedIds.length,
+          });
+        }
         if (segs.length >= 6) {
           final taskId = segs[5];
           if (missingTaskIds.contains(taskId) || !tasksById.containsKey(taskId)) {
             _throw404('task_not_found');
           }
           final task = tasksById[taskId]!;
+          if (segs.length == 6 && method == 'DELETE') {
+            tasksById.remove(taskId);
+            taskMessagesById.remove(taskId);
+            return jsonEncode(<String, Object?>{'deleted': true, 'taskId': taskId});
+          }
           if (segs.length == 6 && method == 'GET') {
             return jsonEncode(<String, Object?>{
               'task': <String, Object?>{
@@ -459,8 +482,10 @@ void main() {
     });
   });
 
-  group('ChatScreen above-composer 临时会话, header shortcut, drafts & targeted task sheet', () {
-    testWidgets('default-collapsed in empty state, direct + creation, expand/collapse is local-only, hidden in group chat',
+  group('ChatScreen above-composer activity capsule, long-press side chat creation, centered jump button & task sheet',
+      () {
+    testWidgets(
+        'hides left side-chat bar by default, creates temporary session from message long-press with quoted draft, and shows compact right-aligned icon-only capsule',
         (tester) async {
       useViewport(tester, logical: kIphoneProMax);
       final controller = makeController()..setConnectionMode(ConnectionMode.liveBackend);
@@ -468,65 +493,113 @@ void main() {
       LiveBackendService.attach(controller, backend);
       addTearDown(backend.dispose);
 
-      // Group chat MUST NEVER show temporary sessions or parallel-task entry.
+      // Group chat MUST NEVER show activity capsule, header session bar, or create-side-chat action.
+      controller.applyMessages('conv-group-weekly', <ChatMessage>[
+        const ChatMessage(
+          id: 'grp-msg-1',
+          conversationId: 'conv-group-weekly',
+          role: ChatRole.assistant,
+          kind: ChatBlockKind.text,
+          text: LocalizedText.same('本周群聊汇总已更新'),
+        ),
+      ]);
       await pumpScreen(tester, controller, const ChatScreen(conversationId: 'conv-group-weekly'));
       expect(byKey('composer-side-chats-toggle'), findsNothing);
+      expect(byKey('composer-side-chats-create'), findsNothing);
+      expect(byKey('composer-activity-pill'), findsNothing);
       expect(byKey('chat-header-session-bar'), findsNothing);
+      await tester.longPress(byKey('chat-msg-grp-msg-1'));
+      await pumpFrames(tester, frames: 8);
+      expect(byKey('chat-msg-action-copy'), findsOneWidget);
+      expect(byKey('chat-msg-action-create-side-chat'), findsNothing);
       await disposeApp(tester, controller);
 
-      // 1:1 robot chat with 0 side chats & 0 tasks -> collapsed by default, still visible!
+      // 1:1 robot chat with 0 side chats & 0 tasks -> NO left add button, NO activity capsule, NO header session bar!
       final c2 = makeController()..setConnectionMode(ConnectionMode.liveBackend);
       final b2 = _FakeSpec023Backend(controller: c2);
+      c2.applyMessages(_dmChannelId, <ChatMessage>[
+        const ChatMessage(
+          id: 'dm-bot-msg-1',
+          conversationId: _dmChannelId,
+          role: ChatRole.assistant,
+          kind: ChatBlockKind.text,
+          text: LocalizedText.same('三家供应商的最新年度报价已经整理完毕，建议优先复核 A 方案'),
+        ),
+      ]);
       LiveBackendService.attach(c2, b2);
       addTearDown(b2.dispose);
       final drafts = ChatDraftStore();
 
       await pumpScreen(tester, c2, ChatScreen(conversationId: _dmChannelId, draftStore: drafts));
-      expect(byKey('composer-side-chats-toggle'), findsOneWidget);
-      expect(byKey('composer-side-chats-create'), findsOneWidget);
-      expect(byKey('composer-side-chats-popover'), findsNothing);
+      expect(byKey('composer-side-chats-toggle'), findsNothing);
+      expect(byKey('composer-side-chats-create'), findsNothing);
+      expect(byKey('composer-activity-pill'), findsNothing);
+      expect(byKey('composer-activity-popover'), findsNothing);
+      expect(byKey('chat-header-session-bar'), findsNothing);
       expectGlassBudget(tester);
 
-      // Type a draft in primary DM, then expand & collapse switcher -> MUST NOT call PATCH isOpen or send message!
+      // Type a draft in primary DM before branching into a temporary session.
       await tester.enterText(_composerInput, '主私聊未发草稿');
       await tester.pump();
-      final reqCountBeforeExpand = b2.requests.length;
-      final msgCountBeforeExpand = c2.messagesFor(_dmChannelId).length;
 
-      await tapAndPump(tester, byKey('composer-side-chats-toggle'));
-      expect(byKey('composer-side-chats-popover'), findsOneWidget);
-      expect(byKey('composer-side-chat-option-primary'), findsOneWidget);
-      expect(b2.requests.length, reqCountBeforeExpand);
-      expect(c2.messagesFor(_dmChannelId).length, msgCountBeforeExpand);
+      // Long-press a message -> action sheet offers "创建临时会话" -> creates & opens temporary session with quoted reply!
+      await tester.longPress(byKey('chat-msg-dm-bot-msg-1'));
+      await pumpFrames(tester, frames: 8);
+      expect(byKey('chat-msg-action-create-side-chat'), findsOneWidget);
+      expect(find.text('创建临时会话'), findsOneWidget);
+      await tapAndPump(tester, byKey('chat-msg-action-create-side-chat'), frames: 8);
 
-      // Tapping outside backdrop collapses list without mutating isOpen or draft.
-      await tester.tapAt(const Offset(200, 220));
-      await pumpFrames(tester, frames: 4);
-      expect(byKey('composer-side-chats-popover'), findsNothing);
-      expect(_composerText(tester), '主私聊未发草稿');
-      expect(b2.requests.where((r) => r.method == 'PATCH'), isEmpty);
-
-      // Empty-state direct creation via + while collapsed creates and opens a temporary session!
-      await tapAndPump(tester, byKey('composer-side-chats-create'));
-      expect(b2.requests.any((r) => r.method == 'POST' && r.apiPath.endsWith('/side-chats')), isTrue);
-      expect(byKey('composer-side-chats-popover'), findsNothing);
+      final createReq = b2.requests.where((r) => r.method == 'POST' && r.apiPath.endsWith('/side-chats')).last;
+      expect(createReq.body?['name'], '三家供应商的最新年度报价已经整理完毕…');
+      expect(byKey('composer-activity-popover'), findsNothing);
       expect(byKey('chat-header-return-primary'), findsOneWidget);
-      // Composer is now on the new temporary session -> independent empty draft!
+      expect(byKey('composer-quote-bar'), findsOneWidget);
+      // Composer is now on the new temporary session -> independent empty text draft with quoted reply!
       expect(_composerText(tester), isEmpty);
+
+      // Right-aligned activity capsule now appears (1 temporary session), with NO text labels inside the pill!
+      expect(byKey('composer-activity-pill'), findsOneWidget);
+      expect(byKey('composer-activity-side-chat-count'), findsOneWidget);
+      expect(byKey('composer-activity-task-count'), findsNothing);
+      expect(find.descendant(of: byKey('composer-activity-pill'), matching: find.text('临时会话')), findsNothing);
+      expect(find.descendant(of: byKey('composer-activity-pill'), matching: find.text('并行任务')), findsNothing);
+      expect(find.descendant(of: byKey('composer-activity-side-chat-count'), matching: find.text('1')), findsOneWidget);
+      // Verify capsule is positioned on the right half above the composer.
+      final pillRect = tester.getRect(byKey('composer-activity-pill'));
+      final composerRect = tester.getRect(byKey('chat-composer-surface'));
+      expect(pillRect.center.dx, greaterThan(composerRect.center.dx));
+      expect(pillRect.bottom, lessThanOrEqualTo(composerRect.top + 1));
 
       // Type temporary session draft, return via header one-tap button -> primary draft intact!
       await tester.enterText(_composerInput, '临时会话草稿');
       await tester.pump();
       await tapAndPump(tester, byKey('chat-header-return-primary'));
       expect(byKey('chat-header-return-primary'), findsNothing);
+      expect(byKey('chat-header-session-bar'), findsNothing);
       expect(_composerText(tester), '主私聊未发草稿');
 
-      // Switch back via upward list -> restores temporary session draft & auto-collapses!
+      // Expand & collapse right-aligned activity capsule -> local-only, MUST NOT call PATCH isOpen or send messages!
+      final reqCountBeforeExpand = b2.requests.length;
+      final msgCountBeforeExpand = c2.messagesFor(_dmChannelId).length;
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+      expect(byKey('composer-activity-popover'), findsOneWidget);
+      expect(byKey('composer-side-chat-option-primary'), findsOneWidget);
+      expect(b2.requests.length, reqCountBeforeExpand);
+      expect(c2.messagesFor(_dmChannelId).length, msgCountBeforeExpand);
+
+      // Tapping outside backdrop collapses popover without mutating isOpen or draft.
+      await tester.tapAt(const Offset(100, 220));
+      await pumpFrames(tester, frames: 4);
+      expect(byKey('composer-activity-popover'), findsNothing);
+      expect(_composerText(tester), '主私聊未发草稿');
+      expect(b2.requests.where((r) => r.method == 'PATCH'), isEmpty);
+
+      // Switch back via upward activity popover -> restores temporary session draft & auto-collapses!
       final createdSideChatId = c2.sideChatsFor(_botId).first.channelId;
-      await tapAndPump(tester, byKey('composer-side-chats-toggle'));
-      expect(byKey('composer-side-chats-popover'), findsOneWidget);
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+      expect(byKey('composer-activity-popover'), findsOneWidget);
       await tapAndPump(tester, byKey('composer-side-chat-option-$createdSideChatId'));
-      expect(byKey('composer-side-chats-popover'), findsNothing);
+      expect(byKey('composer-activity-popover'), findsNothing);
       expect(_composerText(tester), '临时会话草稿');
       expect(drafts.read('bot:$_botId').text, '主私聊未发草稿');
       expect(drafts.read('channel:$createdSideChatId').text, '临时会话草稿');
@@ -536,7 +609,7 @@ void main() {
     });
 
     testWidgets(
-        'preserves aboveComposerTrailing, handles keyboard/compact layout, task sheet drafts/view/share/stop, and non-auto-expanding events',
+        'centers jump-to-bottom alongside right-aligned icon-only activity capsule, handles keyboard/compact layout, task sheet actions, delete/clear, and non-auto-expanding events',
         (tester) async {
       // Compact viewport with virtual keyboard open
       useViewport(tester, logical: const Size(360, 720));
@@ -571,7 +644,7 @@ void main() {
       for (var i = 1; i <= 6; i++) {
         backend.seedSideChat(channelId: 'sc-$i', name: '临时会话 #$i', unreadCount: i == 1 ? 1 : 0);
       }
-      // Seed enough messages to scroll up and trigger aboveComposerTrailing (`chat-jump-bottom`).
+      // Seed enough messages to scroll up and trigger centered `chat-jump-bottom`.
       controller.applyMessages(_dmChannelId, <ChatMessage>[
         for (var i = 0; i < 30; i++)
           ChatMessage(
@@ -590,27 +663,41 @@ void main() {
       await tester.enterText(_composerInput, '主私聊保留草稿');
       await tester.pump();
 
-      // Scroll up to reveal `chat-jump-bottom` alongside `临时会话` + parallel-task chips.
+      // Scroll up to reveal centered `chat-jump-bottom` alongside right-aligned compact icon-only activity capsule.
       await tester.drag(byKey('chat-thread'), const Offset(0, 600));
       await pumpFrames(tester, frames: 6);
       expect(byKey('chat-jump-bottom'), findsOneWidget);
-      expect(byKey('composer-side-chats-toggle'), findsOneWidget);
-      expect(byKey('composer-task-chip-t-done'), findsOneWidget);
-      expect(byKey('composer-task-chip-t-approval'), findsOneWidget);
+      expect(byKey('composer-activity-pill'), findsOneWidget);
+      expect(byKey('composer-activity-task-count'), findsOneWidget);
+      expect(byKey('composer-activity-side-chat-count'), findsOneWidget);
+      // Mobile capsule MUST NOT show text labels ("并行任务" / "临时会话") — only icons, dots, and numbers.
+      expect(find.descendant(of: byKey('composer-activity-pill'), matching: find.text('并行任务')), findsNothing);
+      expect(find.descendant(of: byKey('composer-activity-pill'), matching: find.text('临时会话')), findsNothing);
+      expect(find.descendant(of: byKey('composer-activity-task-count'), matching: find.text('1')), findsOneWidget);
+      expect(find.descendant(of: byKey('composer-activity-side-chat-count'), matching: find.text('6')), findsOneWidget);
 
-      // Simulate open keyboard (300 logical px) and expand upward list -> stays bounded & scrollable without overflow.
+      // Verify `chat-jump-bottom` is horizontally centered and `composer-activity-pill` is on the right without overlapping.
+      final jumpRect = tester.getRect(byKey('chat-jump-bottom'));
+      final pillRect = tester.getRect(byKey('composer-activity-pill'));
+      expect(jumpRect.center.dx, closeTo(180.0, 2.0));
+      expect(pillRect.left, greaterThanOrEqualTo(jumpRect.right - 1.0));
+      expectGlassBudget(tester);
+
+      // Simulate open keyboard (300 logical px) and expand upward popover -> stays bounded & scrollable without overflow.
       tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 3);
       await pumpFrames(tester, frames: 4);
-      await tapAndPump(tester, byKey('composer-side-chats-toggle'));
-      expect(byKey('composer-side-chats-popover'), findsOneWidget);
-      expect(byKey('composer-side-chats-scroll'), findsOneWidget);
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+      expect(byKey('composer-activity-popover'), findsOneWidget);
+      expect(byKey('composer-activity-scroll'), findsOneWidget);
+      expect(byKey('composer-task-chip-t-done'), findsOneWidget);
+      expect(byKey('composer-task-chip-t-approval'), findsOneWidget);
       expect(tester.takeException(), isNull);
-      await tapAndPump(tester, byKey('composer-side-chats-toggle'));
-      expect(byKey('composer-side-chats-popover'), findsNothing);
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+      expect(byKey('composer-activity-popover'), findsNothing);
       tester.view.viewInsets = FakeViewPadding.zero;
       await pumpFrames(tester, frames: 4);
 
-      // Incoming cross-device events MUST refresh data WITHOUT auto-expanding the switcher or losing primary draft!
+      // Incoming cross-device events MUST refresh data WITHOUT auto-expanding the popover or losing primary draft!
       backend.seedSideChat(channelId: 'sc-remote', name: '桌面端新建会话', unreadCount: 3);
       backend.handleProjectionDelta(ffi_types.ProjectionDelta(
         syncState: ffi_types.SyncState.streamingSse,
@@ -627,12 +714,14 @@ void main() {
         payloadJson: jsonEncode(<String, Object?>{'botId': _botId, 'taskId': 't-done', 'status': 'completed'}),
       ));
       await pumpFrames(tester, frames: 6);
-      expect(byKey('composer-side-chats-popover'), findsNothing);
+      expect(byKey('composer-activity-popover'), findsNothing);
       expect(controller.sideChatsFor(_botId).any((sc) => sc.channelId == 'sc-remote'), isTrue);
       expect(_composerText(tester), '主私聊保留草稿');
 
-      // Tap completed unread task chip -> opens Targeted Task Bottom Sheet, auto-calls POST .../view!
+      // Open activity popover and tap completed unread task -> opens Targeted Task Bottom Sheet, auto-calls POST .../view!
+      await tapAndPump(tester, byKey('composer-activity-pill'));
       await tapAndPump(tester, byKey('composer-task-chip-t-done'), frames: 8);
+      expect(byKey('composer-activity-popover'), findsNothing);
       expect(byKey('parallel-task-sheet-t-done'), findsOneWidget);
       expect(backend.requests.any((r) => r.method == 'POST' && r.apiPath.endsWith('/tasks/t-done/view')), isTrue);
       expect(byKey('task-sheet-result-summary'), findsOneWidget);
@@ -656,8 +745,9 @@ void main() {
       expect(drafts.read('bot:$_botId').text, '主私聊保留草稿');
       expect(find.text('排队中'), findsWidgets);
 
-      // Close sheet and open waiting_approval task -> verify approval jump & stop button
+      // Close sheet, reopen popover, and open waiting_approval task -> verify approval jump & stop button
       await tapAndPump(tester, byKey('task-sheet-close'));
+      await tapAndPump(tester, byKey('composer-activity-pill'));
       await tapAndPump(tester, byKey('composer-task-chip-t-approval'), frames: 8);
       expect(byKey('task-sheet-approval-jump'), findsOneWidget);
       expect(byKey('task-sheet-stop-btn'), findsOneWidget);
@@ -665,11 +755,18 @@ void main() {
       expect(backend.requests.any((r) => r.method == 'POST' && r.apiPath.endsWith('/tasks/t-approval/stop')), isTrue);
       await tapAndPump(tester, byKey('task-sheet-close'));
 
-      // Legacy 404 hides both above-composer entry & header session bar cleanly.
+      // Reopen popover and verify finished task deletion (`composer-tasks-clear-btn`).
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+      expect(byKey('composer-tasks-clear-btn'), findsOneWidget);
+      await tapAndPump(tester, byKey('composer-tasks-clear-btn'));
+      expect(backend.requests.any((r) => r.method == 'DELETE' && r.apiPath.endsWith('/tasks')), isTrue);
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+
+      // Legacy 404 hides both activity capsule & header session bar cleanly.
       controller.setTasksUnsupported(true);
       controller.setSideChatsUnsupported(true);
       await pumpFrames(tester, frames: 4);
-      expect(byKey('composer-side-chats-toggle'), findsNothing);
+      expect(byKey('composer-activity-pill'), findsNothing);
       expect(byKey('chat-header-session-bar'), findsNothing);
       expect(_composerText(tester), '主私聊保留草稿');
 
