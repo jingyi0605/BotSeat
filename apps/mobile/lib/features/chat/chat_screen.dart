@@ -67,7 +67,8 @@ class _ChatScreenState extends State<ChatScreen> {
   late String _activeDraftKey = widget.conversationId;
   String? _activeLegacyDraftKey;
   String? _originBotId;
-  bool _sideChatsExpanded = false;
+  bool _activityPopoverExpanded = false;
+  bool _taskHistoryExpanded = false;
   bool _creatingSideChat = false;
   String? _sessionError;
   QuotedReply? _quote;
@@ -249,7 +250,8 @@ class _ChatScreenState extends State<ChatScreen> {
       unawaited(oldStore.flushChannel(_activeDraftKey));
       if (oldWidget.conversationId != widget.conversationId) {
         _activeChannelId = widget.conversationId;
-        _sideChatsExpanded = false;
+        _activityPopoverExpanded = false;
+        _taskHistoryExpanded = false;
         _sessionError = null;
       }
       final nextCtx = _resolveSessionContext(controller);
@@ -315,18 +317,32 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  void _collapseSideChats() {
-    if (_sideChatsExpanded && mounted) {
-      setState(() => _sideChatsExpanded = false);
+  void _collapseActivityPopover() {
+    if (_activityPopoverExpanded && mounted) {
+      setState(() => _activityPopoverExpanded = false);
     }
   }
 
-  void _toggleSideChatsExpanded() {
+  void _toggleActivityPopover() {
     playHaptic(HapticEffect.selection);
     setState(() {
-      _sideChatsExpanded = !_sideChatsExpanded;
+      _activityPopoverExpanded = !_activityPopoverExpanded;
       _sessionError = null;
     });
+  }
+
+  static String? _deriveSideChatTitleFromText(String raw) {
+    final clean = raw
+        .replaceAll(RegExp(r'```[\s\S]*?```'), ' ')
+        .replaceAll(RegExp(r'[#>*`_~\[\]()]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (clean.isEmpty) return null;
+    final chars = clean.characters;
+    if (chars.length > 18) {
+      return '${chars.take(18)}…';
+    }
+    return clean;
   }
 
   Future<void> _switchToSession({
@@ -363,7 +379,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _activeLegacyDraftKey = nextCtx.legacyDraftKey;
     setState(() {
       _activeChannelId = targetChannelId;
-      _sideChatsExpanded = false;
+      _activityPopoverExpanded = false;
       _sessionError = null;
       _quote = _readDraftQuote(controller, _drafts);
       if (changed) {
@@ -399,11 +415,16 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future<void> _createAndOpenSideChat(BotProfile bot) async {
+  Future<void> _createAndOpenSideChat(
+    BotProfile bot, {
+    String? name,
+    QuotedReply? initialQuote,
+  }) async {
     if (_creatingSideChat) return;
     playHaptic(HapticEffect.lightTap);
     final controller = AppScope.read(context);
     final live = LiveBackendService.maybeOf(controller);
+    final trimmedName = name?.trim();
     setState(() {
       _creatingSideChat = true;
       _sessionError = null;
@@ -411,19 +432,32 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final SideChatSummary created;
       if (live != null) {
-        created = await live.createBotSideChat(bot.id);
+        created = await live.createBotSideChat(
+          bot.id,
+          name: (trimmedName != null && trimmedName.isNotEmpty) ? trimmedName : null,
+        );
       } else {
         final now = DateTime.now().toUtc();
         final idx = controller.sideChatsFor(bot.id).length + 1;
         created = SideChatSummary(
           channelId: 'side-${bot.id}-${now.microsecondsSinceEpoch}',
           botId: bot.id,
-          name: S.of(context).tr('临时会话 $idx', 'Temporary session $idx'),
+          name: (trimmedName != null && trimmedName.isNotEmpty)
+              ? trimmedName
+              : S.of(context).tr('临时会话 $idx', 'Temporary session $idx'),
           isOpen: true,
           createdAt: now,
           updatedAt: now,
         );
         controller.upsertBotSideChat(created);
+      }
+      if (initialQuote != null) {
+        final sideDraftKey = resolveChatDraftKey(channelId: created.channelId, isSideChat: true);
+        _drafts.save(
+          sideDraftKey,
+          ChatDraft(text: '', quote: initialQuote),
+          immediate: true,
+        );
       }
       if (!mounted) return;
       await _switchToSession(bot: bot, targetChannelId: created.channelId, isSideChat: true);
@@ -433,6 +467,47 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     } finally {
       if (mounted) setState(() => _creatingSideChat = false);
+    }
+  }
+
+  Future<void> _deleteParallelTask(BotProfile bot, String taskId) async {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (live != null) {
+      await live.deleteBotParallelTask(bot.id, taskId);
+    } else {
+      controller.removeBotParallelTask(bot.id, taskId);
+      _drafts.clear('task:$taskId');
+    }
+    if (!mounted) return;
+    final remainingTasks = controller.parallelTasksFor(bot.id);
+    final remainingSideChats = controller.sideChatsFor(bot.id);
+    if (remainingTasks.isEmpty && remainingSideChats.isEmpty) {
+      _collapseActivityPopover();
+    }
+  }
+
+  Future<void> _clearFinishedParallelTasks(BotProfile bot) async {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (live != null) {
+      await live.clearFinishedBotTasks(bot.id);
+    } else {
+      final finishedIds = controller
+          .parallelTasksFor(bot.id)
+          .where((t) => !t.isActive)
+          .map((t) => t.id)
+          .toList(growable: false);
+      for (final id in finishedIds) {
+        controller.removeBotParallelTask(bot.id, id);
+        _drafts.clear('task:$id');
+      }
+    }
+    if (!mounted) return;
+    final remainingTasks = controller.parallelTasksFor(bot.id);
+    final remainingSideChats = controller.sideChatsFor(bot.id);
+    if (remainingTasks.isEmpty && remainingSideChats.isEmpty) {
+      _collapseActivityPopover();
     }
   }
 
@@ -597,25 +672,40 @@ class _ChatScreenState extends State<ChatScreen> {
   }) async {
     playHaptic(HapticEffect.mediumImpact);
     setState(() => _selectedMessageId = messageId);
+    final controller = AppScope.read(context);
+    final sessionCtx = _resolveSessionContext(controller);
+    final canCreateSideChat = !sessionCtx.isGroupChat &&
+        sessionCtx.bot != null &&
+        !controller.sideChatsUnsupported &&
+        !controller.enterpriseFailClosed;
     final s = S.of(context);
     final action = await showLiquidGlassSheet<String>(
       context: context,
-      detents: const <double>[0.32],
+      detents: canCreateSideChat ? const <double>[0.38] : const <double>[0.32],
       builder: (sheetCtx) => ShellSheetBody(
         title: s.tr('消息操作', 'Message actions'),
         children: <Widget>[
           GroupedSection(
             children: <Widget>[
               GroupedRow(
+                key: const ValueKey<String>('chat-msg-action-copy'),
                 icon: BotSeatIcons.copy,
                 title: s.tr('复制文本', 'Copy text'),
                 onTap: () => Navigator.of(sheetCtx).pop('copy'),
               ),
               GroupedRow(
+                key: const ValueKey<String>('chat-msg-action-quote'),
                 icon: BotSeatIcons.message,
                 title: s.tr('引用回复', 'Reply with quote'),
                 onTap: () => Navigator.of(sheetCtx).pop('quote'),
               ),
+              if (canCreateSideChat)
+                GroupedRow(
+                  key: const ValueKey<String>('chat-msg-action-create-side-chat'),
+                  icon: BotSeatIcons.messagePlus,
+                  title: s.createTemporarySession,
+                  onTap: () => Navigator.of(sheetCtx).pop('side_chat'),
+                ),
             ],
           ),
         ],
@@ -628,6 +718,17 @@ class _ChatScreenState extends State<ChatScreen> {
       playHaptic(HapticEffect.lightTap);
     } else if (action == 'quote' && copyText.isNotEmpty) {
       setState(() => _quote = QuotedReply(messageId: messageId, author: author, excerpt: copyText));
+    } else if (action == 'side_chat' && sessionCtx.bot != null) {
+      final trimmedCopy = copyText.trim();
+      final derivedTitle = _deriveSideChatTitleFromText(trimmedCopy);
+      final quotedReply = trimmedCopy.isNotEmpty
+          ? QuotedReply(messageId: messageId, author: author, excerpt: trimmedCopy)
+          : null;
+      unawaited(_createAndOpenSideChat(
+        sessionCtx.bot!,
+        name: derivedTitle,
+        initialQuote: quotedReply,
+      ));
     }
   }
 
@@ -1035,162 +1136,273 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _buildAboveComposerBar(
+  Widget _buildActivityCountChip(
     BuildContext context, {
-    required AppController controller,
-    required BotProfile bot,
-    required List<SideChatSummary> sideChats,
+    required int count,
+    Color? dotColor,
+    bool accentText = false,
+  }) {
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    return Container(
+      constraints: const BoxConstraints(minWidth: 16),
+      height: 18,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      decoration: BoxDecoration(
+        color: p.text.withValues(alpha: p.isDark ? 0.12 : 0.07),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: <Widget>[
+          if (dotColor != null) ...<Widget>[
+            Container(
+              width: 5.5,
+              height: 5.5,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 3),
+          ],
+          Text(
+            '$count',
+            style: theme.typography.caption.copyWith(
+              fontSize: 11,
+              height: 1.0,
+              fontWeight: uiWeight(FontWeight.w600),
+              color: accentText ? p.link : p.text2,
+              fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Right-aligned compact liquid-glass activity capsule mounted above the
+  /// composer's right edge. Visible ONLY when at least one parallel task or
+  /// temporary session exists. On mobile, text labels are omitted so only the
+  /// logo icon, status indicator, and count are displayed.
+  Widget _buildActivityCapsule(
+    BuildContext context, {
     required List<BotTaskSummary> visibleTasks,
+    required List<SideChatSummary> visibleSideChats,
+    required SideChatSummary? activeSideChat,
+    required bool currentChannelRunning,
+  }) {
+    final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final showTasksSegment = visibleTasks.isNotEmpty;
+    final showSideChatsSegment = visibleSideChats.isNotEmpty;
+
+    final activeTasks = visibleTasks.where((t) => t.isActive).toList(growable: false);
+    final finishedTasks = visibleTasks.where((t) => !t.isActive).toList(growable: false);
+    final waitingApprovalCount = activeTasks.where((t) => t.isWaitingApproval).length;
+    final hasUnreadCompletedTasks = finishedTasks.any((t) => t.hasUnreadResult);
+    final hasRunningTasks = activeTasks.isNotEmpty;
+    final taskDisplayCount = hasRunningTasks ? activeTasks.length : visibleTasks.length;
+
+    final Color? taskDotColor = waitingApprovalCount > 0
+        ? p.warn
+        : hasRunningTasks
+            ? p.okBright
+            : hasUnreadCompletedTasks
+                ? p.link
+                : null;
+
+    final hasRunningSideChats = visibleSideChats.any(
+      (sc) => sc.activeTaskCount > 0 || (currentChannelRunning && sc.channelId == _activeChannelId),
+    );
+    final sideChatUnreadTotal = visibleSideChats.fold<int>(0, (sum, sc) => sum + sc.unreadCount);
+    final isPrimarySelected = activeSideChat == null;
+
+    final Color? sideChatDotColor = hasRunningSideChats
+        ? p.okBright
+        : sideChatUnreadTotal > 0
+            ? p.notification
+            : !isPrimarySelected
+                ? p.link
+                : null;
+
+    return Semantics(
+      button: true,
+      toggled: _activityPopoverExpanded,
+      label: s.composerActivityToggle,
+      child: GestureDetector(
+        key: const ValueKey<String>('composer-activity-pill'),
+        behavior: HitTestBehavior.opaque,
+        onTap: _toggleActivityPopover,
+        child: LiquidGlassSurface(
+          tier: GlassTier.floating,
+          height: 34,
+          borderRadius: BorderRadius.circular(999),
+          debugLabel: 'composer-activity-pill',
+          padding: const EdgeInsets.fromLTRB(8, 0, 6, 0),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              if (showTasksSegment)
+                Row(
+                  key: const ValueKey<String>('composer-activity-task-count'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      BotSeatIcons.layers,
+                      size: 14,
+                      color: waitingApprovalCount > 0
+                          ? p.warn
+                          : (_activityPopoverExpanded ? p.text : p.text2),
+                    ),
+                    const SizedBox(width: 3),
+                    _buildActivityCountChip(
+                      context,
+                      count: taskDisplayCount,
+                      dotColor: taskDotColor,
+                      accentText: !hasRunningTasks && hasUnreadCompletedTasks,
+                    ),
+                  ],
+                ),
+              if (showTasksSegment && showSideChatsSegment)
+                Container(
+                  width: 1,
+                  height: 12,
+                  margin: const EdgeInsets.symmetric(horizontal: 6),
+                  color: p.hairline,
+                ),
+              if (showSideChatsSegment)
+                Row(
+                  key: const ValueKey<String>('composer-activity-side-chat-count'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      BotSeatIcons.message,
+                      size: 14,
+                      color: _activityPopoverExpanded ? p.text : p.text2,
+                    ),
+                    const SizedBox(width: 3),
+                    _buildActivityCountChip(
+                      context,
+                      count: visibleSideChats.length,
+                      dotColor: sideChatDotColor,
+                      accentText: !hasRunningSideChats && (!isPrimarySelected || sideChatUnreadTotal > 0),
+                    ),
+                  ],
+                ),
+              const SizedBox(width: 4),
+              Icon(
+                _activityPopoverExpanded ? BotSeatIcons.chevronDown : BotSeatIcons.chevronUp,
+                size: 13,
+                color: _activityPopoverExpanded ? p.text2 : p.muted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActivityTaskRow(
+    BuildContext context, {
+    required BotProfile bot,
+    required BotTaskSummary task,
     required String? primaryDmChannelId,
   }) {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
-    final compact = MediaQuery.sizeOf(context).width < 380;
-    final hasUnreadOrActiveSideChat = sideChats.any((sc) => sc.unreadCount > 0 || sc.activeTaskCount > 0);
-    final showSideChatsEntry = !controller.sideChatsUnsupported;
-    final showTasksEntry = !controller.tasksUnsupported && visibleTasks.isNotEmpty;
+    final waiting = task.isWaitingApproval;
+    final running = task.isActive && !waiting;
+    final IconData iconData = waiting
+        ? BotSeatIcons.warning
+        : task.isCompleted
+            ? BotSeatIcons.checkCircle
+            : (task.isFailed || task.isCancelled)
+                ? BotSeatIcons.xCircle
+                : BotSeatIcons.layers;
+    final Color iconColor = waiting
+        ? p.warn
+        : task.isCompleted
+            ? p.ok
+            : task.isFailed
+                ? p.danger
+                : p.text2;
+    final statusText = task.isCompleted && task.hasUnreadResult
+        ? s.viewResult
+        : s.taskStatusLabel(task.status);
+    final canDelete = !task.isActive;
 
     return Row(
-      key: const ValueKey<String>('composer-parallel-bar'),
+      key: ValueKey<String>('composer-task-row-${task.id}'),
       children: <Widget>[
-        if (showSideChatsEntry)
-          Container(
-            height: 30,
-            decoration: BoxDecoration(
-              color: p.card,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: p.hairline, width: 0.75),
-              boxShadow: p.isDark
-                  ? const <BoxShadow>[]
-                  : const <BoxShadow>[
-                      BoxShadow(color: Color(0x0A000000), blurRadius: 8, offset: Offset(0, 2)),
-                    ],
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Semantics(
-                  button: true,
-                  toggled: _sideChatsExpanded,
-                  label: s.temporarySessions,
-                  child: GestureDetector(
-                    key: const ValueKey<String>('composer-side-chats-toggle'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _toggleSideChatsExpanded,
-                    child: Padding(
-                      padding: const EdgeInsets.only(left: 10, right: 8),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            _sideChatsExpanded ? '▾' : '▸',
-                            style: theme.typography.caption.copyWith(fontSize: 11, color: p.muted),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            s.temporarySessions,
-                            style: theme.typography.caption.copyWith(
-                              fontSize: 12,
-                              fontWeight: uiWeight(FontWeight.w600),
-                              color: p.text,
-                            ),
-                          ),
-                          if (!_sideChatsExpanded && hasUnreadOrActiveSideChat) ...<Widget>[
-                            const SizedBox(width: 5),
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
-                            ),
-                          ],
-                        ],
+        Expanded(
+          child: GestureDetector(
+            key: ValueKey<String>('composer-task-chip-${task.id}'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              _collapseActivityPopover();
+              unawaited(_openTaskSheet(bot, task, primaryDmChannelId));
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: <Widget>[
+                  Icon(iconData, size: 15, color: iconColor),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      task.title.isEmpty ? s.parallelTasks : task.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.typography.body.copyWith(
+                        fontSize: 13,
+                        color: p.text,
                       ),
                     ),
                   ),
-                ),
-                Container(width: 0.5, height: 16, color: p.separator),
-                Semantics(
-                  button: true,
-                  label: s.newTemporarySession,
-                  child: GestureDetector(
-                    key: const ValueKey<String>('composer-side-chats-create'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _creatingSideChat ? null : () => unawaited(_createAndOpenSideChat(bot)),
-                    child: SizedBox(
-                      width: 28,
-                      height: 30,
-                      child: Center(
-                        child: Icon(BotSeatIcons.plus, size: 14, color: p.text),
+                  const SizedBox(width: 8),
+                  if (running || task.hasUnreadResult) ...<Widget>[
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: running ? p.okBright : p.link,
+                        shape: BoxShape.circle,
                       ),
                     ),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    statusText,
+                    style: theme.typography.caption.copyWith(
+                      fontSize: 11.5,
+                      color: task.hasUnreadResult ? p.link : p.muted,
+                      fontWeight: task.hasUnreadResult ? uiWeight(FontWeight.w600) : FontWeight.w400,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-        if (showSideChatsEntry && showTasksEntry) const SizedBox(width: 6),
-        if (showTasksEntry)
-          Expanded(
-            child: SizedBox(
-              height: 30,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: visibleTasks.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 6),
-                itemBuilder: (ctx, index) {
-                  final task = visibleTasks[index];
-                  final chipColor = parallelTaskStatusColor(task.status, p);
-                  final statusLabel = task.isCompleted && task.hasUnreadResult
-                      ? s.viewResult
-                      : s.taskStatusLabel(task.status);
-                  final labelText = compact
-                      ? statusLabel
-                      : '${task.title.isEmpty ? s.parallelTasks : task.title} · $statusLabel';
-                  return Semantics(
-                    button: true,
-                    label: '${task.title} · $statusLabel',
-                    child: GestureDetector(
-                      key: ValueKey<String>('composer-task-chip-${task.id}'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => unawaited(_openTaskSheet(bot, task, primaryDmChannelId)),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 9),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: p.card,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: task.isWaitingApproval || task.hasUnreadResult
-                                ? chipColor.withValues(alpha: 0.45)
-                                : p.hairline,
-                            width: 0.75,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            ParallelTaskStatusDot(status: task.status, size: 7),
-                            const SizedBox(width: 5),
-                            ConstrainedBox(
-                              constraints: BoxConstraints(maxWidth: compact ? 84 : 156),
-                              child: Text(
-                                labelText,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.typography.caption.copyWith(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: p.text,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
+        ),
+        if (canDelete)
+          Semantics(
+            button: true,
+            label: s.deleteTask,
+            child: GestureDetector(
+              key: ValueKey<String>('composer-task-delete-${task.id}'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => unawaited(_deleteParallelTask(bot, task.id)),
+              child: SizedBox(
+                width: 28,
+                height: 30,
+                child: Center(
+                  child: Icon(BotSeatIcons.trash, size: 13, color: p.muted),
+                ),
               ),
             ),
           ),
@@ -1198,12 +1410,14 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _buildSideChatsUpwardPopover(
+  Widget _buildActivityPopover(
     BuildContext context, {
     required BotProfile bot,
-    required List<SideChatSummary> sideChats,
+    required List<BotTaskSummary> visibleTasks,
+    required List<SideChatSummary> visibleSideChats,
     required SideChatSummary? activeSideChat,
     required String? primaryDmChannelId,
+    required bool currentChannelRunning,
   }) {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
@@ -1211,18 +1425,33 @@ class _ChatScreenState extends State<ChatScreen> {
     final media = MediaQuery.of(context);
     final bottomObstruction = math.max(media.viewInsets.bottom, media.padding.bottom);
     final availableHeight = media.size.height - media.padding.top - bottomObstruction - 210;
-    final maxPopupHeight = availableHeight.clamp(84.0, 220.0);
+    final maxPopupHeight = availableHeight.clamp(100.0, 320.0);
+    final popupWidth = math.min(312.0, media.size.width - 28.0);
+
+    final showTasksSegment = visibleTasks.isNotEmpty;
+    final showSideChatsSegment = visibleSideChats.isNotEmpty;
+    final activeTasks = visibleTasks.where((t) => t.isActive).toList(growable: false);
+    final finishedTasks = visibleTasks.where((t) => !t.isActive).toList(growable: false);
+    final unreadCompletedTasks = finishedTasks.where((t) => t.hasUnreadResult).toList(growable: false);
+    final primaryTasks = activeTasks.isNotEmpty
+        ? <BotTaskSummary>[...activeTasks, ...unreadCompletedTasks]
+        : visibleTasks;
+    final pastTasks = activeTasks.isNotEmpty
+        ? finishedTasks.where((t) => !t.hasUnreadResult).toList(growable: false)
+        : const <BotTaskSummary>[];
+    final taskDisplayCount = activeTasks.isNotEmpty ? activeTasks.length : visibleTasks.length;
 
     return Container(
-      key: const ValueKey<String>('composer-side-chats-popover'),
+      key: const ValueKey<String>('composer-activity-popover'),
+      width: popupWidth,
       decoration: BoxDecoration(
         color: p.card,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(18),
         border: Border.all(color: p.hairline, width: 0.75),
         boxShadow: <BoxShadow>[
           BoxShadow(
-            color: p.isDark ? const Color(0x4D000000) : const Color(0x16000000),
-            blurRadius: 18,
+            color: p.isDark ? const Color(0x52000000) : const Color(0x18000000),
+            blurRadius: 20,
             offset: const Offset(0, -4),
           ),
         ],
@@ -1230,141 +1459,296 @@ class _ChatScreenState extends State<ChatScreen> {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxPopupHeight),
         child: SingleChildScrollView(
-          key: const ValueKey<String>('composer-side-chats-scroll'),
-          padding: const EdgeInsets.symmetric(vertical: 4),
+          key: const ValueKey<String>('composer-activity-scroll'),
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
               if (_sessionError != null)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                  padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
                   child: Text(
                     _sessionError!,
                     style: theme.typography.caption.copyWith(color: p.danger),
                   ),
                 ),
-              // Primary DM option
-              GestureDetector(
-                key: const ValueKey<String>('composer-side-chat-option-primary'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  if (primaryDmChannelId != null) {
-                    unawaited(_switchToSession(
-                      bot: bot,
-                      targetChannelId: primaryDmChannelId,
-                      isSideChat: false,
-                    ));
-                  } else {
-                    _collapseSideChats();
-                  }
-                },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                  child: Row(
-                    children: <Widget>[
-                      SizedBox(
-                        width: 18,
-                        child: activeSideChat == null
-                            ? Icon(BotSeatIcons.check, size: 14, color: p.text)
-                            : const SizedBox.shrink(),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          s.primaryChat,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.typography.body.copyWith(
-                            fontSize: 13.5,
-                            fontWeight: activeSideChat == null ? uiWeight(FontWeight.w600) : FontWeight.w400,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (sideChats.isEmpty)
-                Padding(
-                  key: const ValueKey<String>('composer-side-chats-empty-hint'),
-                  padding: const EdgeInsets.fromLTRB(36, 4, 12, 8),
-                  child: Text(
-                    s.tr('暂无临时会话，点击 ＋ 直接新建', 'No temporary sessions yet — tap + to create'),
-                    style: theme.typography.caption.copyWith(color: p.muted),
-                  ),
-                )
-              else
-                for (final sc in sideChats) ...<Widget>[
-                  SizedBox(height: 0.5, child: ColoredBox(color: p.separator)),
-                  GestureDetector(
-                    key: ValueKey<String>('composer-side-chat-option-${sc.channelId}'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => unawaited(_switchToSession(
-                      bot: bot,
-                      targetChannelId: sc.channelId,
-                      isSideChat: true,
-                      reopenIfClosed: true,
-                    )),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              if (showTasksSegment)
+                Column(
+                  key: const ValueKey<String>('composer-activity-tasks-section'),
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 2, 6, 4),
                       child: Row(
                         children: <Widget>[
-                          SizedBox(
-                            width: 18,
-                            child: activeSideChat?.channelId == sc.channelId
-                                ? Icon(BotSeatIcons.check, size: 14, color: p.text)
-                                : const SizedBox.shrink(),
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              sc.name.isEmpty ? s.temporarySession : sc.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.typography.body.copyWith(
-                                fontSize: 13.5,
-                                fontWeight: activeSideChat?.channelId == sc.channelId
-                                    ? uiWeight(FontWeight.w600)
-                                    : FontWeight.w400,
-                                color: sc.isOpen ? p.text : p.muted,
-                              ),
+                          Text(
+                            s.parallelTasks,
+                            style: theme.typography.caption.copyWith(
+                              fontSize: 11.5,
+                              fontWeight: uiWeight(FontWeight.w600),
+                              color: p.muted,
                             ),
                           ),
-                          if (!sc.isOpen) ...<Widget>[
-                            const SizedBox(width: 6),
-                            Text(
-                              s.sessionClosedBadge,
-                              style: theme.typography.caption.copyWith(fontSize: 10.5, color: p.muted),
-                            ),
-                          ],
-                          if (sc.activeTaskCount > 0) ...<Widget>[
-                            const SizedBox(width: 6),
-                            Container(
-                              width: 6.5,
-                              height: 6.5,
-                              decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
-                            ),
-                          ],
-                          if (sc.unreadCount > 0) ...<Widget>[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: p.notification,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Text(
-                                sc.unreadCount > 99 ? '99+' : '${sc.unreadCount}',
-                                style: theme.typography.badge.copyWith(fontSize: 10, fontWeight: FontWeight.w700),
+                          const Spacer(),
+                          _buildActivityCountChip(context, count: taskDisplayCount),
+                          if (finishedTasks.isNotEmpty) ...<Widget>[
+                            const SizedBox(width: 4),
+                            Semantics(
+                              button: true,
+                              label: s.clearFinishedTasks,
+                              child: GestureDetector(
+                                key: const ValueKey<String>('composer-tasks-clear-btn'),
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => unawaited(_clearFinishedParallelTasks(bot)),
+                                child: SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: Center(
+                                    child: Icon(BotSeatIcons.close, size: 13, color: p.muted),
+                                  ),
+                                ),
                               ),
                             ),
                           ],
                         ],
                       ),
                     ),
-                  ),
-                ],
+                    for (final task in primaryTasks)
+                      _buildActivityTaskRow(
+                        context,
+                        bot: bot,
+                        task: task,
+                        primaryDmChannelId: primaryDmChannelId,
+                      ),
+                    if (pastTasks.isNotEmpty) ...<Widget>[
+                      GestureDetector(
+                        key: const ValueKey<String>('composer-activity-history-toggle'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => setState(() => _taskHistoryExpanded = !_taskHistoryExpanded),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          child: Row(
+                            children: <Widget>[
+                              Icon(
+                                _taskHistoryExpanded ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight,
+                                size: 13,
+                                color: p.muted,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                s.taskHistoryToggle(pastTasks.length),
+                                style: theme.typography.caption.copyWith(color: p.muted),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (_taskHistoryExpanded)
+                        for (final task in pastTasks)
+                          _buildActivityTaskRow(
+                            context,
+                            bot: bot,
+                            task: task,
+                            primaryDmChannelId: primaryDmChannelId,
+                          ),
+                    ],
+                  ],
+                ),
+              if (showTasksSegment && showSideChatsSegment)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: SizedBox(height: 0.5, child: ColoredBox(color: p.separator)),
+                ),
+              if (showSideChatsSegment)
+                Column(
+                  key: const ValueKey<String>('composer-activity-side-chats-section'),
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 4),
+                      child: Row(
+                        children: <Widget>[
+                          Text(
+                            s.temporarySessions,
+                            style: theme.typography.caption.copyWith(
+                              fontSize: 11.5,
+                              fontWeight: uiWeight(FontWeight.w600),
+                              color: p.muted,
+                            ),
+                          ),
+                          const Spacer(),
+                          _buildActivityCountChip(context, count: visibleSideChats.length),
+                        ],
+                      ),
+                    ),
+                    // Primary DM option
+                    GestureDetector(
+                      key: const ValueKey<String>('composer-side-chat-option-primary'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        if (primaryDmChannelId != null) {
+                          unawaited(_switchToSession(
+                            bot: bot,
+                            targetChannelId: primaryDmChannelId,
+                            isSideChat: false,
+                          ));
+                        } else {
+                          _collapseActivityPopover();
+                        }
+                      },
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: activeSideChat == null ? p.surface.withValues(alpha: 0.72) : null,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        child: Row(
+                          children: <Widget>[
+                            SizedBox(
+                              width: 18,
+                              child: activeSideChat == null
+                                  ? Icon(BotSeatIcons.check, size: 14, color: p.link)
+                                  : const SizedBox.shrink(),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                s.primaryChat,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.typography.body.copyWith(
+                                  fontSize: 13,
+                                  fontWeight: activeSideChat == null ? uiWeight(FontWeight.w600) : FontWeight.w400,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    for (final sc in visibleSideChats) ...<Widget>[
+                      const SizedBox(height: 2),
+                      Row(
+                        key: ValueKey<String>('composer-side-chat-row-${sc.channelId}'),
+                        children: <Widget>[
+                          Expanded(
+                            child: GestureDetector(
+                              key: ValueKey<String>('composer-side-chat-option-${sc.channelId}'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => unawaited(_switchToSession(
+                                bot: bot,
+                                targetChannelId: sc.channelId,
+                                isSideChat: true,
+                                reopenIfClosed: true,
+                              )),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: activeSideChat?.channelId == sc.channelId
+                                      ? p.surface.withValues(alpha: 0.72)
+                                      : null,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                child: Row(
+                                  children: <Widget>[
+                                    SizedBox(
+                                      width: 18,
+                                      child: activeSideChat?.channelId == sc.channelId
+                                          ? Icon(BotSeatIcons.check, size: 14, color: p.link)
+                                          : const SizedBox.shrink(),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          Text(
+                                            sc.name.isEmpty ? s.temporarySession : sc.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: theme.typography.body.copyWith(
+                                              fontSize: 13,
+                                              fontWeight: activeSideChat?.channelId == sc.channelId
+                                                  ? uiWeight(FontWeight.w600)
+                                                  : FontWeight.w400,
+                                              color: sc.isOpen ? p.text : p.muted,
+                                            ),
+                                          ),
+                                          if (!sc.isOpen)
+                                            Text(
+                                              s.sessionClosedBadge,
+                                              style: theme.typography.caption.copyWith(fontSize: 10.5, color: p.muted),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (sc.activeTaskCount > 0 ||
+                                        (currentChannelRunning && sc.channelId == _activeChannelId)) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        width: 6.5,
+                                        height: 6.5,
+                                        decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
+                                      ),
+                                    ],
+                                    if (sc.unreadCount > 0) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: p.notification,
+                                          borderRadius: BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          sc.unreadCount > 99 ? '99+' : '${sc.unreadCount}',
+                                          style: theme.typography.badge.copyWith(fontSize: 10, fontWeight: FontWeight.w700),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          GestureDetector(
+                            key: ValueKey<String>('composer-side-chat-menu-${sc.channelId}'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              _collapseActivityPopover();
+                              unawaited(showSideChatActionsSheet(
+                                context,
+                                botId: bot.id,
+                                sideChat: sc,
+                                onDeleted: () {
+                                  if (mounted &&
+                                      _activeChannelId == sc.channelId &&
+                                      primaryDmChannelId != null) {
+                                    unawaited(_switchToSession(
+                                      bot: bot,
+                                      targetChannelId: primaryDmChannelId,
+                                      isSideChat: false,
+                                    ));
+                                  }
+                                },
+                              ));
+                            },
+                            child: SizedBox(
+                              width: 28,
+                              height: 30,
+                              child: Center(
+                                child: Icon(BotSeatIcons.dots, size: 14, color: p.muted),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
             ],
           ),
         ),
@@ -1408,15 +1792,15 @@ class _ChatScreenState extends State<ChatScreen> {
 
     final isRobotDmOrSideChat = !isGroupChat && bot != null;
     final showSpec023Ui = isRobotDmOrSideChat && (!controller.sideChatsUnsupported || !controller.tasksUnsupported);
-    final botSideChats = isRobotDmOrSideChat ? controller.sideChatsFor(bot.id) : const <SideChatSummary>[];
-    final botAllTasks = isRobotDmOrSideChat ? controller.parallelTasksFor(bot.id) : const <BotTaskSummary>[];
-    final visibleChannelTasks = isRobotDmOrSideChat
-        ? controller
-            .parallelTasksForChannel(bot.id, _activeChannelId)
-            .where((t) => t.isVisibleAboveComposer)
-            .toList(growable: false)
+    final visibleSideChats = (isRobotDmOrSideChat && !controller.sideChatsUnsupported)
+        ? controller.sideChatsFor(bot.id)
+        : const <SideChatSummary>[];
+    final visibleBotTasks = (isRobotDmOrSideChat && !controller.tasksUnsupported)
+        ? controller.parallelTasksFor(bot.id)
         : const <BotTaskSummary>[];
-    final activeOrUnreadBotTasksCount = botAllTasks.where((t) => t.isActive || t.hasUnreadResult).length;
+    final showActivityCapsule = isRobotDmOrSideChat && (visibleBotTasks.isNotEmpty || visibleSideChats.isNotEmpty);
+    final activityExpanded = showActivityCapsule && _activityPopoverExpanded;
+    final showHeaderSessionBar = showSpec023Ui && activeSideChat != null;
 
     final effectiveMediaHooks = _resolveMediaHooks(controller, live, bot?.id);
     final botsById = <String, BotProfile>{for (final b in controller.bots) b.id: b};
@@ -1476,31 +1860,33 @@ class _ChatScreenState extends State<ChatScreen> {
         ? (botDisplayName ?? title)
         : title;
 
-    final Widget? aboveComposerLeading = showSpec023Ui
-        ? _buildAboveComposerBar(
+    final currentChannelRunning = _streaming || effectiveRuns.isNotEmpty;
+    final Widget? aboveComposerTrailing = showActivityCapsule
+        ? _buildActivityCapsule(
             context,
-            controller: controller,
-            bot: bot,
-            sideChats: botSideChats,
-            visibleTasks: visibleChannelTasks,
-            primaryDmChannelId: primaryDmChannelId,
+            visibleTasks: visibleBotTasks,
+            visibleSideChats: visibleSideChats,
+            activeSideChat: activeSideChat,
+            currentChannelRunning: currentChannelRunning,
           )
         : null;
-    final Widget? aboveComposerPopup = (showSpec023Ui && !controller.sideChatsUnsupported && _sideChatsExpanded)
-        ? _buildSideChatsUpwardPopover(
+    final Widget? aboveComposerPopup = activityExpanded
+        ? _buildActivityPopover(
             context,
             bot: bot,
-            sideChats: botSideChats,
+            visibleTasks: visibleBotTasks,
+            visibleSideChats: visibleSideChats,
             activeSideChat: activeSideChat,
             primaryDmChannelId: primaryDmChannelId,
+            currentChannelRunning: currentChannelRunning,
           )
         : null;
 
     return PopScope(
-      canPop: !_sideChatsExpanded,
+      canPop: !activityExpanded,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _sideChatsExpanded) {
-          _collapseSideChats();
+        if (!didPop && activityExpanded) {
+          _collapseActivityPopover();
         }
       },
       child: GlassBudgetScope(
@@ -1512,8 +1898,8 @@ class _ChatScreenState extends State<ChatScreen> {
                 child: _ChatThreadList(
                   controller: _scrollController,
                   items: reversedItems,
-                  extraTop: showSpec023Ui ? 34 : 0,
-                  extraBottom: (_quote != null ? 44 : 0) + (showSpec023Ui ? 36 : 0),
+                  extraTop: showHeaderSessionBar ? 34 : 0,
+                  extraBottom: (_quote != null ? 44 : 0) + (showActivityCapsule ? 36 : 0),
                 ),
               ),
               // Thin status-bar / home-indicator veils only (zero live-blur budget cost): content must
@@ -1551,8 +1937,8 @@ class _ChatScreenState extends State<ChatScreen> {
                     icon: BotSeatIcons.chevronLeft,
                     semanticLabel: s.back,
                     onPressed: () {
-                      if (_sideChatsExpanded) {
-                        _collapseSideChats();
+                      if (activityExpanded) {
+                        _collapseActivityPopover();
                       } else {
                         Navigator.of(context).maybePop();
                       }
@@ -1586,8 +1972,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   ],
                 ),
               ),
-              // Compact robot chat-header session shortcut bar (zero live blur cost).
-              if (showSpec023Ui)
+              // Compact temporary-session header bar (shown only while inside a temporary session).
+              if (showHeaderSessionBar)
                 Positioned(
                   top: safeTop + BotSeatMetrics.topBarSafeGap + BotSeatMetrics.topBarHeight + 6,
                   left: BotSeatMetrics.barSideInset,
@@ -1617,16 +2003,14 @@ class _ChatScreenState extends State<ChatScreen> {
                               mainAxisSize: MainAxisSize.min,
                               children: <Widget>[
                                 Icon(
-                                  activeSideChat != null ? BotSeatIcons.message : BotSeatIcons.house,
+                                  BotSeatIcons.message,
                                   size: 13,
                                   color: p.text2,
                                 ),
                                 const SizedBox(width: 5),
                                 Flexible(
                                   child: Text(
-                                    activeSideChat != null
-                                        ? (activeSideChat.name.isEmpty ? s.temporarySession : activeSideChat.name)
-                                        : s.primaryChat,
+                                    activeSideChat.name.isEmpty ? s.temporarySession : activeSideChat.name,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: theme.typography.caption.copyWith(
@@ -1643,7 +2027,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                         ),
                       ),
-                      if (activeSideChat != null && primaryDmChannelId != null) ...<Widget>[
+                      if (primaryDmChannelId != null) ...<Widget>[
                         const SizedBox(width: 6),
                         GestureDetector(
                           key: const ValueKey<String>('chat-header-return-primary'),
@@ -1707,56 +2091,16 @@ class _ChatScreenState extends State<ChatScreen> {
                             child: Icon(BotSeatIcons.dots, size: 14, color: p.text2),
                           ),
                         ),
-                      ] else if (!controller.tasksUnsupported && activeOrUnreadBotTasksCount > 0) ...<Widget>[
-                        const SizedBox(width: 6),
-                        GestureDetector(
-                          key: const ValueKey<String>('chat-header-tasks-pill'),
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => unawaited(_showHeaderSessionsAndTasksSheet(
-                            context,
-                            bot: bot,
-                            primaryDmChannelId: primaryDmChannelId,
-                            activeSideChat: activeSideChat,
-                          )),
-                          child: Container(
-                            height: 28,
-                            padding: const EdgeInsets.symmetric(horizontal: 9),
-                            decoration: BoxDecoration(
-                              color: p.card.withValues(alpha: 0.94),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(color: p.hairline, width: 0.75),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Container(
-                                  width: 6.5,
-                                  height: 6.5,
-                                  decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  '${s.parallelTasks} $activeOrUnreadBotTasksCount',
-                                  style: theme.typography.caption.copyWith(
-                                    fontSize: 11.5,
-                                    fontWeight: uiWeight(FontWeight.w600),
-                                    color: p.text,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
                       ],
                     ],
                   ),
                 ),
-              if (_sideChatsExpanded)
+              if (activityExpanded)
                 Positioned.fill(
                   child: GestureDetector(
-                    key: const ValueKey<String>('composer-side-chats-backdrop'),
+                    key: const ValueKey<String>('composer-activity-backdrop'),
                     behavior: HitTestBehavior.translucent,
-                    onTap: _collapseSideChats,
+                    onTap: _collapseActivityPopover,
                     child: const SizedBox.expand(),
                   ),
                 ),
@@ -1779,9 +2123,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   onManageStoragePlugins: () => Navigator.of(context).pushNamed(AppRoutes.plugins),
                   onSend: (sub) => _handleSend(controller, conv, sub),
                   aboveComposerPopup: aboveComposerPopup,
-                  aboveComposerLeading: aboveComposerLeading,
-                  // Shares the composer's backdrop group: steady state stays at
-                  // 2/3 live glass slots, leaving one free for composer sheets.
+                  // Centered jump-to-bottom button shares the composer's backdrop group
+                  // so steady state stays within the 2/3 live glass slot budget.
                   aboveComposerCenter: (_showScrollToBottom || (!_followStream && _streaming))
                       ? SizedBox(
                           width: 40,
@@ -1796,6 +2139,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                         )
                       : null,
+                  aboveComposerTrailing: aboveComposerTrailing,
                 ),
               ),
             ],
