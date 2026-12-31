@@ -915,6 +915,7 @@ impl Spec011CollabRepo {
             FROM channel_messages m
             LEFT JOIN channel_read_states r ON r.channel_id = m.channel_id
             WHERE m.channel_id = $1
+              AND m.sender_kind <> 'system'
               AND m.sequence > COALESCE(r.last_read_sequence, 0)
             "#,
         )

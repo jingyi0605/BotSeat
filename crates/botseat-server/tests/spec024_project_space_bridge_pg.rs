@@ -979,6 +979,91 @@ async fn local_project_endpoints_human_session_forwarding_primary_bot_reporting_
     assert!(list_body["projects"][0]["localChannelId"].is_string());
     assert_eq!(list_body["projects"][0]["unreadCount"], json!(0));
 
+    // 2b. System notices do not count as unread; a relayed human post does, and opening the
+    // project (POST /api/v0/channels/{id}/read with empty cursors) clears it even though the
+    // post created no channel notification.
+    let local_cid: Uuid = list_body["projects"][0]["localChannelId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let collab_repo = botseat_db::Spec011CollabRepo::new(app.pool.clone());
+    collab_repo
+        .upsert_project_channel_message(
+            local_cid,
+            "hub-msg-system-1",
+            None,
+            "system",
+            None,
+            "Bob's primary bot joined the project",
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    let unread_after = |body: &Value| body["projects"][0]["unreadCount"].clone();
+    let list_body = response_json(
+        app.send(user_req(
+            Method::GET,
+            "/api/enterprise/projects",
+            &token,
+            None,
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        unread_after(&list_body),
+        json!(0),
+        "system notices are not unread"
+    );
+    collab_repo
+        .upsert_project_channel_message(
+            local_cid,
+            "hub-msg-human-1",
+            None,
+            "user",
+            None,
+            "Hello from Bob",
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    let list_body = response_json(
+        app.send(user_req(
+            Method::GET,
+            "/api/enterprise/projects",
+            &token,
+            None,
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(unread_after(&list_body), json!(1));
+    let read_resp = app
+        .send(user_req(
+            Method::POST,
+            &format!("/api/v0/channels/{local_cid}/read"),
+            &token,
+            Some(json!({ "throughSequence": "", "throughNotificationSequence": "" })),
+        ))
+        .await;
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let list_body = response_json(
+        app.send(user_req(
+            Method::GET,
+            "/api/enterprise/projects",
+            &token,
+            None,
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        unread_after(&list_body),
+        json!(0),
+        "mark-read clears project unread"
+    );
+
     // 3. POST /api/enterprise/projects/{id}/seats/{seatId}/authorization auto-fills primary bot info
     let auth_resp = app
         .send(user_req(

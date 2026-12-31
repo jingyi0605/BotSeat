@@ -2786,9 +2786,12 @@ export function WorkspaceShell({
                 }}
                 onMarkRead={(cid) => {
                   const u = serverUnread?.[cid];
-                  if (api?.markChannelRead && u) {
+                  // Project messages (e.g. system notices or relayed human posts) may not create
+                  // channel notifications, so also mark read when the project itself reports unread.
+                  // Empty cursors let the server advance to the latest message/notification.
+                  if (api?.markChannelRead && (u || selectedProject.unreadCount > 0)) {
                     void api
-                      .markChannelRead(cid, u.throughSequence, u.throughNotificationSequence)
+                      .markChannelRead(cid, u?.throughSequence ?? "", u?.throughNotificationSequence ?? "")
                       .then(() => {
                         refreshUnread();
                         reloadEnterpriseProjects();
