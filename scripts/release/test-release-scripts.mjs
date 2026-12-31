@@ -234,8 +234,10 @@ function hostAssetName() {
   return `botseat-${os}-${arch}`;
 }
 
-// Mock github.com + api.github.com serving one repository with the given published tags.
-async function startMockGithub({ stableTag = null, tags = [], cliScript }) {
+// Mock github.com + api.github.com serving one repository with the given published tags,
+// listed in the given order (GitHub listings are not SemVer-ordered). `atom: false` makes
+// releases.atom fail so the api.github.com fallback is exercised.
+async function startMockGithub({ stableTag = null, tags = [], cliScript, atom = true }) {
   const assetName = hostAssetName();
   const hash = createHash("sha256").update(cliScript).digest("hex");
   const repoPath = "/jingyi0605/BotSeat";
@@ -252,7 +254,12 @@ async function startMockGithub({ stableTag = null, tags = [], cliScript }) {
       res.end("<html></html>");
       return;
     }
-    if (req.url === `${repoPath}/releases.atom`) {
+    if (req.url === `/repos${repoPath}/releases?per_page=20`) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(tags.map((t) => ({ tag_name: t, draft: false, prerelease: t.includes("-") }))));
+      return;
+    }
+    if (req.url === `${repoPath}/releases.atom` && atom) {
       res.writeHead(200, { "Content-Type": "application/atom+xml" });
       res.end(tags.map((t) => `<link href="https://github.com${repoPath}/releases/tag/${t}"/>`).join("\n"));
       return;
@@ -376,6 +383,55 @@ test("install.sh falls back to the latest beta when no stable release exists, an
     gh.server.close();
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("install.sh picks the highest SemVer beta, not the first listed, from releases.atom and the API fallback", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX install.sh test skipped on Windows");
+    return;
+  }
+  const cliScript = '#!/bin/sh\necho "FAKE_CLI:$*"\nexit 0\n';
+  // GitHub currently lists v0.1.0-beta.9 ahead of v0.1.0-beta.10.
+  const tags = ["v0.1.0-beta.9", "v0.1.0-beta.10", "v0.1.0-beta.8"];
+  for (const atom of [true, false]) {
+    const gh = await startMockGithub({ stableTag: null, tags, cliScript, atom });
+    const work = mkdtempSync(join(tmpdir(), "botseat-install-sh-semver-"));
+    try {
+      const env = {
+        ...process.env,
+        HOME: join(work, "home"),
+        SHELL: "/bin/sh",
+        BOTSEAT_BIN_DIR: join(work, "bin"),
+        BOTSEAT_GITHUB_BASE_URL: gh.base,
+        BOTSEAT_GITHUB_API_BASE_URL: gh.base,
+        BOTSEAT_UPDATE_CHANNEL: "beta",
+        BOTSEAT_VERSION: "",
+      };
+      const run = await runAsync("sh", [join(REPO_ROOT, "scripts/release/install.sh"), "--no-setup"], { env });
+      assert.equal(run.status, 0, `atom=${atom}\n${run.stdout}\n${run.stderr}`);
+      assert.match(run.stdout, /Version v0\.1\.0-beta\.10 \(latest beta\)/, `atom=${atom}\n${run.stdout}`);
+      assert.ok(gh.requests.includes("/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10/SHA256SUMS"));
+      assert.equal(gh.requests.includes("/repos/jingyi0605/BotSeat/releases?per_page=20"), !atom);
+    } finally {
+      gh.server.close();
+      rmSync(work, { recursive: true, force: true });
+    }
+  }
+});
+
+test("install.ps1 picks the highest SemVer release tag (runs where pwsh is available)", async (t) => {
+  const probe = await runAsync("pwsh", ["-NoProfile", "-Command", "exit 0"], {}).catch(() => null);
+  if (!probe || probe.status !== 0) {
+    t.skip("pwsh not installed");
+    return;
+  }
+  const run = await runAsync(
+    "pwsh",
+    ["-NoProfile", "-File", join(REPO_ROOT, "scripts/release/test-install-ps1-tags.ps1")],
+    {},
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /10\/10 cases passed/);
 });
 
 test("install.ps1 targets botseat-windows-x86_64.exe, verifies SHA256SUMS, and supports custom base URL and beta channel", () => {

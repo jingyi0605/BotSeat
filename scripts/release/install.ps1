@@ -76,18 +76,64 @@ if ($bundledReleaseTag -notmatch '^v[0-9]') { $bundledReleaseTag = $null }
 
 TLog "installer: os=windows arch=$architecture repo=$repository requested_version=$requestedVersion channel=$updateChannel channel_explicit=$channelExplicit bundled_tag=$bundledReleaseTag custom_base=$releaseBaseOverride"
 
+# Compare two vX.Y.Z[-pre][+build] tags by SemVer precedence; returns -1, 0 or 1.
+function Compare-ReleaseTag([string]$Left, [string]$Right) {
+  $pattern = '^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?'
+  $a = [regex]::Match($Left, $pattern)
+  $b = [regex]::Match($Right, $pattern)
+  for ($i = 1; $i -le 3; $i++) {
+    $x = [long]$a.Groups[$i].Value
+    $y = [long]$b.Groups[$i].Value
+    if ($x -ne $y) { if ($x -gt $y) { return 1 } else { return -1 } }
+  }
+  $preA = $a.Groups[4].Value
+  $preB = $b.Groups[4].Value
+  if ($preA -ceq $preB) { return 0 }
+  if (-not $preA) { return 1 }
+  if (-not $preB) { return -1 }
+  $partsA = $preA.Split('.')
+  $partsB = $preB.Split('.')
+  for ($i = 0; $i -lt [Math]::Min($partsA.Length, $partsB.Length); $i++) {
+    $x = $partsA[$i]
+    $y = $partsB[$i]
+    if ($x -ceq $y) { continue }
+    $xNumeric = $x -match '^\d+$'
+    $yNumeric = $y -match '^\d+$'
+    if ($xNumeric -and $yNumeric) { if ([long]$x -gt [long]$y) { return 1 } else { return -1 } }
+    if ($xNumeric) { return -1 }
+    if ($yNumeric) { return 1 }
+    if ([string]::CompareOrdinal($x, $y) -gt 0) { return 1 } else { return -1 }
+  }
+  if ($partsA.Length -gt $partsB.Length) { return 1 }
+  if ($partsA.Length -lt $partsB.Length) { return -1 }
+  return 0
+}
+
+# Highest vX.Y.Z* tag by SemVer precedence, or $null. GitHub listings are not SemVer-ordered
+# (e.g. v0.1.0-beta.9 before v0.1.0-beta.10), so never trust the first entry.
+function Select-NewestReleaseTag([string[]]$Tags) {
+  $best = $null
+  foreach ($tag in $Tags) {
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+') { continue }
+    if (-not $best -or (Compare-ReleaseTag $tag $best) -gt 0) { $best = $tag }
+  }
+  return $best
+}
+
 # Newest published vX.Y.Z* tag (including prereleases), or $null.
 function Find-BetaTag {
   try {
     $atom = (Invoke-WebRequest "https://github.com/$repository/releases.atom" -UseBasicParsing).Content
-    $m = [regex]::Match($atom, '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^"<]*)')
-    if ($m.Success) { TLog "beta lookup: releases.atom -> $($m.Groups[1].Value)"; return $m.Groups[1].Value }
+    $atomTags = [regex]::Matches($atom, '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^"<]*)') | ForEach-Object { $_.Groups[1].Value }
+    $tag = Select-NewestReleaseTag @($atomTags)
+    if ($tag) { TLog "beta lookup: releases.atom -> $tag"; return $tag }
   } catch { TLog "beta lookup: releases.atom failed: $($_.Exception.Message)" }
   try {
     $releases = Invoke-RestMethod "https://api.github.com/repos/$repository/releases?per_page=20"
-    $candidate = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | Select-Object -First 1
-    TLog "beta lookup: api.github.com -> $($candidate.tag_name)"
-    if ($candidate -and $candidate.tag_name) { return $candidate.tag_name }
+    $apiTags = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | ForEach-Object { $_.tag_name }
+    $tag = Select-NewestReleaseTag @($apiTags)
+    TLog "beta lookup: api.github.com -> $tag"
+    if ($tag) { return $tag }
   } catch { TLog "beta lookup: api.github.com failed: $($_.Exception.Message)" }
   return $null
 }
