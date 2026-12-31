@@ -1011,6 +1011,51 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
+  /// 7b. `DELETE /api/v0/bots/{botId}/tasks/{taskId}`
+  Future<void> deleteBotParallelTask(String botId, String taskId) async {
+    controller.removeBotParallelTask(botId, taskId);
+    ChatDraftStore.instance.clear('task:$taskId');
+    if (!controller.isLive) return;
+    try {
+      await apiRequest(
+        method: 'DELETE',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks/${Uri.encodeComponent(taskId)}',
+      );
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotParallelTasks(botId));
+        return;
+      }
+      debugPrint('[LiveBackendService] deleteBotParallelTask($botId, $taskId) failed: $err');
+    }
+  }
+
+  /// 7c. `DELETE /api/v0/bots/{botId}/tasks` — clear all finished parallel tasks.
+  Future<void> clearFinishedBotTasks(String botId) async {
+    final finishedIds = controller
+        .parallelTasksFor(botId)
+        .where((t) => !t.isActive)
+        .map((t) => t.id)
+        .toList(growable: false);
+    for (final id in finishedIds) {
+      controller.removeBotParallelTask(botId, id);
+      ChatDraftStore.instance.clear('task:$id');
+    }
+    if (!controller.isLive) return;
+    try {
+      await apiRequest(
+        method: 'DELETE',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks',
+      );
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotParallelTasks(botId));
+        return;
+      }
+      debugPrint('[LiveBackendService] clearFinishedBotTasks($botId) failed: $err');
+    }
+  }
+
   /// 8. `GET /api/v0/bots/{botId}/side-chats`
   Future<List<SideChatSummary>> fetchBotSideChats(String botId) async {
     if (!controller.isLive) return controller.sideChatsFor(botId);
