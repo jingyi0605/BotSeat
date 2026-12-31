@@ -3460,6 +3460,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       plugins: Array.isArray(raw?.plugins) ? raw.plugins.map(normalizePluginItem) : [],
       lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 20,
       tools: Array.isArray(raw?.tools) ? raw.tools : [],
+      ...(typeof raw?.managed === "boolean" ? { managed: raw.managed } : {}),
+      ...(raw?.policyStatus === "synced" || raw?.policyStatus === "unavailable"
+        ? { policyStatus: raw.policyStatus }
+        : {}),
+      ...(typeof raw?.policyVersion === "number" ? { policyVersion: raw.policyVersion } : {}),
+      ...(typeof raw?.allowCustomMcp === "boolean"
+        ? { allowCustomMcp: raw.allowCustomMcp }
+        : {}),
       ...(typeof raw?.allowCustomPluginSources === "boolean"
         ? { allowCustomPluginSources: raw.allowCustomPluginSources }
         : {}),
@@ -6613,6 +6621,11 @@ function normalizePluginItem(raw: unknown): PluginItem {
     connected: r.connected === true || connectionStatus === "ready",
     authKind,
     enterpriseLocked: r.enterpriseLocked === true ? true : undefined,
+    enterpriseManaged: r.enterpriseManaged === true ? true : undefined,
+    sourceOrigin: typeof r.sourceOrigin === "string" && r.sourceOrigin.trim() ? r.sourceOrigin.trim() : undefined,
+    credentialMode: typeof r.credentialMode === "string" && r.credentialMode.trim() ? r.credentialMode.trim() : undefined,
+    revokedByPolicy: r.revokedByPolicy === true ? true : undefined,
+    canUninstall: typeof r.canUninstall === "boolean" ? r.canUninstall : undefined,
     version: str(r.version),
     category,
     featured: r.featured === true,

@@ -1326,6 +1326,11 @@ export interface PluginItem {
   connected: boolean;
   authKind: "oauth" | "qr" | "api_key" | "none";
   enterpriseLocked?: boolean;
+  enterpriseManaged?: boolean;
+  sourceOrigin?: string;
+  credentialMode?: string;
+  revokedByPolicy?: boolean;
+  canUninstall?: boolean;
   version: string;
   /** Fixed marketplace category (see `PLUGIN_CATEGORY_IDS`). */
   category?: PluginCategoryId;
@@ -1920,6 +1925,10 @@ export interface PluginCenterSnapshot {
   plugins: PluginItem[];
   lazyThreshold: number;
   tools: LazyToolEntry[];
+  managed?: boolean;
+  policyStatus?: "synced" | "unavailable";
+  policyVersion?: number | null;
+  allowCustomMcp?: boolean;
   allowCustomPluginSources?: boolean;
 }
 
