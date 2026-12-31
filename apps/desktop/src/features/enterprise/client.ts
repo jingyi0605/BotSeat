@@ -157,6 +157,10 @@ export function normalizeDelegation(raw: unknown): DelegationView {
   };
 }
 
+export function directoryPosition(department: unknown, jobTitle: unknown): string {
+  return [optStr(department)?.trim(), optStr(jobTitle)?.trim()].filter(Boolean).join(" / ");
+}
+
 export function normalizeDirectoryMember(raw: unknown): DirectoryMember {
   const o = rec(raw);
   const memberType = str(pick(o, "memberType", "role"), "member").toLowerCase();
@@ -165,9 +169,10 @@ export function normalizeDirectoryMember(raw: unknown): DirectoryMember {
     userId: str(pick(o, "userId", "memberId", "id")),
     displayName: str(pick(o, "displayName", "name", "username", "userId", "memberId")),
     memberType,
+    instanceStatus: o.instanceStatus === "online" || o.instanceStatus === "working" ? o.instanceStatus : "offline",
     // Guests can never receive delegations, whatever Hub says.
     delegatable: memberType !== "guest" && (typeof explicit === "boolean" ? explicit : true),
-    title: optStr(pick(o, "title", "jobTitle", "department")),
+    title: directoryPosition(o.department, optStr(o.jobTitle) ?? o.title) || null,
   };
 }
 
@@ -329,6 +334,7 @@ export interface KnowledgeDownload {
 }
 
 const BASE = "/api/enterprise";
+export const DELEGATION_DIRECTORY = BASE + "/collab/directory?forDelegation=true";
 const enc = encodeURIComponent;
 const jsonBody = (body: unknown): RequestInit => ({ body: JSON.stringify(body) });
 
@@ -371,9 +377,9 @@ export function createEnterpriseClient(api: WorkspaceApi | null) {
 
   return {
     // ---- collaboration ----
-    async listDelegations(direction?: DelegationDirection): Promise<DelegationView[]> {
+    async listDelegations(direction?: DelegationDirection, signal?: AbortSignal): Promise<DelegationView[]> {
       const qs = direction ? `?direction=${direction}` : "";
-      const raw = await get<unknown>(`${BASE}/collab/delegations${qs}`);
+      const raw = await requestJson<unknown>(`${BASE}/collab/delegations${qs}`, { method: "GET", signal });
       return listFrom(raw, "delegations").map(normalizeDelegation);
     },
     async createDelegation(input: CreateDelegationInput): Promise<DelegationView> {
@@ -411,6 +417,10 @@ export function createEnterpriseClient(api: WorkspaceApi | null) {
     },
 
     // ---- directory & channels ----
+    async delegationDirectory(): Promise<DirectoryMember[]> {
+      const raw = await get<unknown>(DELEGATION_DIRECTORY);
+      return listFrom(raw, "members").map(normalizeDirectoryMember);
+    },
     async directory(query?: string): Promise<DirectoryMember[]> {
       const q = query?.trim();
       const raw = await get<unknown>(`${BASE}/collab/directory${q ? `?q=${enc(q)}` : ""}`);

@@ -83,7 +83,10 @@ export interface DelegationView {
   updatedAt: string;
 }
 
+export type InstanceStatus = "online" | "working" | "offline";
+
 export interface DirectoryMember {
+  instanceStatus: InstanceStatus;
   userId: string;
   displayName: string;
   memberType: string;
@@ -251,7 +254,7 @@ export interface CreateDelegationInput {
   title: string;
   instructions: string;
   riskLevel: "low" | "medium" | "high";
-  scopeCeiling?: { projectId?: string; allowedResources: string[]; maxForwardDepth: number };
+  scopeCeiling?: { projectId?: string; allowedResources: string[] };
   idempotencyKey: string;
 }
 

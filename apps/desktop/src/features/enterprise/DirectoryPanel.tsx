@@ -1,20 +1,22 @@
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, SearchInput } from "../../components/ui";
+import type { DraftColleague } from "../../lib/chat-drafts";
 import type { EnterpriseClient } from "./client";
-import { EmptyState, ErrorBar, PanelHeader, useLoad, type EntT } from "./shared";
+import { EmptyState, ErrorBar, InstanceStatusDot, PanelHeader, useLoad, type EntT } from "./shared";
 
 export interface DirectoryPanelProps {
   client: EnterpriseClient;
   t: EntT;
   paused: boolean;
   onDelegate: (userId: string) => void;
+  onChat?: (prompt: string, colleague: DraftColleague) => void;
 }
 
 /**
  * Colleague directory. Only identity fields are rendered: remote bot ids, bot links and
  * "control bot" affordances never appear (the server strips them; the UI never reads them).
  */
-export function DirectoryPanel({ client, t, paused, onDelegate }: DirectoryPanelProps) {
+export function DirectoryPanel({ client, t, paused, onDelegate, onChat }: DirectoryPanelProps) {
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   useEffect(() => {
@@ -22,6 +24,11 @@ export function DirectoryPanel({ client, t, paused, onDelegate }: DirectoryPanel
     return () => window.clearTimeout(id);
   }, [query]);
   const list = useLoad(() => client.directory(debounced), true, [client, debounced]);
+  useEffect(() => {
+    if (paused || list.loading) return;
+    const timer = window.setTimeout(list.reload, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [paused, list.loading, list.reload]);
 
   return (
     <div data-testid="enterprise-directory">
@@ -57,6 +64,9 @@ export function DirectoryPanel({ client, t, paused, onDelegate }: DirectoryPanel
                   <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">
                     {m.displayName}
                   </span>
+                  {m.memberType !== "guest" && (
+                    <InstanceStatusDot status={paused || list.error ? "offline" : m.instanceStatus} t={t} />
+                  )}
                   <Badge tone={m.memberType === "guest" ? "warning" : "neutral"} size="sm">
                     {m.memberType === "guest" ? t("memberGuest") : t("memberMember")}
                   </Badge>
@@ -69,7 +79,11 @@ export function DirectoryPanel({ client, t, paused, onDelegate }: DirectoryPanel
                 size="sm"
                 disabled={paused || !m.delegatable}
                 title={m.delegatable ? undefined : t("guestCannotDelegate")}
-                onClick={() => onDelegate(m.userId)}
+                onClick={() => onChat
+                  ? onChat(t("chatPromptFor", { name: m.displayName }), {
+                      userId: m.userId, displayName: m.displayName, description: m.title ?? "",
+                    })
+                  : onDelegate(m.userId)}
               >
                 {t("delegateToThem")}
               </Button>

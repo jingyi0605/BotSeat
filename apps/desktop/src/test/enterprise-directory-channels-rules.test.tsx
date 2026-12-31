@@ -18,7 +18,7 @@ function wrap(node: React.ReactNode) {
 describe("DirectoryPanel", () => {
   const members = {
     members: [
-      { userId: "carol", displayName: "Carol", memberType: "member", delegatable: true, title: "Designer", botId: "secret-bot", instanceUrl: "https://hub.invalid" },
+      { userId: "carol", displayName: "Carol", memberType: "member", delegatable: true, title: "Designer", instanceStatus: "working", botId: "secret-bot", instanceUrl: "https://hub.invalid" },
       { userId: "guest-1", displayName: "Visitor", memberType: "guest", delegatable: true },
     ],
   };
@@ -29,12 +29,14 @@ describe("DirectoryPanel", () => {
     wrap(<DirectoryPanel client={createEnterpriseClient(fake.api)!} t={t} paused={false} onDelegate={onDelegate} />);
     const carol = await screen.findByTestId("member-carol");
     expect(carol).toHaveTextContent("Designer");
+    expect(within(carol).getByTitle(T("instanceWorking"))).toBeVisible();
     expect(carol.textContent).not.toMatch(/secret-bot|hub\.invalid/);
     fireEvent.click(within(carol).getByRole("button", { name: T("delegateToThem") }));
     expect(onDelegate).toHaveBeenCalledWith("carol");
     const guest = screen.getByTestId("member-guest-1");
     expect(within(guest).getByRole("button", { name: T("delegateToThem") })).toBeDisabled();
     expect(guest).toHaveTextContent(T("guestCannotDelegate"));
+    expect(within(guest).queryByRole("img")).toBeNull();
   });
 
   it("debounces the search and sends it as the q parameter", async () => {
@@ -51,6 +53,7 @@ describe("DirectoryPanel", () => {
     const fake = fakeEnterpriseApi({ [`GET ${C}/directory`]: members });
     wrap(<DirectoryPanel client={createEnterpriseClient(fake.api)!} t={t} paused onDelegate={() => {}} />);
     const carol = await screen.findByTestId("member-carol");
+    expect(within(carol).getByTitle(T("instanceOffline"))).toBeVisible();
     expect(within(carol).getByRole("button", { name: T("delegateToThem") })).toBeDisabled();
   });
 });

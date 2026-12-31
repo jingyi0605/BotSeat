@@ -1741,10 +1741,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     channelId: string,
     content: string,
     replyToId?: string | null,
-    options?: {
-      clientId?: string;
-      attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
-    },
+    options?: Parameters<WorkspaceApi["sendChannelMessage"]>[3],
   ): Promise<ChatMessage> {
     const snap = this.channels[channelId] ?? { channelId, messages: [] };
     this.channels[channelId] = snap;
@@ -1775,6 +1772,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       content,
       createdAt: new Date().toISOString(),
       nonce: options?.clientId,
+      ...(options?.delegationRecipientId && { metadata: { delegationRecipientId: options.delegationRecipientId } }),
       readReceipt: true,
       attachments: attachments.length > 0 ? attachments : undefined,
       replyTo: replyTarget
