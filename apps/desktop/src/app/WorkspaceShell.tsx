@@ -119,7 +119,7 @@ const LazyEnterpriseCenterModal = lazyWithRetry(() =>
 );
 import { nextActivityFocusSeq } from "../features/activity/BotActivityLog";
 import { BotInspector } from "../features/workspace/BotInspector";
-import { toChatDraftReply } from "../lib/chat-drafts";
+import { toChatDraftReply, type DraftColleague } from "../lib/chat-drafts";
 import { ComposerSessionBar } from "../features/workspace/ComposerSessionBar";
 import { TaskConversationPane } from "../features/workspace/TaskConversationPane";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
@@ -1202,7 +1202,7 @@ export function WorkspaceShell({
   }, [bridge]);
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
   useEffect(() => { setPreviewDoc(null); }, [selectedChannelId, session?.authScope]);
-  const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string; file?: IncomingAttachmentFile } | null>(null);
+  const [queuedPrompt, setQueuedPrompt] = useState<{ botId?: string; id: number; text: string; file?: IncomingAttachmentFile; colleague?: DraftColleague } | null>(null);
   const consumePrompt = useCallback(() => setQueuedPrompt(null), []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [featureSettingsSeq, setFeatureSettingsSeq] = useState(0);
@@ -2711,7 +2711,8 @@ export function WorkspaceShell({
               stopBranchSignal={stopBranchSignal}
               dictationSignal={dictationSignal}
               fnDictation={fnDictation}
-              queuedPrompt={opts.kind === "bot_side_chat" ? null : queuedPrompt}
+              queuedPrompt={opts.kind === "bot_side_chat" || (queuedPrompt?.botId &&
+                (queuedPrompt.botId !== selectedBot?.id || opts.kind !== "bot_dm" || !isEnterprise)) ? null : queuedPrompt}
               onPromptConsumed={consumePrompt}
               onOpenActivity={openBotActivity}
               onOpenRoutine={selectedBot ? openBotRoutine : undefined}
@@ -3141,9 +3142,10 @@ export function WorkspaceShell({
               bots={snapshot?.bots ?? []}
               enterprisePaused={enterprisePaused}
               refreshSeq={enterpriseRefresh}
-              onOpenBot={(botId) => {
+              onOpenBot={(botId, prompt, colleague) => {
                 selectBot(botId);
                 setActiveSection("chat");
+                if (prompt) setQueuedPrompt({ id: Date.now(), text: prompt, botId, colleague });
               }}
               onChanged={() => void refreshSnapshot()}
             />

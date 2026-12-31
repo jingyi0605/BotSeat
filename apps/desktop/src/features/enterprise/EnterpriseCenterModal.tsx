@@ -14,6 +14,7 @@ import type { LucideIcon } from "lucide-react";
 import { Badge, Banner, IconButton } from "../../components/ui";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
+import type { DraftColleague } from "../../lib/chat-drafts";
 import type { BotSummary } from "../../lib/types";
 import type { EntKey } from "../../i18n/enterprise";
 import { AutoAcceptPanel } from "./AutoAcceptPanel";
@@ -58,7 +59,7 @@ export interface EnterpriseCenterModalProps {
   /** Bumps on `enterprise.*` events / reconnect so open panels reload. */
   refreshSeq: number;
   /** Select a bot and switch to its chat; the modal closes afterwards. */
-  onOpenBot: (botId: string) => void;
+  onOpenBot: (botId: string, prompt?: string, colleague?: DraftColleague) => void;
   /** Called after a write so the shell can refresh its badge and bot list. */
   onChanged?: () => void;
   initialPanel?: EnterprisePanelId;
@@ -86,6 +87,13 @@ export function EnterpriseCenterModal({
   if (!isEnterprise) return null;
 
   const changed = () => onChanged?.();
+  const primary = bots.find((bot) => bot.isPrimary);
+  const startChat = primary ? (prompt: string, colleague?: DraftColleague) => {
+    if (enterprisePaused) return;
+    onOpenChange(false);
+    if (colleague) onOpenBot(primary.id, prompt, colleague);
+    else onOpenBot(primary.id, prompt);
+  } : undefined;
   const openBot = (botId: string) => {
     onOpenChange(false);
     onOpenBot(botId);
@@ -157,12 +165,14 @@ export function EnterpriseCenterModal({
                     bots={bots}
                     paused={enterprisePaused}
                     refreshSeq={refreshSeq}
+                    onChat={startChat}
                     composeFor={composeFor}
                     onComposeHandled={() => setComposeFor(null)}
                     onChanged={changed}
                   />
                 ) : panel === "directory" ? (
                   <DirectoryPanel
+                    onChat={startChat}
                     client={client}
                     t={t}
                     paused={enterprisePaused}

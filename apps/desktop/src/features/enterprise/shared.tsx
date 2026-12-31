@@ -1,16 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
-import { Badge, Banner, Button, Spinner, type BadgeTone } from "../../components/ui";
+import { Badge, Banner, Button, Spinner, StatusDot, type BadgeTone } from "../../components/ui";
 import { BotSeatApiError } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import { entTranslate, type EntKey } from "../../i18n/enterprise";
 import { KnowledgeIntegrityError } from "./client";
-import type { DelegationStatus } from "./types";
+import type { DelegationStatus, InstanceStatus } from "./types";
 
 export type EntT = (key: EntKey, vars?: Record<string, string | number>) => string;
 
 export function useEntT(locale: Locale): EntT {
   return useMemo(() => (key, vars) => entTranslate(locale, key, vars), [locale]);
+}
+
+export function InstanceStatusDot({ status, t }: { status: InstanceStatus; t: EntT }) {
+  const label = t(status === "working" ? "instanceWorking" : status === "online" ? "instanceOnline" : "instanceOffline");
+  return (
+    <span className="inline-flex shrink-0 items-center p-0.5" role="img" aria-label={label} title={label}>
+      <StatusDot
+        tone={status === "working" ? "warning" : status === "online" ? "success" : "neutral"}
+        pulse={status === "working"}
+        className="size-2"
+      />
+    </span>
+  );
 }
 
 /** Map an API/client failure to a user-facing message (server detail is kept for privacy/policy errors). */
