@@ -1,4 +1,4 @@
-//! Simplified cross-rebuild package tracking and replay (`apt`, `pip`, `uv`, `npm -g`) (`FP-059`).
+//! Cross-rebuild package tracking and replay (`apt`, `dpkg`, `pip`, `uv`, `npm -g`) (`FP-059`).
 
 pub mod apt;
 pub mod languages;
@@ -13,13 +13,25 @@ use serde::{Deserialize, Serialize};
 use crate::lifecycle::atomic_write_json;
 
 pub use apt::{
-    APT_CACHE_LIMIT_BYTES, AptPackageEntry, AptPackagesManifest, evict_apt_archives_lru,
-    filter_manual_beyond_baseline, forget_package, load_packages_manifest, parse_extended_states,
-    record_manual_packages, save_packages_manifest,
+    APT_CACHE_LIMIT_BYTES, APT_SOURCE_LOCATIONS, AptContext, AptPackageEntry, AptPackagesManifest,
+    ArchiveEntry, CommandResult, CommandRunner, DEFAULT_INSTALLS_ROOT, ImageFiles, InstallsPaths,
+    LiveReplayStatus, PackagePolicy, PackageSnapshot, PolicySource, PolicyVersion, ReplayFailure,
+    SystemCommandRunner, archives_to_prune, before_dpkg, build_package_snapshot, capture_sources,
+    classify_origin, deb_file_name, describe_entry, evict_apt_archives_lru,
+    filter_manual_beyond_baseline, forget_package, forget_packages, image_package_pins,
+    install_failure_reason, install_target, is_network_unreachable, keep_sources,
+    load_packages_manifest, local_deb_arguments, next_recorded_list, package_tool_environment,
+    parse_extended_states, parse_installed, parse_policy, parse_source_file, read_image_sources,
+    read_lines_file, read_live_replay_status, read_package_snapshot, record_after_apt,
+    record_manual_packages, replay_recorded_packages, restore_sources, save_packages_manifest,
+    snapshot_before_apt, still_forgotten, unfetched_urls, update_packages_manifest,
+    write_atomic_0644_json,
 };
 pub use languages::{
-    ImageRuntimeVersions, LanguageRebuildPlan, collect_requested_pip_packages,
-    compute_language_rebuild_plan,
+    ImageRuntimeVersions, LanguageRebuildOptions, LanguageRebuildOutcome, LanguageRebuildPlan,
+    NodeRebuildOutcome, PythonRebuildOutcome, collect_requested_pip_packages, collect_uv_tools_on,
+    compute_language_rebuild_plan, detect_current_image, read_saved_image,
+    rebuild_language_packages, save_image,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +122,6 @@ impl PackageReplayManager {
         let mut updated_pkgs: BTreeMap<String, AptPackageEntry> = BTreeMap::new();
 
         for (name, mut entry) in manifest.packages.clone() {
-            // Never uninstall or touch image baseline packages.
             if baseline_set.contains(name.as_str()) || installed_set.contains(name.as_str()) {
                 entry.failed_build_id = None;
                 updated_pkgs.insert(name, entry);
@@ -119,7 +130,6 @@ impl PackageReplayManager {
             if manifest.forgotten.contains(&name) {
                 continue;
             }
-            // Skip packages that already failed on this exact image build-id.
             if entry.failed_build_id.as_deref() == Some(current_image.build.as_str()) {
                 failed.push(name.clone());
                 updated_pkgs.insert(name, entry);
