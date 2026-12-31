@@ -36,6 +36,7 @@ pub use enterprise_policy::{
     HubEnterprisePluginPolicyHook, InstalledPrivatePackage, call_enterprise_mcp_jsonrpc,
     default_builtin_plugin_catalog, extract_and_verify_private_zip_bytes,
     has_enterprise_stdio_config_override, is_verified_enterprise_custom_installation,
-    verify_extracted_package_integrity,
+    synthesize_enterprise_plugin_manifest, verify_extracted_package_integrity,
 };
+pub use mcp_client::{build_http_mcp_headers, collect_secret_values, resolve_mcp_bearer_token};
 pub use supervisor::{PersistentConnectorSupervisor, SupervisedConnectorTransport};

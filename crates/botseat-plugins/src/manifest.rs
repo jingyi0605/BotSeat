@@ -163,6 +163,12 @@ pub struct PluginFieldDef {
     /// Neutral input placeholder (usually an example value) shown inside the empty input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
+    /// Optional HTTP header name rendered from this field's value (used by managed/online HTTP MCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
+    /// Optional value template (e.g. `Bearer {{value}}`) applied when rendering `header_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_template: Option<String>,
     /// Per-locale overrides keyed by locale tag (for example `zh-CN`), sourced from the
     /// plugin directory's `locales/<locale>.json`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -357,6 +363,9 @@ pub struct PluginConnectorDef {
     pub oauth: Option<ConnectorOAuthDef>,
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// Non-sensitive static HTTP headers attached to requests for this connector.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]

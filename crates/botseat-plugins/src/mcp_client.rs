@@ -1425,6 +1425,160 @@ pub fn declared_tools_to_discovered(
         .collect()
 }
 
+/// Resolve a fallback Bearer token from standard connection secret keys.
+pub fn resolve_mcp_bearer_token(secrets: &Value) -> Option<&str> {
+    for key in [
+        "token",
+        "API_TOKEN",
+        "GITHUB_TOKEN",
+        "NOTION_API_KEY",
+        "LINEAR_API_KEY",
+        "FIGMA_ACCESS_TOKEN",
+        "SENTRY_AUTH_TOKEN",
+        "access_token",
+    ] {
+        if let Some(v) = secrets
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(v);
+        }
+    }
+    secrets
+        .get("oauth")
+        .and_then(|o| o.get("accessToken").or_else(|| o.get("access_token")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Collect all non-empty string secret values from a decrypted connection secrets object
+/// (including nested `values` and `headers` maps) for safe error/log redaction.
+pub fn collect_secret_values(secrets: &Value) -> Vec<String> {
+    fn walk(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::String(s) => {
+                let t = s.trim();
+                if t.len() >= 4 {
+                    out.push(t.to_owned());
+                    if let Some((_, rest)) = t.split_once(' ') {
+                        let r = rest.trim();
+                        if r.len() >= 4 {
+                            out.push(r.to_owned());
+                        }
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(secrets, &mut out);
+    out
+}
+
+fn value_as_non_empty_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Build effective HTTP MCP request headers in deterministic precedence order (Spec 014 H3 + R1):
+/// 1. Non-sensitive static `connector.headers` from `PluginManifest`
+/// 2. Guided `connector.setup.fields` with `header_name` rendered via `value_template`
+///    from `secrets.values`, top-level `secrets`, `config.values`, top-level `config`, or `field.default`
+/// 3. Explicit `secrets.headers` (e.g. enterprise-shared encrypted headers or online installs)
+/// 4. Fallback `Authorization: Bearer <token>` when no Authorization header is present.
+pub fn build_http_mcp_headers(
+    conn_def: Option<&crate::manifest::PluginConnectorDef>,
+    config: &Value,
+    secrets: &Value,
+) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+
+    if let Some(def) = conn_def {
+        for (k, v) in &def.headers {
+            if !k.trim().is_empty() {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(setup) = def.setup.as_ref() {
+            let secret_vals = secrets.get("values").and_then(Value::as_object);
+            let config_vals = config.get("values").and_then(Value::as_object);
+            for field in &setup.fields {
+                let Some(hname) = field
+                    .header_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let raw_val = secret_vals
+                    .and_then(|m| m.get(&field.name))
+                    .and_then(value_as_non_empty_string)
+                    .or_else(|| secrets.get(&field.name).and_then(value_as_non_empty_string))
+                    .or_else(|| {
+                        config_vals
+                            .and_then(|m| m.get(&field.name))
+                            .and_then(value_as_non_empty_string)
+                    })
+                    .or_else(|| config.get(&field.name).and_then(value_as_non_empty_string))
+                    .or_else(|| field.default.as_ref().and_then(value_as_non_empty_string));
+                if let Some(val) = raw_val {
+                    let rendered = match field
+                        .value_template
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(tpl) if tpl.contains("{{value}}") => tpl.replace("{{value}}", &val),
+                        Some(tpl) if tpl.contains("{value}") => tpl.replace("{value}", &val),
+                        Some(tpl) => format!("{tpl}{val}"),
+                        None => val,
+                    };
+                    headers.insert(hname.to_owned(), rendered);
+                }
+            }
+        }
+    }
+
+    if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
+        for (k, v) in hdrs {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    if !headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
+        && let Some(tok) = resolve_mcp_bearer_token(secrets)
+    {
+        headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
+    }
+
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

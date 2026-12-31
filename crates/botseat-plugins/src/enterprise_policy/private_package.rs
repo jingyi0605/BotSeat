@@ -33,10 +33,13 @@ pub struct InstalledPrivatePackage {
 
 /// Download a private `.zip` package from Hub (`15s` timeout), verify exact byte SHA-256 against
 /// `expected_sha256`, reject path-traversal entries, validate `plugin.json`, and extract to cache.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_and_verify_private_zip_package(
     client: &reqwest::Client,
     hub_url: &str,
     hub_instance_token: Option<&str>,
+    enterprise_id: Option<&str>,
+    member_id: Option<&str>,
     plugin_key: &str,
     package_download_path: &str,
     expected_sha256: &str,
@@ -57,6 +60,12 @@ pub async fn download_and_verify_private_zip_package(
     let mut req = client.get(&url).timeout(Duration::from_secs(15));
     if let Some(tok) = hub_instance_token {
         req = req.header("x-hub-internal-token", tok);
+    }
+    if let Some(eid) = enterprise_id.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-botseat-enterprise-id", eid);
+    }
+    if let Some(mid) = member_id.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-botseat-member-id", mid);
     }
 
     let resp = req.send().await.map_err(|e| {
@@ -184,11 +193,19 @@ pub fn extract_and_verify_private_zip_bytes(
         extracted_files.push(name);
     }
 
-    // Resolve package root directory: if `plugin.json` lives inside a single wrapper subdirectory
-    // (e.g. `my-plugin/plugin.json`), point `install_path` there so `${PLUGIN_ROOT}` matches relative scripts.
+    // Resolve package root directory: handle both `<repo>/plugin.json` and
+    // `<repo>/.cursor-plugin/plugin.json` (plus root `.cursor-plugin/plugin.json`) so
+    // `${PLUGIN_ROOT}` always points at the actual plugin repository root.
     let package_root = manifest_entry_path
         .as_deref()
-        .and_then(|p| p.strip_suffix("/plugin.json"))
+        .and_then(|p| {
+            if p == "plugin.json" || p == ".cursor-plugin/plugin.json" {
+                None
+            } else {
+                p.strip_suffix("/.cursor-plugin/plugin.json")
+                    .or_else(|| p.strip_suffix("/plugin.json"))
+            }
+        })
         .and_then(|prefix| validate_safe_rel_path(prefix).ok())
         .map(|rel| target_dir.join(rel))
         .filter(|dir| dir.is_dir())
