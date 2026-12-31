@@ -91,6 +91,86 @@ void main() {
       expect(t.badge.fontSize, 11);
     });
 
+    test('display mode defaults to normal and scales density tokens cleanly', () {
+      final defaultTheme = BotSeatThemeData(brightness: Brightness.light);
+      expect(defaultTheme.displayMode, DisplayMode.normal);
+      expect(defaultTheme.density, BotSeatDensity.normal);
+      expect(BotSeatDensity.normal.textScale, greaterThan(BotSeatDensity.compact.textScale));
+      expect(BotSeatDensity.normal.listAvatar, greaterThan(BotSeatDensity.compact.listAvatar));
+      expect(BotSeatDensity.normal.groupedRowMinHeight, greaterThan(BotSeatDensity.compact.groupedRowMinHeight));
+      expect(BotSeatDensity.compact.textScale, 1.0);
+      expect(BotSeatDensity.compact.listAvatar, BotSeatMetrics.listAvatar);
+      expect(BotSeatDensity.compact.groupedRowMinHeight, BotSeatMetrics.groupedRowMinHeight);
+      expect(
+        BotSeatThemeData(brightness: Brightness.light, displayMode: DisplayMode.normal),
+        isNot(BotSeatThemeData(brightness: Brightness.light, displayMode: DisplayMode.compact)),
+      );
+    });
+
+    testWidgets('BotSeatTheme composes system textScaler without double-scaling when nested', (tester) async {
+      late TextScaler normalScaler;
+      late TextScaler nestedNormalScaler;
+      late TextScaler compactScaler;
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(1.25)),
+          child: BotSeatTheme(
+            data: BotSeatThemeData(brightness: Brightness.light, displayMode: DisplayMode.normal),
+            child: Builder(builder: (ctx) {
+              normalScaler = MediaQuery.textScalerOf(ctx);
+              return BotSeatTheme(
+                data: BotSeatThemeData(brightness: Brightness.light, displayMode: DisplayMode.normal),
+                child: Builder(builder: (nestedCtx) {
+                  nestedNormalScaler = MediaQuery.textScalerOf(nestedCtx);
+                  return BotSeatTheme(
+                    data: BotSeatThemeData(brightness: Brightness.light, displayMode: DisplayMode.compact),
+                    child: Builder(builder: (compactCtx) {
+                      compactScaler = MediaQuery.textScalerOf(compactCtx);
+                      return const SizedBox.shrink();
+                    }),
+                  );
+                }),
+              );
+            }),
+          ),
+        ),
+      );
+      expect(normalScaler.scale(14), closeTo(14 * 1.25 * BotSeatDensity.normal.textScale, 1e-6));
+      expect(nestedNormalScaler.scale(14), closeTo(normalScaler.scale(14), 1e-6));
+      expect(compactScaler.scale(14), closeTo(14 * 1.25, 1e-6));
+      expect(normalScaler.clamp(maxScaleFactor: 1.3).scale(14), closeTo(14 * 1.3, 1e-6));
+    });
+
+    testWidgets('toggling BotSeatTheme displayMode preserves descendant State', (tester) async {
+      var mode = DisplayMode.normal;
+      var initCount = 0;
+      late StateSetter updateMode;
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(),
+          child: StatefulBuilder(
+            builder: (context, setState) {
+              updateMode = setState;
+              return BotSeatTheme(
+                data: BotSeatThemeData(brightness: Brightness.light, displayMode: mode),
+                child: _StateCounter(onInit: () => initCount++),
+              );
+            },
+          ),
+        ),
+      );
+      expect(initCount, 1);
+
+      updateMode(() => mode = DisplayMode.compact);
+      await tester.pump();
+      expect(initCount, 1);
+
+      updateMode(() => mode = DisplayMode.normal);
+      await tester.pump();
+      expect(initCount, 1);
+    });
+
     for (final brightness in Brightness.values) {
       for (final accent in AccentColor.values) {
         final label = '${brightness.name} × ${accent.name}';
@@ -535,6 +615,26 @@ void main() {
       expect(AppRoutes.match('/nope'), isNull);
     });
   });
+}
+
+class _StateCounter extends StatefulWidget {
+  const _StateCounter({required this.onInit});
+
+  final VoidCallback onInit;
+
+  @override
+  State<_StateCounter> createState() => _StateCounterState();
+}
+
+class _StateCounterState extends State<_StateCounter> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
 class _ComposerPage extends StatefulWidget {
