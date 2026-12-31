@@ -431,6 +431,16 @@ export const EN_US: Record<AppMessageKey, string> = {
   enterpriseCheckAgainBtn: "Check Again",
   enterpriseInstanceUnassignedOrg: "Enterprise",
   enterpriseInstanceUnassignedAccount: "Signed-in account",
+  enterpriseProvisioningTitle: "Creating Your Enterprise Workspace",
+  enterpriseProvisioningFailedTitle: "Enterprise Workspace Provisioning Failed",
+  enterpriseProvisioningDesc:
+    "Matched your enterprise delivery group. Provisioning your isolated database, storage, and compute instance — you will enter automatically once ready.",
+  enterpriseProvisioningFailedDesc:
+    "Failed to provision your enterprise employee instance. You can retry below or ask your administrator to inspect the Hub Task Center logs.",
+  enterpriseProvisioningStageLabel: "Current Progress",
+  enterpriseProvisioningLogsTitle: "Live Provisioning Activity",
+  enterpriseProvisioningRefreshBtn: "Refresh Progress",
+  enterpriseProvisioningRetryBtn: "Retry Provisioning",
   enterpriseSimulateDisconnect: "Simulate Hub Outage",
   enterpriseRestoreConnect: "Restore Hub Link",
   enterpriseModelHiddenNotice:
