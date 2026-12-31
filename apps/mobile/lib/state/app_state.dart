@@ -27,6 +27,7 @@ class AppController extends ChangeNotifier {
     AppSeed? seed,
     ThemePreference themePreference = ThemePreference.system,
     AccentColor accent = AccentColor.black,
+    DisplayMode displayMode = DisplayMode.normal,
     AppLocale locale = AppLocale.zh,
     bool hapticsEnabled = true,
     bool reduceGlass = false,
@@ -36,6 +37,7 @@ class AppController extends ChangeNotifier {
   })  : _themePreference = themePreference,
         appUpdates = appUpdates ?? MobileAppUpdateService(),
         _accent = accent,
+        _displayMode = displayMode,
         _hapticsEnabled = hapticsEnabled,
         _connectionMode = connectionMode,
         localeController = AppLocaleController(locale),
@@ -171,6 +173,7 @@ class AppController extends ChangeNotifier {
 
   ThemePreference _themePreference;
   AccentColor _accent;
+  DisplayMode _displayMode;
   bool _hapticsEnabled;
 
   ThemePreference get themePreference => _themePreference;
@@ -178,6 +181,9 @@ class AppController extends ChangeNotifier {
 
   AccentColor get accent => _accent;
   set accent(AccentColor value) => _set(() => _accent = value, _accent != value);
+
+  DisplayMode get displayMode => _displayMode;
+  set displayMode(DisplayMode value) => _set(() => _displayMode = value, _displayMode != value);
 
   AppLocale get locale => localeController.locale;
   set locale(AppLocale value) => localeController.locale = value;
@@ -1028,6 +1034,7 @@ class _AppDesignHostState extends State<AppDesignHost> {
           brightness: resolvedBrightness,
           accentColor: controller.effectiveAccent,
           customAccentColor: controller.activeBrandingCustomAccent,
+          displayMode: controller.displayMode,
         );
         final branding = controller.enterpriseBranding;
         final watermarkText = (branding != null && branding.watermarkEnabled)

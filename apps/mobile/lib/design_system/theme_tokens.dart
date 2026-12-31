@@ -16,6 +16,160 @@ FontWeight uiWeight(FontWeight weight) {
 /// Large buttons stay black / white regardless of the accent.
 enum AccentColor { black, blue, purple, green }
 
+/// Global display density mode for mobile screens (default: [normal]).
+enum DisplayMode { normal, compact }
+
+/// Spacing, sizing and text-scale tokens controlled by [DisplayMode].
+/// [compact] preserves the original high-density flagship metrics; [normal]
+/// provides comfortable standard mobile density with larger typography and
+/// breathing room across lists, cards, controls and chat transcripts.
+@immutable
+class BotSeatDensity {
+  const BotSeatDensity({
+    required this.mode,
+    required this.textScale,
+    required this.rowVerticalPadding,
+    required this.rowContentGap,
+    required this.listAvatar,
+    required this.pinnedAvatar,
+    required this.groupedRowMinHeight,
+    required this.groupedRowVerticalPadding,
+    required this.groupedRowSubtitleGap,
+    required this.groupedIconBox,
+    required this.groupedIconSize,
+    required this.groupHeaderTop,
+    required this.groupHeaderBottom,
+    required this.sectionHeaderTop,
+    required this.sectionHeaderBottom,
+    required this.cardPadding,
+    required this.searchHeight,
+    required this.segmentHeight,
+    required this.chipHeight,
+    required this.tagHeight,
+    required this.tagPaddingX,
+    required this.badgeHeight,
+    required this.compactButtonHeight,
+    required this.chatBubblePaddingH,
+    required this.chatBubblePaddingV,
+    required this.chatMessageGap,
+    required this.chatSameAuthorAssistantGap,
+    required this.chatSameAuthorUserGap,
+    required this.chatTimeDividerGap,
+    required this.markdownParagraphGap,
+    required this.markdownHeadingGap,
+    required this.markdownListItemGap,
+  });
+
+  final DisplayMode mode;
+  final double textScale;
+  final double rowVerticalPadding;
+  final double rowContentGap;
+  final double listAvatar;
+  final double pinnedAvatar;
+  final double groupedRowMinHeight;
+  final double groupedRowVerticalPadding;
+  final double groupedRowSubtitleGap;
+  final double groupedIconBox;
+  final double groupedIconSize;
+  final double groupHeaderTop;
+  final double groupHeaderBottom;
+  final double sectionHeaderTop;
+  final double sectionHeaderBottom;
+  final double cardPadding;
+  final double searchHeight;
+  final double segmentHeight;
+  final double chipHeight;
+  final double tagHeight;
+  final double tagPaddingX;
+  final double badgeHeight;
+  final double compactButtonHeight;
+  final double chatBubblePaddingH;
+  final double chatBubblePaddingV;
+  final double chatMessageGap;
+  final double chatSameAuthorAssistantGap;
+  final double chatSameAuthorUserGap;
+  final double chatTimeDividerGap;
+  final double markdownParagraphGap;
+  final double markdownHeadingGap;
+  final double markdownListItemGap;
+
+  bool get isCompact => mode == DisplayMode.compact;
+
+  /// Original high-density flagship metrics.
+  static const BotSeatDensity compact = BotSeatDensity(
+    mode: DisplayMode.compact,
+    textScale: 1.0,
+    rowVerticalPadding: BotSeatMetrics.rowVerticalPadding,
+    rowContentGap: 2,
+    listAvatar: BotSeatMetrics.listAvatar,
+    pinnedAvatar: BotSeatMetrics.pinnedAvatar,
+    groupedRowMinHeight: BotSeatMetrics.groupedRowMinHeight,
+    groupedRowVerticalPadding: 9,
+    groupedRowSubtitleGap: 1,
+    groupedIconBox: BotSeatMetrics.groupedIconBox,
+    groupedIconSize: 17,
+    groupHeaderTop: 15,
+    groupHeaderBottom: 5,
+    sectionHeaderTop: 13,
+    sectionHeaderBottom: 6,
+    cardPadding: 14,
+    searchHeight: BotSeatMetrics.searchHeight,
+    segmentHeight: BotSeatMetrics.segmentHeight,
+    chipHeight: BotSeatMetrics.chipHeight,
+    tagHeight: BotSeatMetrics.tagHeight,
+    tagPaddingX: 6,
+    badgeHeight: 18,
+    compactButtonHeight: 30,
+    chatBubblePaddingH: 14,
+    chatBubblePaddingV: 9.5,
+    chatMessageGap: 20,
+    chatSameAuthorAssistantGap: 16,
+    chatSameAuthorUserGap: 6,
+    chatTimeDividerGap: 10,
+    markdownParagraphGap: 11,
+    markdownHeadingGap: 15,
+    markdownListItemGap: 6,
+  );
+
+  /// Standard comfortable mobile density (default).
+  static const BotSeatDensity normal = BotSeatDensity(
+    mode: DisplayMode.normal,
+    textScale: 1.12,
+    rowVerticalPadding: 12,
+    rowContentGap: 4,
+    listAvatar: 48,
+    pinnedAvatar: 68,
+    groupedRowMinHeight: 52,
+    groupedRowVerticalPadding: 12,
+    groupedRowSubtitleGap: 2.5,
+    groupedIconBox: 32,
+    groupedIconSize: 19,
+    groupHeaderTop: 19,
+    groupHeaderBottom: 7,
+    sectionHeaderTop: 17,
+    sectionHeaderBottom: 8,
+    cardPadding: 16,
+    searchHeight: 40,
+    segmentHeight: 33,
+    chipHeight: 34,
+    tagHeight: 21,
+    tagPaddingX: 7,
+    badgeHeight: 20,
+    compactButtonHeight: 34,
+    chatBubblePaddingH: 16,
+    chatBubblePaddingV: 11.5,
+    chatMessageGap: 24,
+    chatSameAuthorAssistantGap: 19,
+    chatSameAuthorUserGap: 8,
+    chatTimeDividerGap: 12,
+    markdownParagraphGap: 14,
+    markdownHeadingGap: 18,
+    markdownListItemGap: 8,
+  );
+
+  static BotSeatDensity of(DisplayMode mode) => mode == DisplayMode.compact ? compact : normal;
+}
+
 /// Semantic tones for status badges (pending approval blue, pending decision
 /// orange, pending acceptance purple, todo green, overdue red).
 enum StatusTone {
@@ -574,16 +728,18 @@ class BotSeatTypography {
   }
 }
 
-/// Fully resolved theme for the current brightness and accent.
+/// Fully resolved theme for the current brightness, accent and display mode.
 @immutable
 class BotSeatThemeData {
   BotSeatThemeData({
     required Brightness brightness,
     this.accentColor = AccentColor.black,
     this.customAccentColor,
+    this.displayMode = DisplayMode.normal,
   })  : palette = BotSeatPalette.of(brightness),
         glass = GlassMaterialTokens.of(brightness),
         typography = BotSeatTypography.of(BotSeatPalette.of(brightness)),
+        density = BotSeatDensity.of(displayMode),
         accent = AccentTokens.resolve(
           accentColor,
           BotSeatPalette.of(brightness),
@@ -592,9 +748,11 @@ class BotSeatThemeData {
 
   final AccentColor accentColor;
   final Color? customAccentColor;
+  final DisplayMode displayMode;
   final BotSeatPalette palette;
   final GlassMaterialTokens glass;
   final BotSeatTypography typography;
+  final BotSeatDensity density;
   final AccentTokens accent;
 
   Brightness get brightness => palette.brightness;
@@ -607,10 +765,38 @@ class BotSeatThemeData {
       other is BotSeatThemeData &&
       other.brightness == brightness &&
       other.accentColor == accentColor &&
-      other.customAccentColor == customAccentColor;
+      other.customAccentColor == customAccentColor &&
+      other.displayMode == displayMode;
 
   @override
-  int get hashCode => Object.hash(brightness, accentColor, customAccentColor);
+  int get hashCode => Object.hash(brightness, accentColor, customAccentColor, displayMode);
+}
+
+/// Composes a density multiplier with the inherited system [TextScaler] so
+/// OS-level Dynamic Type / font-size accessibility settings keep working.
+@immutable
+class _DensityTextScaler extends TextScaler {
+  const _DensityTextScaler(this.base, this.factor);
+
+  final TextScaler base;
+  final double factor;
+
+  @override
+  double scale(double fontSize) => base.scale(fontSize * factor);
+
+  @override
+  // ignore: deprecated_member_use
+  double get textScaleFactor => base.scale(10.0 * factor) / 10.0;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _DensityTextScaler && other.base == base && other.factor == factor;
+
+  @override
+  int get hashCode => Object.hash(base, factor);
+
+  @override
+  String toString() => '_DensityTextScaler($base * $factor)';
 }
 
 /// Provides [BotSeatThemeData] to the subtree and sets default text / icon
@@ -631,7 +817,7 @@ class BotSeatTheme extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _BotSeatThemeInherited(
+    final tree = _BotSeatThemeInherited(
       data: data,
       child: DefaultTextStyle.merge(
         style: data.typography.body,
@@ -640,6 +826,21 @@ class BotSeatTheme extends StatelessWidget {
           child: child,
         ),
       ),
+    );
+    return Builder(
+      builder: (context) {
+        final media = MediaQuery.maybeOf(context);
+        if (media == null) return tree;
+        final current = media.textScaler;
+        final rawBase = current is _DensityTextScaler ? current.base : current;
+        final target = (data.density.textScale - 1.0).abs() <= 1e-6
+            ? rawBase
+            : _DensityTextScaler(rawBase, data.density.textScale);
+        return MediaQuery(
+          data: target == current ? media : media.copyWith(textScaler: target),
+          child: tree,
+        );
+      },
     );
   }
 }

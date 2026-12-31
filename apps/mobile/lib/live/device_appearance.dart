@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../bridge/api.dart' as ffi;
+import '../design_system/theme_tokens.dart';
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
 
@@ -18,6 +19,8 @@ class DeviceAppearance {
   void _apply(Map<String, dynamic> values) {
     controller.themePreference =
         ThemePreference.values.where((t) => t.name == values['theme']).firstOrNull ?? ThemePreference.system;
+    controller.displayMode =
+        DisplayMode.values.where((m) => m.name == values['displayMode']).firstOrNull ?? DisplayMode.normal;
     controller.locale = values['locale'] == 'en' ? AppLocale.en : AppLocale.zh;
     controller.reduceGlass = values['reduceGlass'] == true;
     controller.hapticsEnabled = values['haptics'] != false;
@@ -51,6 +54,7 @@ class DeviceAppearance {
     _revision++;
     final encoded = jsonEncode({
       'theme': controller.themePreference.name,
+      'displayMode': controller.displayMode.name,
       'locale': controller.locale.name,
       'reduceGlass': controller.reduceGlass,
       'haptics': controller.hapticsEnabled,
