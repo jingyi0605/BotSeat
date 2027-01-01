@@ -151,6 +151,44 @@ impl RoutedModelRuntime {
         &self.usage_projection
     }
 
+    /// Resolve the active chat model's context window (in tokens) when configured in personal
+    /// mode. Returns `None` in enterprise mode or when unknown so callers fall back to defaults.
+    pub async fn resolve_context_window_tokens(
+        &self,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+    ) -> Option<u32> {
+        if self.is_enterprise {
+            return None;
+        }
+        let settings_repo = ModelSettingsRepo::new(self.pool.clone());
+        let selection_opt = settings_repo.get_inference_selection().await.ok().flatten();
+        let provider_id = provider_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| selection_opt.as_ref().map(|s| s.provider_id.clone()))?;
+        let provider = InferenceProviderRepo::new(self.pool.clone())
+            .get(&provider_id)
+            .await
+            .ok()
+            .flatten()?;
+        let model_id = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| selection_opt.as_ref().map(|s| s.model_id.clone()))
+            .filter(|s| !s.trim().is_empty())?;
+        let model_meta = resolve_provider_model_metadata(&provider.models_json, &model_id);
+        selection_opt
+            .as_ref()
+            .filter(|s| s.provider_id == provider.id && s.model_id == model_id)
+            .and_then(|s| s.context_window_limit)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .or(model_meta.context_window)
+    }
+
     /// Create a per-turn `ModelTurnProvider` bound to exact attribution, usage accounting, and
     /// optional real-time group voice streaming context.
     pub fn provider_for_turn(
