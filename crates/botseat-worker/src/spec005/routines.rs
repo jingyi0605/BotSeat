@@ -692,6 +692,7 @@ pub struct AutomationQueueHandler {
     pool: PgPool,
     executor: Option<Arc<dyn BotRunExecutor>>,
     enterprise_policy: Option<Arc<EnterpriseRuntimePolicy>>,
+    enterprise_sync_cfg: Option<crate::enterprise::EnterpriseSyncConfig>,
     project_schedule_bridge: Option<Arc<dyn ProjectScheduleBridge>>,
     project_reply_relay: Option<Arc<dyn ProjectReplyRelay>>,
 }
@@ -702,6 +703,7 @@ impl AutomationQueueHandler {
             pool,
             executor,
             enterprise_policy: None,
+            enterprise_sync_cfg: None,
             project_schedule_bridge: None,
             project_reply_relay: None,
         }
@@ -709,6 +711,14 @@ impl AutomationQueueHandler {
 
     pub fn with_enterprise_policy(mut self, policy: Arc<EnterpriseRuntimePolicy>) -> Self {
         self.enterprise_policy = Some(policy);
+        self
+    }
+
+    pub fn with_enterprise_sync_config(
+        mut self,
+        cfg: crate::enterprise::EnterpriseSyncConfig,
+    ) -> Self {
+        self.enterprise_sync_cfg = Some(cfg);
         self
     }
 
@@ -870,6 +880,31 @@ impl JobHandler for AutomationQueueHandler {
                         "skipped_paused",
                         None,
                         Some("paused_by_policy:automation_background_disabled"),
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+
+        // Spec 011 / FP-081: 4-condition fail-closed Hub preflight guard for template-derived routines.
+        if is_enterprise_routine
+            && let Some(sync_cfg) = self.enterprise_sync_cfg.as_ref()
+            && let Err(reason) = crate::enterprise::check_scheduled_template_preflight(
+                &self.pool,
+                sync_cfg,
+                "routine",
+                &routine.id.to_string(),
+                bot_id,
+            )
+            .await
+        {
+            if let Some(exec_id) = persisted_execution_id {
+                let _ = r_repo
+                    .update_execution_status_with_run(
+                        exec_id,
+                        "skipped_paused",
+                        None,
+                        Some(&format!("paused_by_policy:template_preflight:{reason}")),
                     )
                     .await;
             }

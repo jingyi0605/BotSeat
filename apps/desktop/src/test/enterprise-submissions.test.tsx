@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui/Tooltip";
 import { createEnterpriseClient } from "../features/enterprise/client";
 import { SubmissionPanel } from "../features/enterprise/SubmissionPanel";
@@ -8,7 +8,14 @@ import { T, apiError, fakeEnterpriseApi, type RouteHandler } from "./enterprise-
 
 const BASE = "/api/enterprise/templates";
 
-function mount(routes: Record<string, RouteHandler | unknown>, props: { paused?: boolean } = {}) {
+function mount(
+  routes: Record<string, RouteHandler | unknown>,
+  props: {
+    paused?: boolean;
+    onBack?: () => void;
+    onSubmitted?: (res: { id: string; digest: string }) => void;
+  } = {},
+) {
   const fake = fakeEnterpriseApi({
     [`GET ${BASE}/permissions`]: { canSubmit: true },
     [`GET ${BASE}/submissions/mine`]: { items: [] },
@@ -22,6 +29,8 @@ function mount(routes: Record<string, RouteHandler | unknown>, props: { paused?:
         locale="en-US"
         bots={[]}
         paused={props.paused ?? false}
+        onBack={props.onBack}
+        onSubmitted={props.onSubmitted}
       />
     </TooltipProvider>,
   );
@@ -120,6 +129,124 @@ describe("SubmissionPanel wizard", () => {
     fireEvent.change(within(wizard).getByLabelText(T("workflowJson")), { target: { value: "{ not json" } });
     expect(within(wizard).getByText(T("errInvalidJson"))).toBeVisible();
     expect(within(wizard).getByRole("button", { name: T("previewExport") })).toBeDisabled();
+  });
+
+  it("allows multi-selecting existing saved skills and enterprise skill refs into template payload", async () => {
+    const { find } = mount({
+      "GET /api/v0/plugin-skills": {
+        skills: [
+          {
+            id: "sk-1",
+            slug: "sql-analyst",
+            name: "SQL Analyst",
+            description: "Write safe SQL queries",
+            body: "# SQL Analyst\nAlways use read-only queries.",
+          },
+          {
+            id: "sk-2",
+            slug: "weekly-brief",
+            name: "Weekly Brief",
+            description: "Format concise weekly summaries",
+            body: "# Weekly Brief\nBullet top 3 outcomes.",
+          },
+        ],
+      },
+      [`GET ${BASE}/assets`]: {
+        items: [
+          {
+            assetId: "ent-sk-1",
+            assetKey: "corp-compliance-check",
+            kind: "skill",
+            name: "Corp Compliance",
+            description: "Enterprise review skill",
+            version: "1.0.0",
+          },
+        ],
+      },
+      [`POST ${BASE}/export-preview`]: clean,
+      [`POST ${BASE}/submissions`]: { submission: { submissionId: "sub-multi" }, digest: "abcdef0123456789", strippedFields: [] },
+    });
+
+    const wizard = await screen.findByTestId("submission-wizard");
+    fillRole(wizard);
+
+    fireEvent.click(within(wizard).getByRole("button", { name: T("addExistingSkills") }));
+    const modal = await screen.findByTestId("existing-skills-modal");
+    const preview = within(modal).getByTestId("existing-skill-preview");
+    expect(preview).toHaveTextContent("Always use read-only queries.");
+
+    fireEvent.click(within(modal).getByRole("checkbox", { name: "SQL Analyst" }));
+    fireEvent.click(within(modal).getByRole("checkbox", { name: "Weekly Brief" }));
+    expect(preview).toHaveTextContent("Bullet top 3 outcomes.");
+
+    fireEvent.click(screen.getByRole("button", { name: T("confirmAddSkills") }));
+    await waitFor(() => expect(screen.queryByTestId("existing-skills-modal")).not.toBeInTheDocument());
+
+    // Added existing skills render as a compact list only (no inline skill body textarea)
+    expect(within(wizard).getByTestId("added-existing-skill-sk-1")).toHaveTextContent("SQL Analyst");
+    expect(within(wizard).getByTestId("added-existing-skill-sk-2")).toHaveTextContent("Weekly Brief");
+    expect(within(wizard).queryByLabelText(T("skillBody"))).not.toBeInTheDocument();
+
+    const refPicker = await within(wizard).findByTestId("enterprise-skill-refs-picker");
+    fireEvent.click(within(refPicker).getByRole("button", { name: /Corp Compliance/ }));
+
+    fireEvent.click(within(wizard).getByRole("button", { name: T("previewExport") }));
+    expect(await within(wizard).findByText(new RegExp(T("previewClean")))).toBeVisible();
+
+    fireEvent.click(within(wizard).getByRole("button", { name: T("submitForReview") }));
+    await waitFor(() => expect(find("POST", `${BASE}/submissions`)).toHaveLength(1));
+    expect(find("POST", `${BASE}/submissions`)[0].body).toMatchObject({
+      kind: "bot_role",
+      payload: {
+        name: "Helper",
+        instructions: "Be helpful",
+        skills: [
+          {
+            slug: "sql-analyst",
+            name: "SQL Analyst",
+            description: "Write safe SQL queries",
+            body: "# SQL Analyst\nAlways use read-only queries.",
+          },
+          {
+            slug: "weekly-brief",
+            name: "Weekly Brief",
+            description: "Format concise weekly summaries",
+            body: "# Weekly Brief\nBullet top 3 outcomes.",
+          },
+        ],
+        skillRefs: ["corp-compliance-check"],
+      },
+    });
+
+    // Removing one existing skill from the compact list removes only that item
+    fireEvent.click(within(wizard).getByRole("button", { name: `${T("remove")} SQL Analyst` }));
+    expect(within(wizard).queryByTestId("added-existing-skill-sk-1")).not.toBeInTheDocument();
+    expect(within(wizard).getByTestId("added-existing-skill-sk-2")).toBeInTheDocument();
+  });
+
+  it("closes the submission page via onSubmitted or onBack after a successful submit", async () => {
+    const onSubmitted = vi.fn();
+    const onBack = vi.fn();
+    mount(
+      {
+        [`POST ${BASE}/export-preview`]: clean,
+        [`POST ${BASE}/submissions`]: {
+          submission: { submissionId: "sub-close" },
+          digest: "abcdef0123456789",
+          strippedFields: [],
+        },
+      },
+      { onBack, onSubmitted },
+    );
+    const wizard = await screen.findByTestId("submission-wizard");
+    fillRole(wizard);
+    fireEvent.click(within(wizard).getByRole("button", { name: T("previewExport") }));
+    await within(wizard).findByText(new RegExp(T("previewClean")));
+    fireEvent.click(within(wizard).getByRole("button", { name: T("submitForReview") }));
+    await waitFor(() =>
+      expect(onSubmitted).toHaveBeenCalledWith({ id: "sub-close", digest: "abcdef0123456789" }),
+    );
+    expect(onBack).not.toHaveBeenCalled();
   });
 });
 

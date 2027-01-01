@@ -130,6 +130,29 @@ export interface AutoAcceptRuleView {
 
 export type TemplateKindValue = "bot_role" | "outcome_workflow";
 
+export interface TemplateKnowledgeFileRef {
+  fileId: string;
+  originalFilename: string;
+  normalizedFilename: string;
+  normalizedFormat: string;
+  sizeBytes?: number;
+}
+
+export interface TemplateEmbeddedSkillView {
+  slug?: string;
+  name: string;
+  description?: string;
+  body?: string;
+}
+
+export interface TemplateWorkflowNodeView {
+  id: string;
+  title: string;
+  roleRef?: string | null;
+  dependsOn?: string[];
+  requiresApproval?: boolean;
+}
+
 export interface TemplateCatalogItem {
   id: string;
   name: string;
@@ -139,11 +162,28 @@ export interface TemplateCatalogItem {
   description: string;
   instructions: string;
   requiredPlugins: string[];
+  status?: string;
+  revokedReason?: string | null;
+  hasNewerVersion?: boolean;
+  capabilityHints?: string[];
+  skills?: TemplateEmbeddedSkillView[];
+  workflowNodes?: TemplateWorkflowNodeView[];
+  knowledgeFiles?: TemplateKnowledgeFileRef[];
+}
+
+export interface EnterpriseAssetCatalogItem {
+  assetId: string;
+  assetKey: string;
+  kind: string;
+  name: string;
+  description: string;
+  version: string;
 }
 
 export interface TemplatePermissions {
   canSubmit: boolean;
   canInstantiate: boolean;
+  reason?: string | null;
 }
 
 export interface PreflightResult {
