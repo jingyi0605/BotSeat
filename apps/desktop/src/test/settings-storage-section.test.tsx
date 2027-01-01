@@ -360,8 +360,14 @@ describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
     });
   });
 
-  it("hides server cleanup actions in enterprise space and only allows local client cache cleanup", async () => {
-    const { api, getStorageSummary } = makeMockApi();
+  it("splits enterprise storage into cleanable local client and read-only server sections", async () => {
+    const {
+      api,
+      getStorageSummary,
+      cleanupStorageBots,
+      cleanupStorageAttachments,
+      cleanupStorageLogs,
+    } = makeMockApi();
     const { bridge, getDesktopStorageSummary, cleanupDesktopStorage } = makeMockBridge(true);
 
     render(
@@ -379,26 +385,56 @@ describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
 
     await waitFor(() => {
       expect(getDesktopStorageSummary).toHaveBeenCalledWith(false);
-      expect(screen.getByTestId("storage-clean-client-cache-btn")).toBeInTheDocument();
+      expect(screen.getByTestId("storage-enterprise-local-section")).toBeInTheDocument();
+      expect(screen.getByTestId("storage-enterprise-server-section")).toBeInTheDocument();
     });
 
+    // Overview splits into server storage + local client instead of 6 mixed suite categories.
+    expect(screen.getByTestId("storage-legend-server_storage")).toBeInTheDocument();
+    expect(screen.getByTestId("storage-legend-local_client")).toBeInTheDocument();
+    expect(screen.queryByTestId("storage-legend-bot_data")).not.toBeInTheDocument();
+
+    // Server cleanup actions must never exist in enterprise space.
     expect(screen.queryByTestId("storage-clean-all-bots-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("storage-clean-bot-bot-1")).not.toBeInTheDocument();
     expect(screen.queryByTestId("storage-clean-orphan-attachments-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("storage-clean-chat-attachments-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("storage-clean-logs-btn")).not.toBeInTheDocument();
 
+    // All three local desktop client cleanup buttons are available and never call server cleanup APIs.
+    fireEvent.click(screen.getByTestId("storage-clean-local-preview-cache-btn"));
+    fireEvent.click(screen.getByTestId("storage-confirm-cleanup-btn"));
+    await waitFor(() => {
+      expect(cleanupDesktopStorage).toHaveBeenCalledWith({
+        scope: "attachment_cache",
+        includeLocalStack: false,
+      });
+    });
+
+    fireEvent.click(screen.getByTestId("storage-clean-local-logs-btn"));
+    fireEvent.click(screen.getByTestId("storage-confirm-cleanup-btn"));
+    await waitFor(() => {
+      expect(cleanupDesktopStorage).toHaveBeenCalledWith({
+        scope: "logs",
+        retainDays: 7,
+        includeLocalStack: false,
+      });
+    });
+
     fireEvent.click(screen.getByTestId("storage-clean-client-cache-btn"));
     fireEvent.click(screen.getByTestId("storage-confirm-cleanup-btn"));
-
     await waitFor(() => {
       expect(cleanupDesktopStorage).toHaveBeenCalledWith({
         scope: "client_cache",
         includeLocalStack: false,
       });
       expect(screen.getByTestId("storage-feedback-banner")).toBeInTheDocument();
-      expect(getStorageSummary).toHaveBeenCalledTimes(2);
-      expect(getDesktopStorageSummary).toHaveBeenCalledTimes(2);
+      expect(getStorageSummary).toHaveBeenCalledTimes(4);
+      expect(getDesktopStorageSummary).toHaveBeenCalledTimes(4);
     });
+
+    expect(cleanupStorageBots).not.toHaveBeenCalled();
+    expect(cleanupStorageAttachments).not.toHaveBeenCalled();
+    expect(cleanupStorageLogs).not.toHaveBeenCalled();
   });
 });
