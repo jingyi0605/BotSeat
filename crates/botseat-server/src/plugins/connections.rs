@@ -38,7 +38,7 @@ use botseat_plugins::manifest::{
     ConnectorAuth, ConnectorTransport, PluginConnectorDef, PluginManifest, sha256_hex_bytes,
 };
 use botseat_plugins::mcp_client::{
-    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpCallResult, McpTransport, StdioMcpClient,
     is_enterprise_whitelisted_persistent_connector, parse_mcp_call_json_content,
 };
 use botseat_plugins::notifications::{
@@ -2398,15 +2398,18 @@ pub async fn invoke_plugin_tool(
     } && let Some(endpoint) =
         resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
-        let headers = build_http_mcp_headers_with_def(conn_def.as_ref(), &conn.config, &secrets);
-        let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
-            .map_err(|e| ApiError::from(e.to_core_error()))?;
         let safe_args =
             botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
-        let res = client
-            .call_tool(&req.tool_name, safe_args)
-            .await
-            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        let res = call_http_mcp_tool_with_oauth_retry(
+            &state,
+            &conn,
+            conn_def.as_ref(),
+            endpoint,
+            &mut secrets,
+            &req.tool_name,
+            safe_args,
+        )
+        .await?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))
     } else if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
         &state,
@@ -3290,11 +3293,63 @@ async fn refresh_http_oauth_secrets_if_needed(
     if let Ok(fresh_token) =
         crate::plugins::oauth_and_device::ensure_fresh_oauth_access_token(state, conn.id).await
     {
-        secrets["access_token"] = json!(&fresh_token);
-        if let Some(oauth_obj) = secrets.get_mut("oauth").and_then(Value::as_object_mut) {
-            oauth_obj.insert("accessToken".to_owned(), json!(&fresh_token));
-            oauth_obj.insert("access_token".to_owned(), json!(&fresh_token));
+        apply_fresh_access_token(secrets, &fresh_token);
+    }
+}
+
+/// Point the in-memory secrets at a freshly obtained access token before rebuilding headers.
+fn apply_fresh_access_token(secrets: &mut Value, fresh_token: &str) {
+    if !secrets.is_object() {
+        *secrets = json!({});
+    }
+    secrets["access_token"] = json!(fresh_token);
+    if let Some(oauth_obj) = secrets.get_mut("oauth").and_then(Value::as_object_mut) {
+        oauth_obj.insert("accessToken".to_owned(), json!(fresh_token));
+        oauth_obj.insert("access_token".to_owned(), json!(fresh_token));
+    }
+}
+
+/// Call an HTTP MCP tool; when the provider rejects the OAuth token with HTTP 401, refresh it
+/// once through the shared locked refresh path and retry (the request never ran).
+async fn call_http_mcp_tool_with_oauth_retry(
+    state: &AppState,
+    conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    endpoint: String,
+    secrets: &mut Value,
+    tool_name: &str,
+    args: Value,
+) -> ApiResult<McpCallResult> {
+    let build_client = |secrets: &Value| {
+        let headers = build_http_mcp_headers_with_def(conn_def, &conn.config, secrets);
+        HttpMcpClient::new(endpoint.clone(), headers, DEFAULT_HTTP_MCP_TIMEOUT)
+            .map_err(|e| ApiError::from(e.to_core_error()))
+    };
+    match build_client(secrets)?
+        .call_tool(tool_name, args.clone())
+        .await
+    {
+        Err(err)
+            if err.is_unauthorized()
+                && botseat_plugins::oauth_refresh::is_refreshable_oauth_connection(
+                    &conn.config,
+                ) =>
+        {
+            let fresh = crate::plugins::oauth_and_device::refresh_oauth_access_token(
+                state,
+                conn.id,
+                botseat_plugins::oauth_refresh::OAuthRefreshMode::Rejected {
+                    rejected_token: botseat_plugins::oauth_refresh::extract_access_token(secrets),
+                },
+            )
+            .await?;
+            apply_fresh_access_token(secrets, &fresh);
+            build_client(secrets)?
+                .call_tool(tool_name, args)
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))
         }
+        other => other.map_err(|e| ApiError::from(e.to_core_error())),
     }
 }
 

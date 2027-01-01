@@ -7,6 +7,7 @@
 pub mod event_poller;
 pub mod external_messaging;
 pub mod notification_dispatcher;
+pub(crate) mod oauth_tokens;
 pub mod runtime_bridge;
 pub mod work_sync;
 

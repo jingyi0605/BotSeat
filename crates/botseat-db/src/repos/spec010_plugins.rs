@@ -105,6 +105,17 @@ pub struct UpsertRoutineCredentialGrantInput {
     pub source_approval_id: Option<Uuid>,
 }
 
+/// Changes applied to a connection row inside [`Spec010PluginRepo::with_connection_locked`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LockedConnectionWrite {
+    /// Replacement secrets, encrypted before they are stored.
+    pub secrets: Option<Value>,
+    /// New status together with the `last_error` to store alongside it.
+    pub status: Option<(PluginConnectionStatus, Option<String>)>,
+    /// Event appended in the same transaction (e.g. `plugin.connection.disconnected`).
+    pub event: Option<NewEvent>,
+}
+
 /// Complete Spec 010 repository facade over Domain 7 tables `59..71`.
 #[derive(Debug, Clone)]
 pub struct Spec010PluginRepo {
@@ -698,6 +709,86 @@ impl Spec010PluginRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Run `f` while holding a `FOR UPDATE` lock on one connection row.
+    ///
+    /// The server and the worker both refresh OAuth tokens, and providers such as Notion rotate
+    /// the refresh token on every use, so two unsynchronized refreshes would invalidate each
+    /// other. The row lock serializes them across processes. `f` receives the locked row and its
+    /// decrypted secrets; the [`LockedConnectionWrite`] it returns is applied in the same
+    /// transaction, so a concurrent re-authorization can never be overwritten by a stale result.
+    /// `f` must not write this connection through another pool connection, or it would wait on
+    /// this lock. Secrets that cannot be decrypted are passed as `{}`, like other callers of
+    /// [`Self::decrypt_connection_secrets`]. Returns `Ok(None)` when the connection does not exist.
+    pub async fn with_connection_locked<F, Fut, R>(
+        &self,
+        id: Uuid,
+        auth_secret: &[u8],
+        f: F,
+    ) -> Result<Option<R>, DbError>
+    where
+        F: FnOnce(PluginConnection, Value) -> Fut,
+        Fut: std::future::Future<Output = (LockedConnectionWrite, R)>,
+    {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                   poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            FROM plugin_connections
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let conn = row_to_connection(&row)?;
+        let secrets = self
+            .decrypt_connection_secrets(&conn, auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let (write, result) = f(conn, secrets).await;
+        let secrets_enc = match write.secrets {
+            Some(next) => {
+                let bytes = serde_json::to_vec(&next).map_err(|e| {
+                    DbError::Crypto(format!("Failed serializing connection secrets: {e}"))
+                })?;
+                Some(encrypt_secret(auth_secret, &bytes)?)
+            }
+            None => None,
+        };
+        if secrets_enc.is_some() || write.status.is_some() {
+            let (status, last_error) = match &write.status {
+                Some((status, last_error)) => (Some(status.as_str()), last_error.as_deref()),
+                None => (None, None),
+            };
+            sqlx::query(
+                r#"
+                UPDATE plugin_connections
+                SET secrets_enc = COALESCE($2, secrets_enc),
+                    status = COALESCE($3, status),
+                    last_error = CASE WHEN $3::text IS NULL THEN last_error ELSE $4 END,
+                    updated_at = now()
+                WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .bind(secrets_enc)
+            .bind(status)
+            .bind(last_error)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(event) = &write.event {
+            EventLogRepo::append_in_tx(&mut tx, event).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(result))
     }
 
     pub async fn decrypt_connection_secrets(

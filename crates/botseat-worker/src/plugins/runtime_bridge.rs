@@ -74,6 +74,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent_loop::{AgentTurnConfig, ToolDescriptor};
+use crate::plugins::oauth_tokens::{
+    OAuthRejectionRecovery, load_connection_secrets, recover_rejected_oauth_token,
+};
 use crate::plugins::{
     ExternalDeliveryOutcome, ExternalDeliveryService, ExternalInboundPoller,
     ExternalReminderService, OutboundTransport, PluginEventPoller, PluginNotificationDispatcher,
@@ -996,10 +999,7 @@ impl OutboundTransport for LiveConnectorOutboundTransport {
             };
         }
 
-        let secrets = repo
-            .decrypt_connection_secrets(&conn, &self.auth_secret)
-            .await
-            .unwrap_or_else(|_| json!({}));
+        let secrets = load_connection_secrets(&self.pool, &self.auth_secret, &conn).await;
         let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
         let send_tool = conn_def
             .as_ref()
@@ -1229,6 +1229,28 @@ impl Spec010BackgroundCoordinator {
         };
         match disposition {
             RuntimeFailureDisposition::ImmediateNeedsAuth(reason) => {
+                // A rejected OAuth token is refreshed once before asking the user to sign in.
+                let reason = match recover_rejected_oauth_token(
+                    &self.pool,
+                    &self.auth_secret,
+                    conn,
+                    secrets,
+                )
+                .await
+                {
+                    // The next pass rebuilds its client with the refreshed token.
+                    OAuthRejectionRecovery::Refreshed(_) => {
+                        self.clear_connection_runtime_caches(conn.id);
+                        return false;
+                    }
+                    OAuthRejectionRecovery::Temporary(_) => return false,
+                    // The rejected grant already moved the connection to `needs_auth`.
+                    OAuthRejectionRecovery::ReauthorizationRequired(_) => {
+                        self.clear_connection_runtime_caches(conn.id);
+                        return true;
+                    }
+                    OAuthRejectionRecovery::NotApplicable => reason,
+                };
                 self.clear_connection_runtime_caches(conn.id);
                 mark_connection_runtime_degraded(
                     &self.pool,
@@ -1498,10 +1520,7 @@ impl Spec010BackgroundCoordinator {
             );
             self.policy_hook.authorize(&req)?;
         }
-        let secrets = repo
-            .decrypt_connection_secrets(conn, &self.auth_secret)
-            .await
-            .unwrap_or_else(|_| json!({}));
+        let secrets = load_connection_secrets(&self.pool, &self.auth_secret, conn).await;
         let Some(transport) = build_transport_for_connection_with_supervisor(
             &self.connector_supervisor,
             &repo,
@@ -1820,10 +1839,7 @@ impl Spec010BackgroundCoordinator {
             if conn.status != PluginConnectionStatus::Ready {
                 continue;
             }
-            let secrets = repo
-                .decrypt_connection_secrets(conn, &self.auth_secret)
-                .await
-                .unwrap_or_else(|_| json!({}));
+            let secrets = load_connection_secrets(&self.pool, &self.auth_secret, conn).await;
             let conn_def_opt = load_connector_def(&repo, &conn.plugin_key).await;
             match self
                 .maybe_refresh_missing_http_tool_snapshot(
@@ -2103,10 +2119,7 @@ impl Spec010BackgroundCoordinator {
             }
             Some(async move {
                 let repo = Spec010PluginRepo::new(self.pool.clone());
-                let secrets = repo
-                    .decrypt_connection_secrets(&conn, &self.auth_secret)
-                    .await
-                    .unwrap_or_else(|_| json!({}));
+                let secrets = load_connection_secrets(&self.pool, &self.auth_secret, &conn).await;
                 let conn_def_in = load_connector_def(&repo, &conn.plugin_key).await;
                 let Some(transport) = build_transport_for_connection_with_supervisor(
                     &self.connector_supervisor,
@@ -3210,10 +3223,7 @@ impl DbPluginToolBridge {
         }
 
         let started = Instant::now();
-        let secrets = repo
-            .decrypt_connection_secrets(&conn, &self.auth_secret)
-            .await
-            .unwrap_or_else(|_| json!({}));
+        let secrets = load_connection_secrets(&self.pool, &self.auth_secret, &conn).await;
 
         let exec_res: Result<String, CoreError> = async {
             if let Some(spec) = conn
@@ -3387,10 +3397,48 @@ impl DbPluginToolBridge {
                     tool_name,
                     &forwarded_args,
                 );
-                let res = client
-                    .call_tool(tool_name, safe_args)
-                    .await
-                    .map_err(|e| e.to_core_error())?;
+                let res = match client.call_tool(tool_name, safe_args.clone()).await {
+                    // HTTP 401 means the request never ran: refresh the OAuth token once and retry.
+                    Err(err) if err.is_unauthorized() => {
+                        match recover_rejected_oauth_token(
+                            &self.pool,
+                            &self.auth_secret,
+                            &conn,
+                            &secrets,
+                        )
+                        .await
+                        {
+                            OAuthRejectionRecovery::Refreshed(fresh) => {
+                                match build_http_mcp_client_for_connection(
+                                    &conn,
+                                    conn_def.as_ref(),
+                                    manifest.as_ref(),
+                                    &fresh,
+                                )? {
+                                    Some(retry) => retry.call_tool(tool_name, safe_args).await,
+                                    None => Err(err),
+                                }
+                            }
+                            OAuthRejectionRecovery::Temporary(msg) => {
+                                return Err(CoreError::unavailable(
+                                    "plugin_token_refresh_failed",
+                                    format!(
+                                        "Authorization could not be refreshed. Try again shortly. ({msg})"
+                                    ),
+                                ));
+                            }
+                            OAuthRejectionRecovery::ReauthorizationRequired(refresh_reason) => {
+                                Err(McpClientError::Unauthorized(format!(
+                                    "{} ({refresh_reason})",
+                                    err.to_core_error().message()
+                                )))
+                            }
+                            OAuthRejectionRecovery::NotApplicable => Err(err),
+                        }
+                    }
+                    other => other,
+                }
+                .map_err(|e| e.to_core_error())?;
                 if res.is_error {
                     let err_text = extract_mcp_error_text(&res, "HTTP MCP tool returned an error");
                     Err(CoreError::unavailable("plugin_tool_error", err_text))
