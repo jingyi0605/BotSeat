@@ -315,6 +315,11 @@ describe("Goal dashboard", () => {
       expect(update).toHaveBeenCalledWith(item.id, expected);
       expect(write).not.toHaveBeenCalled();
       await waitFor(() => expect(screen.queryByRole("button", { name: "Postpone" })).toBeNull());
+      if (label === "Next month") {
+        expect(screen.queryByText("Call back")).toBeNull();
+        click(/Upcoming range/);
+        click("30 days");
+      }
       const upcoming = screen.getByText("Call back").closest("li")!;
       expect(upcoming.querySelector("time")).toHaveAttribute("datetime", expected);
       click("All Records");
@@ -411,6 +416,53 @@ describe("Goal dashboard", () => {
     await waitFor(() =>
       expect(update).toHaveBeenCalledWith(waiting.id, dateKey(shift(new Date(), 1))),
     );
+  });
+  it("filters upcoming items by 7, 15 and 30 days via the range popout", async () => {
+    fixture(
+      [
+        make("近一周回访", "todo", "open", { dueAt: due(3) }),
+        make("半月内续签", "todo", "open", { dueAt: due(12) }),
+        make("月底对账", "todo", "open", { dueAt: due(25) }),
+        make("满一年后收质保金", "todo", "open", { dueAt: due(340) }),
+      ],
+      "zh-CN",
+    );
+    await screen.findByText("近一周回访");
+    expect(screen.getByRole("heading", { name: "近期安排 1" })).toBeVisible();
+    expect(screen.queryByText("半月内续签")).toBeNull();
+    expect(screen.queryByText("月底对账")).toBeNull();
+    expect(screen.queryByText("满一年后收质保金")).toBeNull();
+
+    const trigger = screen.getByRole("button", { name: "近期安排时间范围: 最近7天" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const group = screen.getByRole("group", { name: "近期安排时间范围" });
+    expect(
+      within(group)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["7天", "15天", "30天"]);
+
+    fireEvent.click(within(group).getByRole("button", { name: "15天" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("heading", { name: "近期安排 2" })).toBeVisible();
+    expect(screen.getByText("半月内续签")).toBeVisible();
+    expect(screen.queryByText("月底对账")).toBeNull();
+    expect(screen.queryByText("满一年后收质保金")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "近期安排时间范围: 最近15天" }));
+    fireEvent.click(screen.getByRole("button", { name: "30天" }));
+    expect(screen.getByRole("heading", { name: "近期安排 3" })).toBeVisible();
+    expect(screen.getByText("月底对账")).toBeVisible();
+    expect(screen.queryByText("满一年后收质保金")).toBeNull();
+
+    const trigger30 = screen.getByRole("button", { name: "近期安排时间范围: 最近30天" });
+    fireEvent.click(trigger30);
+    expect(trigger30).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(trigger30, { key: "Escape" });
+    expect(trigger30).toHaveAttribute("aria-expanded", "false");
+    expect(trigger30).toHaveFocus();
   });
   it("opens an agenda item and keeps the calendar mode on close", async () => {
     fixture();
