@@ -345,24 +345,33 @@ export function rememberSpace(profile: SavedConnectionProfile): SavedSpace[] {
     enterpriseName: profile.enterpriseName,
     userId: profile.user?.id,
   };
-  let saved: SavedSpace[] = [];
-  try {
-    const entries = JSON.parse(safeStorageGet(SAVED_SPACES_KEY) ?? "[]");
-    if (Array.isArray(entries)) {
-      saved = entries.filter((entry) =>
-        typeof entry?.serverUrl === "string" &&
-        /^https?:\/\//.test(entry.serverUrl) &&
-        (entry.spaceKind === "personal" || entry.spaceKind === "enterprise") &&
-        (!entry.enterpriseName || typeof entry.enterpriseName === "string") &&
-        normalizeServerOrigin(entry.serverUrl) !== current.serverUrl
-      );
-    }
-  } catch {
-    // Rebuild damaged history from the authenticated connection.
-  }
-  const spaces = [current, ...saved];
+  const spaces = [current, ...readSavedSpaces().filter((entry) => normalizeServerOrigin(entry.serverUrl) !== current.serverUrl)];
   safeStorageSet(SAVED_SPACES_KEY, JSON.stringify(spaces));
   return spaces;
+}
+
+/** Drops the saved record for a server from the space switcher and returns the remaining list. */
+export function forgetSpace(serverUrl: string): SavedSpace[] {
+  const origin = normalizeServerOrigin(serverUrl);
+  const spaces = readSavedSpaces().filter((entry) => normalizeServerOrigin(entry.serverUrl) !== origin);
+  safeStorageSet(SAVED_SPACES_KEY, JSON.stringify(spaces));
+  return spaces;
+}
+
+function readSavedSpaces(): SavedSpace[] {
+  try {
+    const entries = JSON.parse(safeStorageGet(SAVED_SPACES_KEY) ?? "[]");
+    if (!Array.isArray(entries)) return [];
+    return entries.filter((entry) =>
+      typeof entry?.serverUrl === "string" &&
+      /^https?:\/\//.test(entry.serverUrl) &&
+      (entry.spaceKind === "personal" || entry.spaceKind === "enterprise") &&
+      (!entry.enterpriseName || typeof entry.enterpriseName === "string")
+    );
+  } catch {
+    // Rebuild damaged history from the authenticated connection.
+    return [];
+  }
 }
 
 function safeStorageGet(key: string): string | null {

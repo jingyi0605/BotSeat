@@ -20,6 +20,7 @@ import {
   buildAuthScope,
   hostBridge,
   normalizeServerOrigin,
+  forgetSpace,
   rememberSpace,
   resolveApiBaseUrl,
   type HostBridge,
@@ -161,6 +162,8 @@ export interface AuthContextValue {
   signOut: () => Promise<void>;
   savedSpaces: SavedSpace[];
   switchSpace: (target: SavedSpace) => Promise<"expired" | "failed" | void>;
+  /** Forgets a saved space other than the active one, including its locally stored credential. */
+  removeSpace: (target: SavedSpace) => Promise<void>;
   switchServer: () => void;
   resetToWelcome: () => void;
   setEnterprisePaused: (paused: boolean) => void;
@@ -1314,6 +1317,17 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     makeLiveApi, readStoredSessionToken, verifySession,
   ]);
 
+  const removeSpace = useCallback<AuthContextValue["removeSpace"]>(async (target) => {
+    const active = sessionRef.current;
+    if (bridge.isHostedWeb || active?.mode !== "live") return;
+    if (normalizeServerOrigin(active.serverUrl) === normalizeServerOrigin(target.serverUrl)) return;
+    setSavedSpaces(forgetSpace(target.serverUrl));
+    const scopes = [buildAuthScope({ ...target, userId: "session" })];
+    if (target.userId) scopes.push(buildAuthScope(target));
+    await clearStoredScopes(scopes);
+    scopes.forEach(clearWorkspaceCacheForScope);
+  }, [bridge.isHostedWeb, clearStoredScopes]);
+
   const markEnterpriseInstanceUnassigned = useCallback(
     (err: unknown) => {
       const active = sessionRef.current;
@@ -1596,6 +1610,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       signOut,
       savedSpaces,
       switchSpace,
+      removeSpace,
       switchServer,
       resetToWelcome,
       setEnterprisePaused,
@@ -1626,6 +1641,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       signOut,
       savedSpaces,
       switchSpace,
+      removeSpace,
       switchServer,
       resetToWelcome,
       markEnterpriseInstanceUnassigned,
