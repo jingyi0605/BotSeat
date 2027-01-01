@@ -941,6 +941,8 @@ export interface EnterpriseInstanceProvisionTaskLog {
 
 export interface EnterpriseInstanceProvisionTask {
   taskId: string;
+  taskType?: string;
+  kind?: string;
   status: string;
   title: string;
   targetLabel?: string;

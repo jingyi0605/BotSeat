@@ -452,6 +452,14 @@ export const EN_US: Record<AppMessageKey, string> = {
   enterpriseProvisioningLogsTitle: "Live Provisioning Activity",
   enterpriseProvisioningRefreshBtn: "Refresh Progress",
   enterpriseProvisioningRetryBtn: "Retry Provisioning",
+  enterpriseWakeTitle: "Starting and Restoring Instance",
+  enterpriseWakeFailedTitle: "Failed to Restore Instance",
+  enterpriseWakeDesc:
+    "Starting and restoring your workspace instance — you will enter automatically once ready.",
+  enterpriseWakeFailedDesc:
+    "Failed to start or restore your workspace instance. You can retry below.",
+  enterpriseWakeProgressFallback: "Starting and restoring instance…",
+  enterpriseWakeRetryBtn: "Retry Restore",
   enterpriseSimulateDisconnect: "Simulate Hub Outage",
   enterpriseRestoreConnect: "Restore Hub Link",
   enterpriseModelHiddenNotice:

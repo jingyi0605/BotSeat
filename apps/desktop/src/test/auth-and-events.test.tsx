@@ -3651,4 +3651,102 @@ describe("Enterprise unassigned employee instance gate", () => {
     await screen.findByTestId("onboarding-flow", {}, { timeout: 5000 });
     expect(screen.getByText("创建第一个机器人")).toBeInTheDocument();
   });
+
+  it("renders a simplified starting/restoring screen when waking a hibernated enterprise instance", async () => {
+    const enterpriseId = "ent-live-wake-1";
+    const userId = "u-wake-1";
+    const serverUrl = "https://hub.corp.example";
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        mode: "live",
+        serverUrl,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId,
+        enterpriseName: "测试组织",
+        authMode: "required",
+        user: { id: userId, username: "jackson", displayName: "Jackson Zhang" },
+      }),
+      readAuthToken: vi.fn(async () => "ent-session-wake"),
+    });
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "enterprise_hub" as const,
+        space: {
+          spaceKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+        },
+      })),
+      getAuthSession: vi.fn(async () => ({
+        user: {
+          id: userId,
+          username: "jackson",
+          displayName: "Jackson Zhang",
+          role: "member",
+        },
+      })),
+      getEnterpriseInstanceProvisionStatus: vi.fn(async () => ({
+        state: "PROVISIONING",
+        bound: false,
+        canAutoProvision: true,
+        task: {
+          taskId: "task-wake-1",
+          taskType: "INSTANCE_WAKE",
+          status: "RUNNING",
+          title: "恢复工作实例 · Jackson Zhang",
+          targetLabel: "Jackson Zhang",
+          stage: "WAKING",
+          progressPercent: 15,
+          progressSummary: "正在启动和恢复实例…",
+          logs: [
+            {
+              at: "2027-01-01T10:00:00Z",
+              level: "info",
+              stage: "WAKING",
+              message: "成员「Jackson Zhang」登录触发自动启动并恢复工作实例",
+            },
+          ],
+        },
+      })),
+      listBots: vi.fn(async () => []),
+      listModels: vi.fn(async () => []),
+      listSessions: vi.fn(async () => []),
+      listRoutines: vi.fn(async () => []),
+      listNotifications: vi.fn(async () => []),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
+      getSettingsWorkspace: vi.fn(async () => null),
+      signOut: vi.fn(async () => {}),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    const gate = await screen.findByTestId("enterprise-instance-provisioning-gate");
+    expect(gate).toHaveTextContent("正在启动和恢复实例");
+    expect(gate).not.toHaveTextContent("正在为您创建企业工作实例");
+    expect(gate).not.toHaveTextContent("实时创建动态");
+    expect(gate).not.toHaveTextContent("当前进展");
+  });
 });
