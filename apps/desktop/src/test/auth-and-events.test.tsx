@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "../app/App";
 import { AuthGate } from "../app/AuthGate";
@@ -870,6 +870,67 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(screen.queryByTestId("sidebar-enterprise-collab")).toBeNull();
     expect(bridge.writeLastProfile).toHaveBeenLastCalledWith(expect.objectContaining(homeSpace));
     expect(localStorage.getItem("botseat:saved-spaces")).not.toContain("token");
+  });
+
+  it("removes a disconnected saved space after confirmation and clears only its credential", async () => {
+    const home = "https://home.test";
+    const hub = "https://hub.test";
+    const personal = new DemoWorkspaceApi("personal");
+    const enterprise = new DemoWorkspaceApi("enterprise");
+    await personal.selectInferenceModel({ providerId: "demo", modelId: "demo-chat" });
+    const hubConfig = await enterprise.getAuthConfig();
+    const homeSpace = { serverUrl: home, spaceKind: "personal" as const };
+    const hubSpace = { serverUrl: hub, ...hubConfig.space };
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({ ...homeSpace, connectToEnterprise: false, mode: "live" }),
+      writeLastProfile: vi.fn(),
+    });
+    stubWorkspaceStorageAndStream();
+    rememberSpace({ ...hubSpace, connectToEnterprise: true, mode: "live" });
+    await bridge.writeAuthToken(buildAuthScope(homeSpace), "home-token");
+    await bridge.writeAuthToken(buildAuthScope(hubSpace), "hub-token");
+    const homeConfig = await personal.getAuthConfig();
+    vi.spyOn(personal, "getAuthConfig").mockResolvedValue({ ...homeConfig, mode: "required" });
+    const hubAuthConfig = vi.spyOn(enterprise, "getAuthConfig");
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={(url) => (url === hub ? enterprise : personal)}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN" appearance="light" accent="black" glassDisabled={false}
+              glassBackend="css-fallback" desktopHost
+              onChangeLocale={vi.fn()} onChangeAppearance={vi.fn()}
+              onChangeAccent={vi.fn()} onToggleGlassDisabled={vi.fn()}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await openAccountMenu();
+    const currentRow = screen.getByRole("menuitem", { current: true, name: /home\.test/ });
+    expect(within(currentRow).queryByTestId("account-space-remove")).toBeNull();
+    const hubRow = screen.getByRole("menuitem", { name: /星河科技/, current: false });
+    fireEvent.click(within(hubRow).getByRole("button", { name: "删除空间记录: 星河科技" }));
+    const dialog = await screen.findByRole("dialog", { name: "删除空间记录？" });
+    expect(within(dialog).getByText(hub)).toBeVisible();
+    expect(hubAuthConfig).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(localStorage.getItem("botseat:saved-spaces")).toContain(hub);
+    expect(await bridge.readAuthToken(buildAuthScope(hubSpace))).toBe("hub-token");
+
+    await openAccountMenu();
+    const row = screen.getByRole("menuitem", { name: /星河科技/, current: false });
+    fireEvent.click(within(row).getByRole("button", { name: "删除空间记录: 星河科技" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByTestId("account-space-remove-confirm"));
+    await waitFor(async () => expect(await bridge.readAuthToken(buildAuthScope(hubSpace))).toBeNull());
+    expect(localStorage.getItem("botseat:saved-spaces")).not.toContain(hub);
+    expect(await bridge.readAuthToken(buildAuthScope(homeSpace))).toBe("home-token");
+    expect(hubAuthConfig).not.toHaveBeenCalled();
+    await openAccountMenu();
+    expect(screen.queryByRole("menuitem", { name: /星河科技/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { current: true, name: /home\.test/ })).toBeVisible();
   });
 
   it.each(["desktop", "hosted"])("ignores workspace 401s during account-menu logout on %s", async (host) => {
