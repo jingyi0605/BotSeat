@@ -66,7 +66,13 @@ pub enum McpClientError {
     MethodNotFound(String),
     Timeout(String),
     Transport(String),
-    Rpc { code: i64, message: String },
+    /// The server answered HTTP 401: the credential was rejected before the request ran, so the
+    /// caller may refresh the OAuth token and retry once.
+    Unauthorized(String),
+    Rpc {
+        code: i64,
+        message: String,
+    },
 }
 
 impl McpClientError {
@@ -75,11 +81,19 @@ impl McpClientError {
             || matches!(self, Self::Rpc { code, .. } if *code == JSONRPC_METHOD_NOT_FOUND)
     }
 
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Unauthorized(_))
+    }
+
     pub fn to_core_error(&self) -> CoreError {
         match self {
             Self::MethodNotFound(m) => CoreError::not_found("mcp_method_not_found", m.clone()),
             Self::Timeout(m) => CoreError::unavailable("mcp_timeout", m.clone()),
-            Self::Transport(m) => CoreError::unavailable("mcp_transport_error", m.clone()),
+            // Keep the historical code and message ("... status 401 ...") that runtime
+            // classification already maps to `needs_auth`.
+            Self::Transport(m) | Self::Unauthorized(m) => {
+                CoreError::unavailable("mcp_transport_error", m.clone())
+            }
             Self::Rpc { code, message } => {
                 CoreError::unavailable("mcp_rpc_error", format!("MCP error ({code}): {message}"))
             }
@@ -338,6 +352,9 @@ impl HttpMcpClient {
             {
                 return Ok(HttpPostOutcome::FallbackLegacySse(err_msg));
             }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(McpClientError::Unauthorized(err_msg));
+            }
             return Err(McpClientError::Transport(err_msg));
         }
 
@@ -393,10 +410,11 @@ impl HttpMcpClient {
         })?;
 
         if !resp.status().is_success() {
-            return Err(McpClientError::Transport(format!(
-                "Legacy SSE endpoint returned status {}",
-                resp.status()
-            )));
+            let msg = format!("Legacy SSE endpoint returned status {}", resp.status());
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(McpClientError::Unauthorized(msg));
+            }
+            return Err(McpClientError::Transport(msg));
         }
 
         let base_url = Url::parse(&self.endpoint)
@@ -569,9 +587,11 @@ impl HttpMcpClient {
         if !status.is_success() {
             pending.lock().await.remove(&id);
             let safe = redact_text(&text.chars().take(240).collect::<String>(), &secrets);
-            return Err(McpClientError::Transport(format!(
-                "Legacy SSE '{method}' POST returned status {status}: {safe}"
-            )));
+            let msg = format!("Legacy SSE '{method}' POST returned status {status}: {safe}");
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(McpClientError::Unauthorized(msg));
+            }
+            return Err(McpClientError::Transport(msg));
         }
 
         // Some legacy servers answer directly in the POST body (200 JSON) instead of on the SSE stream.
@@ -708,9 +728,14 @@ impl McpTransport for HttpMcpClient {
             }
             HttpPostOutcome::FallbackLegacySse(streamable_err) => {
                 self.connect_legacy_sse().await.map_err(|sse_err| {
-                    McpClientError::Transport(format!(
+                    let msg = format!(
                         "MCP initialize failed over Streamable HTTP ({streamable_err}) and legacy SSE ({sse_err:?})"
-                    ))
+                    );
+                    if sse_err.is_unauthorized() {
+                        McpClientError::Unauthorized(msg)
+                    } else {
+                        McpClientError::Transport(msg)
+                    }
                 })?;
                 let res = self.rpc_call_legacy_sse("initialize", init_params).await?;
                 self.send_initialized_notification_legacy().await;

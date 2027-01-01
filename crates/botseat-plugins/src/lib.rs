@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod mcp_client;
 pub mod mcp_oauth;
 pub mod notifications;
+pub mod oauth_refresh;
 pub mod openapi;
 pub mod package_cache;
 pub mod package_import;
