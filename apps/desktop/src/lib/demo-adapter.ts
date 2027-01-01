@@ -3052,6 +3052,10 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       oauthLoopbackPort: conn.oauthLoopbackPort ?? 0,
       manualCallbackUrl: "http://127.0.0.1:42813/callback",
       callbackUrl: null,
+      supportsWorkWebhook: conn.pluginKey === "dsh-web",
+      webhookPath: conn.pluginKey === "dsh-web" ? `/api/plugin-webhooks/${conn.id}` : null,
+      webhookUrl: conn.webhookUrl ?? null,
+      webhookReceivedAt: conn.webhookReceivedAt ?? null,
     };
   }
 
@@ -3136,6 +3140,10 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         status: c.status,
         lastError: c.lastError,
         deviceLink: structuredClone(c.deviceLink),
+        supportsWorkWebhook: c.pluginKey === "dsh-web",
+        webhookPath: c.pluginKey === "dsh-web" ? `/api/plugin-webhooks/${c.id}` : null,
+        webhookUrl: c.webhookUrl ?? null,
+        webhookReceivedAt: c.webhookReceivedAt ?? null,
       }));
   }
 
@@ -3227,22 +3235,32 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     connectionId: string,
     req: DshPairRequest,
   ): Promise<DshPairResult> {
+    if (!req.hostUrl.trim() || !req.username.trim() || !req.password) {
+      throw new Error("Enter the LAN address, username, and password.");
+    }
     const conn = this.requireDemoConnection(connectionId);
-    conn.values = { ...conn.values, MCP_URL: req.mcpUrl };
+    const normalizedBase = req.hostUrl.trim().replace(/\/+$/, "").replace(/\/mcp$/, "");
+    const mcpUrl = `${normalizedBase}/mcp`;
+    const webhookPath = `/api/plugin-webhooks/${conn.id}`;
+    const webhookUrl = `http://127.0.0.1:8985${webhookPath}`;
+    conn.values = { ...conn.values, MCP_URL: mcpUrl };
     const secrets = { ...(this.demoPluginSecrets.get(connectionId) ?? {}) };
-    if (req.apiToken || req.pairingCode) {
-      secrets.API_TOKEN = req.apiToken || req.pairingCode || "";
-      conn.secretsConfigured = { ...conn.secretsConfigured, API_TOKEN: true };
-    }
-    if (req.webhookSecret) {
-      secrets.WEBHOOK_SECRET = req.webhookSecret;
-      conn.secretsConfigured = { ...conn.secretsConfigured, WEBHOOK_SECRET: true };
-    }
+    secrets.API_TOKEN = `demo-dsh-token-${conn.id.slice(0, 8)}`;
+    secrets.WEBHOOK_SECRET = `demo-dsh-whsec-${conn.id.slice(0, 8)}`;
+    conn.secretsConfigured = {
+      ...conn.secretsConfigured,
+      API_TOKEN: true,
+      WEBHOOK_SECRET: true,
+    };
     this.demoPluginSecrets.set(connectionId, secrets);
     conn.status = "ready";
     conn.lastError = null;
+    conn.supportsWorkWebhook = true;
+    conn.webhookPath = webhookPath;
+    conn.webhookUrl = webhookUrl;
+    conn.webhookReceivedAt = new Date().toISOString();
     this.syncDemoPluginSummary(conn.pluginKey);
-    return { paired: true, connection: structuredClone(conn) };
+    return { ok: true, paired: true, connection: structuredClone(conn), webhookUrl };
   }
 
   async startPluginOAuth(

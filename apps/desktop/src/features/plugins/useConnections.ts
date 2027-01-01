@@ -150,6 +150,10 @@ export function useConnections({
               oauthLoopbackPort: cfg.oauthLoopbackPort ?? conn.oauthLoopbackPort,
               manualCallbackUrl: cfg.manualCallbackUrl ?? conn.manualCallbackUrl,
               callbackUrl: cfg.callbackUrl ?? conn.callbackUrl,
+              supportsWorkWebhook: cfg.supportsWorkWebhook ?? conn.supportsWorkWebhook,
+              webhookPath: cfg.webhookPath ?? conn.webhookPath ?? null,
+              webhookUrl: cfg.webhookUrl ?? conn.webhookUrl ?? null,
+              webhookReceivedAt: cfg.webhookReceivedAt ?? conn.webhookReceivedAt ?? null,
             };
           } catch {
             // Keep management snapshot on individual configuration failure
@@ -535,6 +539,18 @@ export function useConnections({
           callbackUrl: replaceConfig
             ? updated.callbackUrl
             : updated.callbackUrl ?? prev[idx].callbackUrl,
+          supportsWorkWebhook: replaceConfig
+            ? updated.supportsWorkWebhook
+            : updated.supportsWorkWebhook ?? prev[idx].supportsWorkWebhook,
+          webhookPath: replaceConfig
+            ? updated.webhookPath
+            : updated.webhookPath ?? prev[idx].webhookPath,
+          webhookUrl: replaceConfig
+            ? updated.webhookUrl
+            : updated.webhookUrl ?? prev[idx].webhookUrl,
+          webhookReceivedAt: replaceConfig
+            ? updated.webhookReceivedAt
+            : updated.webhookReceivedAt ?? prev[idx].webhookReceivedAt,
         };
         return next;
       });

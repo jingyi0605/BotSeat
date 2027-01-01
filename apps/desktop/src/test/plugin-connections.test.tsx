@@ -741,12 +741,13 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
     }
   });
 
-  it("supports DSH-WEB one-click LAN pairing and clears pairing secret after submit", async () => {
+  it("supports DSH-WEB one-time LAN login pairing and clears password immediately on submit", async () => {
     const api = new DemoWorkspaceApi("personal");
     await api.togglePluginInstall("dsh-web", true);
     const mgmt = await api.getPluginManagement();
     const conn = mgmt.connections.find((c) => c.pluginKey === "dsh-web")!;
     const onUpdated = vi.fn();
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
 
     render(
       <DeviceLinkBlock
@@ -756,20 +757,34 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
         locale="zh-CN"
         run={(_id, fn) => fn()}
         onConnectionUpdated={onUpdated}
-        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onRefresh={onRefresh}
       />,
     );
 
-    const urlInput = screen.getByLabelText("MCP 地址") as HTMLInputElement;
-    const codeInput = screen.getByLabelText("配对码或 API 令牌") as HTMLInputElement;
-    fireEvent.change(urlInput, { target: { value: "http://192.168.1.25:3000/mcp" } });
-    fireEvent.change(codeInput, { target: { value: "lan-pair-secret-88" } });
-    fireEvent.click(screen.getByRole("button", { name: "局域网一键配对" }));
+    const urlInput = screen.getByLabelText("DSH 局域网地址") as HTMLInputElement;
+    const usernameInput = screen.getByLabelText("局域网用户名") as HTMLInputElement;
+    const passwordInput = screen.getByLabelText("局域网密码") as HTMLInputElement;
+    fireEvent.change(urlInput, { target: { value: "http://192.168.1.25:13080" } });
+    fireEvent.change(usernameInput, { target: { value: "owner" } });
+    fireEvent.change(passwordInput, { target: { value: "lan-pass-secret-88" } });
+    fireEvent.click(screen.getByRole("button", { name: "配对并测试连接" }));
 
     const dshToast = await screen.findByTestId("plugin-toast");
-    expect(within(dshToast).getByText("DSH-WEB 配对成功，连接已就绪")).toBeInTheDocument();
-    expect(codeInput.value).toBe("");
-    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ status: "ready" }));
+    expect(
+      within(dshToast).getByText("MCP 已连接，Webhook 送达验证通过。"),
+    ).toBeInTheDocument();
+    expect(passwordInput.value).toBe("");
+    expect(onUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "ready",
+        values: expect.objectContaining({ MCP_URL: "http://192.168.1.25:13080/mcp" }),
+        secretsConfigured: expect.objectContaining({
+          API_TOKEN: true,
+          WEBHOOK_SECRET: true,
+        }),
+      }),
+    );
+    expect(onRefresh).toHaveBeenCalled();
   });
 
   it("supports zero-config one-click dynamic OAuth for Notion (desktop loopback, web postMessage with iss, cancel, manual fallback) and keeps clientId validation for manual OAuth apps", async () => {
