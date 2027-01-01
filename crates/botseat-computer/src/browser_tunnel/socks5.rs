@@ -18,6 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::browser_tunnel::DirectEgressDialer;
 use crate::browser_tunnel::ws_client::{RouteDecision, StreamEvent, TunnelCore};
 
 const SOCKS5_VERSION: u8 = 0x05;
@@ -68,6 +69,85 @@ pub async fn run_socks5_server(
                 }
             }
         }
+    }
+}
+
+/// Accept loop for a standalone local unauthenticated SOCKS5 bridge forwarding all `CONNECT`
+/// requests directly through a configured [`DirectEgressDialer`] (such as Hub Gateway upstream
+/// SOCKS5 via `BOTSEAT_EGRESS_SOCKS5_URL` when no WS browser-network mux channel is configured).
+pub async fn run_direct_bridge_socks5_server(
+    listener: TcpListener,
+    dialer: Arc<dyn DirectEgressDialer>,
+    policy: botseat_core::network_policy::ComputerNetworkPolicy,
+    cancel: CancellationToken,
+) {
+    let policy = Arc::new(policy);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let d = Arc::clone(&dialer);
+                        let p = Arc::clone(&policy);
+                        let tok = cancel.clone();
+                        tokio::spawn(async move {
+                            handle_direct_bridge_client(stream, d, p, tok).await;
+                        });
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "Standalone SOCKS5 bridge accept error");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_direct_bridge_client(
+    mut client: TcpStream,
+    dialer: Arc<dyn DirectEgressDialer>,
+    policy: Arc<botseat_core::network_policy::ComputerNetworkPolicy>,
+    server_cancel: CancellationToken,
+) {
+    let greeting = tokio::time::timeout(HANDSHAKE_TIMEOUT, negotiate_no_auth(&mut client)).await;
+    if !matches!(greeting, Ok(Ok(()))) {
+        return;
+    }
+
+    let req = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_connect_request(&mut client)).await;
+    let (host, port) = match req {
+        Ok(Ok(target)) => target,
+        Ok(Err(rep_code)) => {
+            let _ = send_socks5_reply(&mut client, rep_code).await;
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let mut upstream = match dialer.connect(&host, port, &policy, &server_cancel).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let rep = map_error_code_to_socks5_rep(e.code());
+            let _ = send_socks5_reply(&mut client, rep).await;
+            return;
+        }
+    };
+
+    if send_socks5_reply(&mut client, SOCKS5_REP_SUCCEEDED)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::select! {
+        biased;
+        _ = server_cancel.cancelled() => {}
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
     }
 }
 
