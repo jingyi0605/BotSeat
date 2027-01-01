@@ -415,6 +415,68 @@ async fn health_adapts_to_none_and_cloud_sandbox_providers_and_acp_proxy_route_g
         assert_eq!(body_os["status"], "ready");
     }
 
+    // 2c. Enterprise employee instance with SandboxProviderKind::Docker MUST remain `200 ready`
+    //     (`runtime.computer == "on_demand"`) while its companion cloud computer is hibernated,
+    //     while personal spaces still report `503 degraded` (`unavailable`) when their Docker
+    //     computer endpoint is down.
+    let tmp_ent_docker = TempDir::new().unwrap();
+    let mut cfg_ent_docker = ServerConfig::for_tests(tmp_ent_docker.path().to_path_buf());
+    cfg_ent_docker.space_env.space_type = botseat_core::SpaceType::Enterprise;
+    cfg_ent_docker.space_env.sandbox_provider = SandboxProviderKind::Docker;
+    cfg_ent_docker.computer_base_url =
+        Some("http://bs-c-inst-hibernated.botseat-hub.svc.cluster.local:8790".to_owned());
+    let app_ent_docker = TestApp::with_config(cfg_ent_docker, tmp_ent_docker).await;
+    app_ent_docker.computer.set_healthy(false);
+
+    let resp_ent_hibernated = app_ent_docker
+        .send(
+            Request::builder()
+                .uri("/api/v0/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp_ent_hibernated.status(), StatusCode::OK);
+    let body_ent_hibernated = response_json(resp_ent_hibernated).await;
+    assert_eq!(body_ent_hibernated["status"], "ready");
+    assert_eq!(body_ent_hibernated["runtime"]["computer"], "on_demand");
+
+    app_ent_docker.computer.set_healthy(true);
+    app_ent_docker.state.health.invalidate().await;
+    let resp_ent_awake = app_ent_docker
+        .send(
+            Request::builder()
+                .uri("/api/v0/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp_ent_awake.status(), StatusCode::OK);
+    let body_ent_awake = response_json(resp_ent_awake).await;
+    assert_eq!(body_ent_awake["status"], "ready");
+    assert_eq!(body_ent_awake["runtime"]["computer"], "ready");
+
+    let tmp_personal_docker = TempDir::new().unwrap();
+    let mut cfg_personal_docker = ServerConfig::for_tests(tmp_personal_docker.path().to_path_buf());
+    cfg_personal_docker.space_env.space_type = botseat_core::SpaceType::Personal;
+    cfg_personal_docker.space_env.sandbox_provider = SandboxProviderKind::Docker;
+    cfg_personal_docker.computer_base_url = Some("http://personal-computer-down:8790".to_owned());
+    let app_personal_docker = TestApp::with_config(cfg_personal_docker, tmp_personal_docker).await;
+    app_personal_docker.computer.set_healthy(false);
+
+    let resp_personal_down = app_personal_docker
+        .send(
+            Request::builder()
+                .uri("/api/v0/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp_personal_down.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body_personal_down = response_json(resp_personal_down).await;
+    assert_eq!(body_personal_down["status"], "degraded");
+    assert_eq!(body_personal_down["runtime"]["computer"], "unavailable");
+
     // 3. Internal ACP model proxy route: 401 unauthorized without token, 503 acp_model_proxy_not_configured with valid token
     let unauth_acp = app_none
         .send(

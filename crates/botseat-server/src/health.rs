@@ -21,6 +21,9 @@ use crate::version::{SystemVersionView, build_system_version};
 
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(2);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+// Bounded probe timeout when the companion cloud computer may be hibernated on demand
+// (keeps `/api/v0/health` well inside Kubernetes' default 1s readinessProbe timeout).
+const ON_DEMAND_COMPUTER_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Dependency readiness snapshot returned inside `/health` and `/api/v0/client-runtime`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +103,13 @@ impl HealthProbeService {
         );
 
         let computer_ok = match config.space_env.sandbox_provider {
-            SandboxProviderKind::Docker => computer_status == "ready",
+            SandboxProviderKind::Docker => {
+                if config.is_enterprise() {
+                    matches!(computer_status.as_str(), "ready" | "on_demand")
+                } else {
+                    computer_status == "ready"
+                }
+            }
             SandboxProviderKind::OsSandbox => computer_status == "ready",
             SandboxProviderKind::None => computer_status == "disabled",
             SandboxProviderKind::LocalVm
@@ -248,9 +257,18 @@ async fn probe_computer(
                 return "ready".to_owned();
             };
 
-            match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, computer.probe_health(&base_url)).await
-            {
+            let probe_timeout = if config.is_enterprise() {
+                ON_DEMAND_COMPUTER_PROBE_TIMEOUT
+            } else {
+                HEALTH_PROBE_TIMEOUT
+            };
+            match tokio::time::timeout(probe_timeout, computer.probe_health(&base_url)).await {
                 Ok(true) => "ready".to_owned(),
+                // Enterprise employee instances independently hibernate and wake the companion
+                // cloud computer on demand (`WorkerOnly` auto-wake & two-phase hibernation).
+                // An unreachable companion computer MUST report `on_demand` rather than
+                // degrading Worker `/api/v0/health` to HTTP 503.
+                _ if config.is_enterprise() => "on_demand".to_owned(),
                 _ => "unavailable".to_owned(),
             }
         }
