@@ -839,6 +839,7 @@ fn parse_work_sessions_response(content: &Value) -> Vec<RawExternalWorkSession> 
                 .to_owned();
             let agent_type = item
                 .get("agentType")
+                .or_else(|| item.get("adapterName"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let icon_data_url = agent_type.as_deref().and_then(|at| {
@@ -848,16 +849,23 @@ fn parse_work_sessions_response(content: &Value) -> Vec<RawExternalWorkSession> 
                     .map(str::to_owned)
             });
             let flag = |k: &str| item.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let is_subagent = flag("isSubagent")
+                || item
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .is_some_and(|origin| origin.eq_ignore_ascii_case("subagent"));
+            let is_blank = flag("isBlank") || flag("blank");
+            let has_pending_question = flag("hasPendingQuestion") || flag("waiting");
             Some(RawExternalWorkSession {
                 external_id: sid.to_owned(),
                 scope_id: ws,
                 title: Some(title),
                 raw_status,
-                has_pending_question: flag("hasPendingQuestion"),
+                has_pending_question,
                 has_pending_permission: flag("hasPendingPermission"),
                 has_error: flag("hasError"),
-                is_subagent: flag("isSubagent"),
-                is_blank: flag("isBlank"),
+                is_subagent,
+                is_blank,
                 agent_type,
                 agent_icon_data_url: icon_data_url,
                 revision: item.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -1938,33 +1946,141 @@ impl Spec010BackgroundCoordinator {
             if !degraded_in_pass.contains(&conn.id)
                 && let Some(ref wt_def) = conn_def.work_tracking
             {
-                match transport.call_tool(&wt_def.list_tool, json!({})).await {
-                    Ok(res) if !res.is_error => {
-                        let parsed = parse_mcp_call_json_content(&res);
-                        let sessions = parse_work_sessions_response(&parsed);
-                        if !sessions.is_empty() {
-                            let created_by = wt_def.created_by_tool.as_deref();
-                            if let Err(err) = self
-                                .work_syncer
-                                .sync_sessions(
-                                    conn.id,
-                                    &conn.plugin_key,
-                                    created_by,
-                                    false,
-                                    300,
-                                    sessions,
-                                )
-                                .await
+                let excluded_scopes: std::collections::HashSet<String> = conn
+                    .config
+                    .get("values")
+                    .and_then(|v| {
+                        v.get("EXCLUDED_WORKSPACES")
+                            .or_else(|| v.get("excludedWorkspaceIds"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                // When `dsh-web` declares a workspace scope tool (`workspace_list`), discover
+                // non-hidden managed workspaces first so hidden / excluded workspaces are skipped
+                // and workspace display names are attached to synced sessions.
+                let mut allowed_scopes: Option<std::collections::HashMap<String, String>> = None;
+                let mut scope_failed = false;
+                if conn.plugin_key == "dsh-web" && !wt_def.scope_tool.trim().is_empty() {
+                    match transport.call_tool(&wt_def.scope_tool, json!({})).await {
+                        Ok(scope_res) if !scope_res.is_error => {
+                            let parsed_scope = parse_mcp_call_json_content(&scope_res);
+                            if let Some(arr) = parsed_scope
+                                .get("workspaces")
+                                .or_else(|| parsed_scope.get("items"))
+                                .and_then(Value::as_array)
                             {
-                                warn!(connection_id = %conn.id, error = %err, "Plugin work sync failed");
+                                let mut map = std::collections::HashMap::new();
+                                for ws in arr {
+                                    let hidden =
+                                        ws.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+                                    if hidden {
+                                        continue;
+                                    }
+                                    if let Some(wid) = ws
+                                        .get("workspaceId")
+                                        .or_else(|| ws.get("id"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        if excluded_scopes.contains(wid) {
+                                            continue;
+                                        }
+                                        let wname = ws
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(wid);
+                                        map.insert(wid.to_owned(), wname.to_owned());
+                                    }
+                                }
+                                allowed_scopes = Some(map);
                             } else {
-                                report.work_connections_synced += 1;
+                                scope_failed = true;
                             }
                         }
+                        Ok(_) => {
+                            scope_failed = true;
+                        }
+                        Err(err) => {
+                            warn!(connection_id = %conn.id, error = ?err, "Plugin work scope_tool call failed");
+                            scope_failed = true;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!(connection_id = %conn.id, error = ?err, "Plugin work list_tool call failed");
+                }
+
+                let mut sessions: Vec<botseat_plugins::work_tracking::RawExternalWorkSession> =
+                    Vec::new();
+                let mut seen_ids = std::collections::HashSet::new();
+                let max_pages = if conn.plugin_key == "dsh-web" { 5 } else { 1 };
+                const PAGE_SIZE: usize = 50;
+                let mut list_failed = scope_failed;
+                for page in 0..max_pages {
+                    if list_failed {
+                        break;
+                    }
+                    let list_args = if conn.plugin_key == "dsh-web" {
+                        json!({ "limit": PAGE_SIZE, "offset": page * PAGE_SIZE })
+                    } else {
+                        json!({})
+                    };
+                    match transport.call_tool(&wt_def.list_tool, list_args).await {
+                        Ok(res) if !res.is_error => {
+                            let parsed = parse_mcp_call_json_content(&res);
+                            for mut s in parse_work_sessions_response(&parsed) {
+                                if !seen_ids.insert(s.external_id.clone()) {
+                                    continue;
+                                }
+                                if let Some(ref sid) = s.scope_id {
+                                    if excluded_scopes.contains(sid) {
+                                        continue;
+                                    }
+                                    if let Some(ref scopes) = allowed_scopes {
+                                        let Some(wname) = scopes.get(sid) else {
+                                            continue;
+                                        };
+                                        if let Some(obj) = s.extra.as_object_mut()
+                                            && !obj.contains_key("workspaceName")
+                                        {
+                                            obj.insert("workspaceName".to_owned(), json!(wname));
+                                        }
+                                    }
+                                } else if allowed_scopes.is_some() {
+                                    continue;
+                                }
+                                sessions.push(s);
+                            }
+                            if parsed.get("hasMore").and_then(Value::as_bool) != Some(true) {
+                                break;
+                            }
+                        }
+                        Ok(_) => break,
+                        Err(err) => {
+                            warn!(connection_id = %conn.id, error = ?err, "Plugin work list_tool call failed");
+                            list_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if !list_failed && !sessions.is_empty() {
+                    let created_by = wt_def.created_by_tool.as_deref();
+                    if let Err(err) = self
+                        .work_syncer
+                        .sync_sessions(conn.id, &conn.plugin_key, created_by, false, 300, sessions)
+                        .await
+                    {
+                        warn!(connection_id = %conn.id, error = %err, "Plugin work sync failed");
+                    } else {
+                        report.work_connections_synced += 1;
                     }
                 }
             }

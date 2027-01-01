@@ -4241,7 +4241,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async dshPairPluginConnection(connectionId: string, req: DshPairRequest): Promise<DshPairResult> {
-    const raw = await this.request<{ paired?: unknown; connection?: unknown }>(
+    const raw = await this.request<{
+      ok?: unknown;
+      paired?: unknown;
+      connection?: unknown;
+      webhookUrl?: unknown;
+    }>(
       `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/dsh-pair`,
       {
         method: "POST",
@@ -4249,10 +4254,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       },
     );
     return {
+      ok: raw?.ok !== false,
       paired: raw?.paired !== false,
       connection: raw?.connection
         ? normalizePluginConnection(raw.connection, connectionId)
         : undefined,
+      webhookUrl: typeof raw?.webhookUrl === "string" ? raw.webhookUrl : null,
     };
   }
 
@@ -7164,6 +7171,16 @@ export function normalizePluginConnection(raw: unknown, fallbackId = ""): Plugin
           : undefined,
     manualCallbackUrl: typeof r.manualCallbackUrl === "string" ? r.manualCallbackUrl : undefined,
     callbackUrl: typeof r.callbackUrl === "string" ? r.callbackUrl : null,
+    supportsWorkWebhook:
+      typeof r.supportsWorkWebhook === "boolean" ? r.supportsWorkWebhook : undefined,
+    webhookPath: typeof r.webhookPath === "string" ? r.webhookPath : null,
+    webhookUrl: typeof r.webhookUrl === "string" ? r.webhookUrl : null,
+    webhookReceivedAt:
+      typeof r.webhookReceivedAt === "string"
+        ? r.webhookReceivedAt
+        : typeof cfg.webhookReceivedAt === "string"
+          ? cfg.webhookReceivedAt
+          : null,
   };
 }
 
@@ -7208,6 +7225,11 @@ export function normalizePluginConnectionConfiguration(
       typeof r.oauthLoopbackPort === "number" ? r.oauthLoopbackPort : undefined,
     manualCallbackUrl: typeof r.manualCallbackUrl === "string" ? r.manualCallbackUrl : undefined,
     callbackUrl: typeof r.callbackUrl === "string" ? r.callbackUrl : null,
+    supportsWorkWebhook:
+      typeof r.supportsWorkWebhook === "boolean" ? r.supportsWorkWebhook : undefined,
+    webhookPath: typeof r.webhookPath === "string" ? r.webhookPath : null,
+    webhookUrl: typeof r.webhookUrl === "string" ? r.webhookUrl : null,
+    webhookReceivedAt: typeof r.webhookReceivedAt === "string" ? r.webhookReceivedAt : null,
   };
 }
 
@@ -7233,6 +7255,11 @@ export function normalizePluginConnectionStatus(raw: unknown): PluginConnectionS
     deviceLink: normalizePluginDeviceLink(
       r.deviceLink ?? r.deviceLinkState ?? r.device_link_state,
     ),
+    supportsWorkWebhook:
+      typeof r.supportsWorkWebhook === "boolean" ? r.supportsWorkWebhook : undefined,
+    webhookPath: typeof r.webhookPath === "string" ? r.webhookPath : null,
+    webhookUrl: typeof r.webhookUrl === "string" ? r.webhookUrl : null,
+    webhookReceivedAt: typeof r.webhookReceivedAt === "string" ? r.webhookReceivedAt : null,
   };
 }
 

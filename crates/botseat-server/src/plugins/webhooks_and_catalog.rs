@@ -87,7 +87,8 @@ pub async fn receive_plugin_webhook(
         })?;
 
     let ts_str = headers
-        .get("x-botseat-timestamp")
+        .get("x-codingns-timestamp")
+        .or_else(|| headers.get("x-botseat-timestamp"))
         .or_else(|| headers.get("x-webhook-timestamp"))
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
@@ -103,7 +104,8 @@ pub async fn receive_plugin_webhook(
         )
     })?;
     let sig_hex = headers
-        .get("x-botseat-signature")
+        .get("x-codingns-signature")
+        .or_else(|| headers.get("x-botseat-signature"))
         .or_else(|| headers.get("x-webhook-signature"))
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
@@ -113,13 +115,28 @@ pub async fn receive_plugin_webhook(
             )
         })?;
 
+    let received_at = Utc::now();
     verify_plugin_webhook(
         webhook_secret.as_bytes(),
         ts_secs,
         sig_hex,
         &body,
-        Utc::now(),
+        received_at,
     )?;
+
+    // Atomically record last verified webhook receipt timestamp on the connection config
+    // without clobbering concurrent config updates.
+    let received_iso = received_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let _ = sqlx::query(
+        "UPDATE plugin_connections \
+         SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{webhookReceivedAt}', to_jsonb($2::text), true), \
+             updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(connection_id)
+    .bind(&received_iso)
+    .execute(&state.pool)
+    .await;
 
     let payload: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request("invalid_webhook_json", e.to_string()))?;
@@ -130,6 +147,15 @@ pub async fn receive_plugin_webhook(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| sha256_hex_bytes(&body));
+
+    if payload.get("eventType").and_then(Value::as_str) == Some("webhook.test") {
+        return Ok(Json(json!({
+            "accepted": true,
+            "test": true,
+            "eventId": event_id,
+            "webhookReceivedAt": received_iso,
+        })));
+    }
 
     // 24h idempotency deduplication via `05 idempotency_keys`
     let idem_repo = IdempotencyRepo::new(state.pool.clone());
@@ -150,15 +176,47 @@ pub async fn receive_plugin_webhook(
     let mut work_item_id = None;
     let mut emitted_event = false;
 
-    if let Some(session_val) = payload.get("session")
-        && let Ok(raw_session) =
-            serde_json::from_value::<RawExternalWorkSession>(session_val.clone())
+    let excluded_scopes: std::collections::HashSet<String> = conn
+        .config
+        .get("values")
+        .and_then(|v| {
+            v.get("EXCLUDED_WORKSPACES")
+                .or_else(|| v.get("excludedWorkspaceIds"))
+        })
+        .and_then(Value::as_str)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let parsed_dsh_session = parse_dsh_webhook_session(&payload, &state.pool, connection_id).await;
+    let raw_session_opt = match parsed_dsh_session {
+        Some(raw) => Some(raw),
+        None => payload.get("session").and_then(|session_val| {
+            serde_json::from_value::<RawExternalWorkSession>(session_val.clone()).ok()
+        }),
+    };
+
+    if let Some(raw_session) = raw_session_opt
+        && !raw_session
+            .scope_id
+            .as_deref()
+            .is_some_and(|sid| excluded_scopes.contains(sid))
         && let Some(reduced) = reduce_external_work_session(&raw_session)
     {
+        let default_created_by = if conn.plugin_key == "dsh-web" {
+            "session_create"
+        } else {
+            "start_session"
+        };
         let created_by_tool = payload
             .get("createdByTool")
             .and_then(Value::as_str)
-            .unwrap_or("start_session");
+            .unwrap_or(default_created_by);
         let call_id_hint = payload.get("sourceCallId").and_then(Value::as_str);
         let bot_attr = repo
             .find_bot_attribution(connection_id, created_by_tool, call_id_hint)
@@ -175,8 +233,11 @@ pub async fn receive_plugin_webhook(
             attention: reduced.attention.map(|a| a.as_str().to_owned()),
             summary: json!({
                 "title": raw_session.title,
+                "scopeId": raw_session.scope_id,
                 "workspace": raw_session.extra.get("workspaceName").and_then(Value::as_str).or(raw_session.scope_id.as_deref()),
                 "detail": raw_session.extra.get("summary").and_then(Value::as_str),
+                "attentionRef": raw_session.extra.get("attentionRef").and_then(Value::as_str),
+                "actor": raw_session.extra.get("actor").and_then(Value::as_str),
                 "requestRunId": bot_attr.and_then(|(_,run)|run),
                 "revision": reduced.revision,
                 "attribution": if bot_attr.is_some() { "bot" } else { "external" },
@@ -207,6 +268,134 @@ pub async fn receive_plugin_webhook(
         .await?;
 
     Ok(Json(response_body))
+}
+
+/// Map DSH-WEB's native webhook payload (`eventType` + `session.id` + `workspace.id` + `data.*`)
+/// into `RawExternalWorkSession` with a monotonically advancing revision.
+async fn parse_dsh_webhook_session(
+    payload: &Value,
+    pool: &sqlx::PgPool,
+    connection_id: Uuid,
+) -> Option<RawExternalWorkSession> {
+    let event_type = payload.get("eventType").and_then(Value::as_str)?;
+    let session = payload.get("session")?;
+    let external_id = session
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+
+    let data = payload.get("data").unwrap_or(&Value::Null);
+    let (
+        raw_status,
+        has_pending_question,
+        has_pending_permission,
+        has_error,
+        summary,
+        attention_ref,
+    ) = match event_type {
+        "session.completed" => (
+            "completed",
+            false,
+            false,
+            false,
+            data.get("lastMessage").and_then(Value::as_str),
+            None,
+        ),
+        "session.failed" => {
+            let err_code = data.get("errorCode").and_then(Value::as_str);
+            let aborted = err_code == Some("SESSION_ABORTED");
+            (
+                if aborted { "interrupted" } else { "failed" },
+                false,
+                false,
+                !aborted,
+                data.get("errorMessage").and_then(Value::as_str),
+                err_code,
+            )
+        }
+        "session.question_asked" => {
+            let q_text = data
+                .get("questions")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|q| q.get("text"))
+                .and_then(Value::as_str);
+            (
+                "waiting_owner",
+                true,
+                false,
+                false,
+                q_text,
+                data.get("callId").and_then(Value::as_str),
+            )
+        }
+        "session.permission_requested" => (
+            "waiting_owner",
+            false,
+            true,
+            false,
+            data.get("reason").and_then(Value::as_str),
+            data.get("requestId").and_then(Value::as_str),
+        ),
+        _ => return None,
+    };
+
+    let current_rev: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((summary->>'revision')::bigint, 0) \
+         FROM plugin_work_items WHERE connection_id = $1 AND external_id = $2",
+    )
+    .bind(connection_id)
+    .bind(&external_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0);
+    let next_rev = u32::try_from(current_rev.saturating_add(1)).unwrap_or(u32::MAX);
+
+    let workspace = payload.get("workspace");
+    let scope_id = workspace
+        .and_then(|w| w.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let workspace_name = workspace
+        .and_then(|w| w.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    Some(RawExternalWorkSession {
+        external_id,
+        scope_id,
+        title: session
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        raw_status: raw_status.to_owned(),
+        has_pending_question,
+        has_pending_permission,
+        has_error,
+        is_subagent: false,
+        is_blank: false,
+        agent_type: session
+            .get("adapterName")
+            .or_else(|| session.get("agentType"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        agent_icon_data_url: None,
+        revision: next_rev,
+        extra: json!({
+            "workspaceName": workspace_name,
+            "summary": summary,
+            "attentionRef": attention_ref,
+            "actor": payload.get("agentId").and_then(Value::as_str),
+            "eventType": event_type,
+        }),
+    })
 }
 
 // =============================================================================

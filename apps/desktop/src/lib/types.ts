@@ -1679,6 +1679,10 @@ export interface PluginConnection {
   oauthLoopbackPort?: number;
   manualCallbackUrl?: string;
   callbackUrl?: string | null;
+  supportsWorkWebhook?: boolean;
+  webhookPath?: string | null;
+  webhookUrl?: string | null;
+  webhookReceivedAt?: string | null;
 }
 
 /** Calendar of a connected Google account (Spec 012.1 external overlay). */
@@ -1779,6 +1783,10 @@ export interface PluginConnectionConfiguration {
   oauthLoopbackPort?: number;
   manualCallbackUrl?: string;
   callbackUrl?: string | null;
+  supportsWorkWebhook?: boolean;
+  webhookPath?: string | null;
+  webhookUrl?: string | null;
+  webhookReceivedAt?: string | null;
 }
 
 export type PluginSecretEditMode = "keep" | "replace" | "clear";
@@ -1803,6 +1811,10 @@ export interface PluginConnectionStatusItem {
   status: PluginConnectionState;
   lastError: string | null;
   deviceLink: PluginDeviceLinkState | null;
+  supportsWorkWebhook?: boolean;
+  webhookPath?: string | null;
+  webhookUrl?: string | null;
+  webhookReceivedAt?: string | null;
 }
 
 export interface PluginTestResult {
@@ -1875,15 +1887,16 @@ export interface SlackChromeConnectResult {
 }
 
 export interface DshPairRequest {
-  mcpUrl: string;
-  pairingCode?: string;
-  apiToken?: string;
-  webhookSecret?: string;
+  hostUrl: string;
+  username: string;
+  password: string;
 }
 
 export interface DshPairResult {
+  ok?: boolean;
   paired: boolean;
   connection?: PluginConnection;
+  webhookUrl?: string | null;
 }
 
 export interface StartPluginOAuthRequest {

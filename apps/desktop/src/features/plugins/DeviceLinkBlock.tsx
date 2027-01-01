@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ExternalLink, QrCode, RefreshCw, Wifi, X } from "lucide-react";
+import { Check, Copy, ExternalLink, QrCode, RefreshCw, Webhook, Wifi, X } from "lucide-react";
 import { Button, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -69,11 +69,17 @@ export function DeviceLinkBlock({
 
   const [qrBusy, setQrBusy] = useState(false);
 
-  // DSH-WEB LAN pairing state
-  const [dshUrl, setDshUrl] = useState<string>(
-    typeof connection.values.MCP_URL === "string" ? connection.values.MCP_URL : "",
-  );
-  const [dshCode, setDshCode] = useState<string>("");
+  // DSH-WEB one-time LAN login pairing state (aligned with OutcomeGo `DshPairing`)
+  const derivedDshHost =
+    typeof connection.values.MCP_URL === "string" && connection.values.MCP_URL.trim()
+      ? connection.values.MCP_URL.trim().replace(/\/+$/, "").replace(/\/mcp$/, "")
+      : "http://127.0.0.1:13080";
+  const [dshHostDraft, setDshHostDraft] = useState<string | null>(null);
+  const [dshUsername, setDshUsername] = useState<string>("");
+  const [dshPassword, setDshPassword] = useState<string>("");
+  const [dshPairing, setDshPairing] = useState<boolean>(false);
+  const [copiedWebhook, setCopiedWebhook] = useState<boolean>(false);
+  const dshHostUrl = dshHostDraft ?? derivedDshHost;
 
   const mountedRef = useRef(true);
   const lastNoticeRef = useRef<DeviceLinkNoticeKind | null>(null);
@@ -102,10 +108,11 @@ export function DeviceLinkBlock({
   }, [notice, connection.status, onDismissNotice, showToast, t]);
 
   useEffect(() => {
-    if (typeof connection.values.MCP_URL === "string" && connection.values.MCP_URL) {
-      setDshUrl(connection.values.MCP_URL);
-    }
-  }, [connection.values.MCP_URL]);
+    setDshHostDraft(null);
+    setDshUsername("");
+    setDshPassword("");
+    setCopiedWebhook(false);
+  }, [connection.id]);
 
   const startSession = useCallback(async () => {
     if (!api?.pollPluginDeviceLink) return;
@@ -195,8 +202,11 @@ export function DeviceLinkBlock({
 
   const handleDshPair = async (e: FormEvent) => {
     e.preventDefault();
-    if (!api?.dshPairPluginConnection || disabled || busy) return;
-    const trimmedUrl = dshUrl.trim();
+    if (!api?.dshPairPluginConnection || disabled || busy || dshPairing) return;
+    const trimmedUrl = dshHostUrl.trim();
+    const trimmedUsername = dshUsername.trim();
+    const passwordSnapshot = dshPassword;
+    if (!trimmedUrl || !trimmedUsername || !passwordSnapshot) return;
     try {
       const parsed = new URL(trimmedUrl);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -209,29 +219,66 @@ export function DeviceLinkBlock({
     }
 
     dismissToast();
-    const codeSnapshot = dshCode.trim();
+    setDshPairing(true);
+    setDshPassword("");
     try {
       const res = await run(connection.id, () =>
         api.dshPairPluginConnection!(connection.id, {
-          mcpUrl: trimmedUrl,
-          pairingCode: codeSnapshot || undefined,
+          hostUrl: trimmedUrl,
+          username: trimmedUsername,
+          password: passwordSnapshot,
         }),
       );
       if (!mountedRef.current) return;
-      setDshCode("");
       if (res.connection) {
         onConnectionUpdated(res.connection);
-      } else {
-        await onRefresh();
       }
+      await onRefresh();
       showToast("success", t("pcConnDshPairSuccess"));
       onChanged?.();
     } catch (err) {
       if (mountedRef.current) {
         const rawMsg = err instanceof Error ? err.message : String(err);
-        const safeMsg = codeSnapshot ? rawMsg.split(codeSnapshot).join("[REDACTED]") : rawMsg;
+        const safeMsg = passwordSnapshot
+          ? rawMsg.split(passwordSnapshot).join("[REDACTED]")
+          : rawMsg;
         showToast("danger", safeMsg);
+        // Partial failures (e.g. MCP connected, webhook test failed) still updated server state.
+        await onRefresh().catch(() => {});
+        onChanged?.();
       }
+    } finally {
+      if (mountedRef.current) setDshPairing(false);
+    }
+  };
+
+  const webhookAddress =
+    connection.webhookUrl || connection.webhookPath || `/api/plugin-webhooks/${connection.id}`;
+  const formattedWebhookReceipt = (() => {
+    if (!connection.webhookReceivedAt) return null;
+    const parsed = Date.parse(connection.webhookReceivedAt);
+    if (!Number.isFinite(parsed)) return null;
+    try {
+      return new Intl.DateTimeFormat(locale, {
+        dateStyle: "short",
+        timeStyle: "medium",
+      }).format(new Date(parsed));
+    } catch {
+      return connection.webhookReceivedAt;
+    }
+  })();
+
+  const handleCopyWebhook = async () => {
+    try {
+      await navigator.clipboard.writeText(webhookAddress);
+      if (mountedRef.current) {
+        setCopiedWebhook(true);
+        window.setTimeout(() => {
+          if (mountedRef.current) setCopiedWebhook(false);
+        }, 2000);
+      }
+    } catch {
+      // Ignore clipboard failure in non-secure test contexts
     }
   };
 
@@ -376,59 +423,129 @@ export function DeviceLinkBlock({
       )}
 
       {isDshWeb && (
-        <form className="space-y-2" onSubmit={(e) => void handleDshPair(e)} noValidate>
-          <div className="text-caption font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5">
-            <Wifi className="w-3.5 h-3.5" strokeWidth={1.75} />
-            {t("pcConnDshTitle")}
+        <div className="space-y-3">
+          <form className="space-y-2" onSubmit={(e) => void handleDshPair(e)} noValidate>
+            <div className="text-caption font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5">
+              <Wifi className="w-3.5 h-3.5" strokeWidth={1.75} />
+              {t("pcConnDshTitle")}
+            </div>
+            <p className="text-micro text-[var(--text-secondary)] leading-relaxed">
+              {t("pcConnDshDesc")}
+            </p>
+            <div className="bs-plugin-conn-field">
+              <label
+                htmlFor={`dsh-url-${connection.id}`}
+                className="text-micro font-medium text-[var(--text-secondary)]"
+              >
+                {t("pcConnDshUrlLabel")}
+              </label>
+              <input
+                id={`dsh-url-${connection.id}`}
+                type="url"
+                className="bs-plugin-conn-input"
+                placeholder="http://127.0.0.1:13080"
+                disabled={disabled || busy || dshPairing}
+                value={dshHostUrl}
+                onChange={(e) => setDshHostDraft(e.target.value)}
+              />
+            </div>
+            <div className="bs-plugin-conn-field">
+              <label
+                htmlFor={`dsh-username-${connection.id}`}
+                className="text-micro font-medium text-[var(--text-secondary)]"
+              >
+                {t("pcConnDshUsernameLabel")}
+              </label>
+              <input
+                id={`dsh-username-${connection.id}`}
+                type="text"
+                autoComplete="off"
+                className="bs-plugin-conn-input"
+                disabled={disabled || busy || dshPairing}
+                value={dshUsername}
+                onChange={(e) => setDshUsername(e.target.value)}
+              />
+            </div>
+            <div className="bs-plugin-conn-field">
+              <label
+                htmlFor={`dsh-password-${connection.id}`}
+                className="text-micro font-medium text-[var(--text-secondary)]"
+              >
+                {t("pcConnDshPasswordLabel")}
+              </label>
+              <input
+                id={`dsh-password-${connection.id}`}
+                type="password"
+                autoComplete="off"
+                className="bs-plugin-conn-input"
+                disabled={disabled || busy || dshPairing}
+                value={dshPassword}
+                onChange={(e) => setDshPassword(e.target.value)}
+              />
+              <span className="text-micro text-[var(--text-tertiary)]">
+                {t("pcConnDshPasswordHelp")}
+              </span>
+            </div>
+            <div className="flex justify-end">
+              <Button
+                type="submit"
+                size="xs"
+                variant="primary"
+                loading={busy || dshPairing}
+                disabled={disabled || !dshHostUrl.trim() || !dshUsername.trim() || !dshPassword}
+              >
+                {dshPairing ? t("pcConnDshPairingBtn") : t("pcConnDshPairBtn")}
+              </Button>
+            </div>
+          </form>
+
+          <div
+            className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2.5 space-y-1.5"
+            data-testid={`dsh-webhook-status-${connection.id}`}
+          >
+            <div className="text-micro font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5">
+              <Webhook className="w-3.5 h-3.5" strokeWidth={1.75} />
+              {t("pcConnDshWebhookTitle")}
+            </div>
+            <div className="space-y-1">
+              <div className="text-micro text-[var(--text-secondary)]">
+                {connection.webhookUrl
+                  ? t("pcConnDshWebhookAddress")
+                  : t("pcConnDshWebhookPath")}
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 select-all break-all text-micro text-[var(--text-primary)]">
+                  {webhookAddress}
+                </code>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="secondary"
+                  leftIcon={
+                    copiedWebhook ? (
+                      <Check className="w-3 h-3" strokeWidth={1.75} />
+                    ) : (
+                      <Copy className="w-3 h-3" strokeWidth={1.75} />
+                    )
+                  }
+                  onClick={() => void handleCopyWebhook()}
+                >
+                  {copiedWebhook ? t("pcConnDshWebhookCopied") : t("pcConnDshWebhookCopy")}
+                </Button>
+              </div>
+            </div>
+            {!connection.webhookUrl && (
+              <p className="text-micro text-[var(--text-tertiary)] leading-relaxed">
+                {t("pcConnDshWebhookMissingBase")}
+              </p>
+            )}
+            <div role="status" className="text-micro text-[var(--text-secondary)]">
+              {formattedWebhookReceipt
+                ? `${t("pcConnDshWebhookReceived")}${formattedWebhookReceipt}`
+                : t("pcConnDshWebhookNone")}
+            </div>
           </div>
-          <p className="text-micro text-[var(--text-secondary)]">{t("pcConnDshDesc")}</p>
-          <div className="bs-plugin-conn-field">
-            <label
-              htmlFor={`dsh-url-${connection.id}`}
-              className="text-micro font-medium text-[var(--text-secondary)]"
-            >
-              {t("pcConnDshUrlLabel")}
-            </label>
-            <input
-              id={`dsh-url-${connection.id}`}
-              type="url"
-              className="bs-plugin-conn-input"
-              placeholder="http://192.168.1.10:3000/mcp"
-              disabled={disabled || busy}
-              value={dshUrl}
-              onChange={(e) => setDshUrl(e.target.value)}
-            />
-          </div>
-          <div className="bs-plugin-conn-field">
-            <label
-              htmlFor={`dsh-code-${connection.id}`}
-              className="text-micro font-medium text-[var(--text-secondary)]"
-            >
-              {t("pcConnDshCodeLabel")}
-            </label>
-            <input
-              id={`dsh-code-${connection.id}`}
-              type="password"
-              autoComplete="new-password"
-              className="bs-plugin-conn-input"
-              placeholder={t("pcConnSecretPlaceholderEmpty")}
-              disabled={disabled || busy}
-              value={dshCode}
-              onChange={(e) => setDshCode(e.target.value)}
-            />
-          </div>
-          <div className="flex justify-end">
-            <Button
-              type="submit"
-              size="xs"
-              variant="primary"
-              loading={busy}
-              disabled={disabled || !dshUrl.trim()}
-            >
-              {t("pcConnDshPairBtn")}
-            </Button>
-          </div>
-        </form>
+        </div>
       )}
       {toastPortal}
     </div>

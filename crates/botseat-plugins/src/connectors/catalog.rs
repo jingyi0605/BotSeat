@@ -3011,10 +3011,10 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             zh_cn: Some("DSH-WEB 编码宿主".to_owned()),
         },
         description: PluginLocalizedText {
-            en: "Remote HTTP MCP coding host with one-click LAN pairing, work tracking, and HMAC webhooks".to_owned(),
-            zh_cn: Some("Remote HTTP MCP 编码宿主，支持局域网一键配对、工作项同步与签名 Webhook 去重".to_owned()),
+            en: "Remote HTTP MCP coding host with one-time LAN login setup, work tracking, and signed webhooks".to_owned(),
+            zh_cn: Some("在 DSH-WEB 工作区中管理会话、查看文件与 Git 状态，支持局域网账密一键配对与签名 Webhook".to_owned()),
         },
-        components: vec![ComponentKind::Mcp],
+        components: vec![ComponentKind::Mcp, ComponentKind::Skills],
         icon_data_url: None,
         personal_mode_only: false,
         author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
@@ -3031,19 +3031,22 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
- instructions_i18n: Default::default(),
+                instructions_i18n: Default::default(),
                 fields: vec![
                     field("MCP_URL", "MCP URL", true, false),
                     field("API_TOKEN", "API Token", true, true),
                     field("WEBHOOK_SECRET", "Webhook Secret", false, true),
                     field("EXCLUDED_WORKSPACES", "Excluded Workspaces", false, false),
                 ],
-                instructions: Some("Use one-click LAN pairing or supply MCP_URL and API_TOKEN.".to_owned()),
+                instructions: Some(
+                    "Use one-time LAN setup with your DSH-WEB username and password, or supply MCP_URL and API_TOKEN manually."
+                        .to_owned(),
+                ),
             }),
             tools: vec![
-                tool("list_workspaces", "List DSH-WEB workspaces", ToolRisk::Read, false),
-                tool("list_sessions", "List coding sessions", ToolRisk::Read, false),
-                tool("start_session", "Start a coding session", ToolRisk::Write, false),
+                tool("workspace_list", "List managed DSH-WEB workspaces", ToolRisk::Read, false),
+                tool("session_list", "List coding sessions", ToolRisk::Read, false),
+                tool("session_create", "Create a coding session", ToolRisk::Write, false),
             ],
             events: Some(ConnectorEventsDef {
                 source: PluginEventSourceKind::Plugin,
@@ -3056,17 +3059,29 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             messaging: None,
             device_link: None,
             work_tracking: Some(ConnectorWorkTrackingDef {
-                scope_tool: "list_workspaces".to_owned(),
-                list_tool: "list_sessions".to_owned(),
-                questions_tool: None,
-                history_tool: None,
-                created_by_tool: Some("start_session".to_owned()),
+                scope_tool: "workspace_list".to_owned(),
+                list_tool: "session_list".to_owned(),
+                questions_tool: Some("session_questions".to_owned()),
+                history_tool: Some("session_history".to_owned()),
+                created_by_tool: Some("session_create".to_owned()),
                 webhook_supported: true,
                 agent_icons_path: None,
             }),
             storage: None,
         }],
-        skills: Vec::new(),
+        skills: vec![PluginSkillDef {
+            slug: "dsh-web".to_owned(),
+            name: "dsh-web".to_owned(),
+            description: Some(
+                "通过 DSH-WEB MCP 工具操作工作区、管理会话及消息队列、回答问题和检查终端。"
+                    .to_owned(),
+            ),
+            path: Some("skills/dsh-web/SKILL.md".to_owned()),
+            content: Some(
+                include_str!("../../plugins/dsh-web/skills/dsh-web/SKILL.md").to_owned(),
+            ),
+            agents: Vec::new(),
+        }],
         setup_fields: Vec::new(),
         upstream: None,
         runtime_assets: Vec::new(),

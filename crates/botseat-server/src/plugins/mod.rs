@@ -5,6 +5,7 @@ pub mod bot_tools;
 pub mod connections;
 pub mod dingtalk;
 pub mod drafts_and_bitwarden;
+pub mod dsh_pairing;
 pub mod lifecycle;
 pub mod managed_snapshot;
 pub mod oauth_and_device;
@@ -189,6 +190,7 @@ pub struct PluginServerState {
     pub secure_fill_leases: Mutex<HashMap<String, SecureFillLease>>,
     pub slack_chrome_selections:
         Mutex<HashMap<String, slack_chrome::PendingSlackWorkspaceSelection>>,
+    pub dsh_pairing_active: Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl Default for PluginServerState {
@@ -206,6 +208,7 @@ impl PluginServerState {
             file_transfers: Mutex::new(HashMap::new()),
             secure_fill_leases: Mutex::new(HashMap::new()),
             slack_chrome_selections: Mutex::new(HashMap::new()),
+            dsh_pairing_active: Mutex::new(std::collections::HashSet::new()),
         }
     }
 

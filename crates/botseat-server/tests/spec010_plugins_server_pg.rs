@@ -3629,3 +3629,323 @@ async fn wechat_live_device_link_lifecycle_pg() {
     assert_eq!(st_msg_del, StatusCode::OK);
     assert_eq!(msg_del["deleted"], true);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PG17 via bash scripts/test-db.sh"]
+async fn spec010_dsh_web_lan_login_pairing_and_codingns_webhooks() {
+    use axum::ServiceExt as _;
+
+    let app = TestApp::new_personal().await;
+    let (_owner_id, cookie, _bot_id) = setup_owner_session_and_bot(&app).await;
+
+    // Bind a real ephemeral HTTP listener for BotSeat so the mock DSH-WEB host can deliver
+    // a real `X-CodingNS-*` signed `webhook.test` callback back during `POST /dsh-pair`.
+    let bs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bs_addr = bs_listener.local_addr().unwrap();
+    let bs_router = botseat_server::build_app(app.state.clone());
+    let bs_server = tokio::spawn(async move {
+        axum::serve(bs_listener, bs_router.into_make_service())
+            .await
+            .unwrap()
+    });
+
+    let (st_whu, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/server-settings/plugin-webhook-base-url",
+        &cookie,
+        Some(json!({ "pluginWebhookBaseUrl": format!("http://{bs_addr}") })),
+    )
+    .await;
+    assert_eq!(st_whu, StatusCode::OK);
+
+    // Install `dsh-web` and pre-configure EXCLUDED_WORKSPACES to verify pairing preserves it.
+    let (st_inst, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "dsh-web" })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::CREATED);
+
+    let (_, mgmt) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    let dsh_conn_id = mgmt["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "dsh-web" || c["pluginKey"] == "dsh-web")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_pre_cfg, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v0/plugin-connections/{dsh_conn_id}/configuration"),
+        &cookie,
+        Some(json!({
+            "values": { "EXCLUDED_WORKSPACES": "ws-hidden" },
+            "secrets": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_pre_cfg, StatusCode::OK);
+
+    // Start a mock DSH-WEB server implementing login, pair-botseat, Streamable HTTP MCP,
+    // webhook-test (which posts back to BotSeat with X-CodingNS-* headers), and logout.
+    let captured_webhook_url = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let logged_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let expected_token = "dsh-api-key-live-123".to_owned();
+    let expected_whsec = "dsh-whsec-live-456".to_owned();
+
+    let cap_pair = captured_webhook_url.clone();
+    let tok_pair = expected_token.clone();
+    let sec_pair = expected_whsec.clone();
+    let cap_test = captured_webhook_url.clone();
+    let sec_test = expected_whsec.clone();
+    let tok_mcp = expected_token.clone();
+    let lo_flag = logged_out.clone();
+
+    let dsh_app = axum::Router::new()
+        .route(
+            "/__codingns/login",
+            axum::routing::post(|body: axum::body::Bytes| async move {
+                let form = String::from_utf8_lossy(&body);
+                assert!(form.contains("username=lanadmin"));
+                assert!(form.contains("password=lansecret"));
+                (
+                    StatusCode::SEE_OTHER,
+                    [(axum::http::header::SET_COOKIE, "codingns_sid=abc123; HttpOnly")],
+                )
+            }),
+        )
+        .route(
+            "/codingns/workspaceMcp/pair-botseat",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let cap_pair = cap_pair.clone();
+                let tok_pair = tok_pair.clone();
+                let sec_pair = sec_pair.clone();
+                async move {
+                    assert_eq!(headers.get("cookie").unwrap(), "codingns_sid=abc123");
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let wh = v["payload"]["webhookUrl"].as_str().unwrap().to_owned();
+                    *cap_pair.lock().unwrap() = wh;
+                    axum::Json(json!({
+                        "rpcId": v["rpcId"],
+                        "result": {
+                            "ok": true,
+                            "value": {
+                                "token": tok_pair,
+                                "webhookSecret": sec_pair,
+                                "destinationId": "dest-99"
+                            }
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let tok_mcp = tok_mcp.clone();
+                async move {
+                    assert_eq!(
+                        headers.get("authorization").unwrap(),
+                        &format!("Bearer {tok_mcp}")
+                    );
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "initialize" => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "dsh-web-mock", "version": "1.0.0" }
+                            }
+                        })),
+                        "tools/list" => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "workspace_list", "description": "List workspaces", "inputSchema": { "type": "object" } },
+                                    { "name": "session_list", "description": "List sessions", "inputSchema": { "type": "object" } },
+                                    { "name": "session_create", "description": "Create session", "inputSchema": { "type": "object" } }
+                                ]
+                            }
+                        })),
+                        _ => axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/codingns/workspaceMcp/webhook-test",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let cap_test = cap_test.clone();
+                let sec_test = sec_test.clone();
+                async move {
+                    assert_eq!(headers.get("cookie").unwrap(), "codingns_sid=abc123");
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(v["payload"]["id"], "dest-99");
+                    let target_url = cap_test.lock().unwrap().clone();
+                    let ts = Utc::now().timestamp();
+                    let test_body = serde_json::to_vec(&json!({
+                        "eventId": "ev-webhook-test-1",
+                        "eventType": "webhook.test",
+                        "occurredAt": Utc::now().to_rfc3339(),
+                    }))
+                    .unwrap();
+                    let sig = format!(
+                        "sha256={}",
+                        sign_plugin_webhook(sec_test.as_bytes(), ts, &test_body)
+                    );
+                    let resp = reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap()
+                        .post(&target_url)
+                        .header("X-CodingNS-Timestamp", ts.to_string())
+                        .header("X-CodingNS-Signature", sig)
+                        .header("Content-Type", "application/json")
+                        .body(test_body)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    axum::Json(json!({
+                        "rpcId": v["rpcId"],
+                        "result": { "ok": true, "value": { "ok": true } }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/__codingns/logout",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let lo_flag = lo_flag.clone();
+                async move {
+                    assert_eq!(headers.get("cookie").unwrap(), "codingns_sid=abc123");
+                    lo_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::SEE_OTHER
+                }
+            }),
+        );
+
+    let dsh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dsh_addr = dsh_listener.local_addr().unwrap();
+    let dsh_server = tokio::spawn(async move { axum::serve(dsh_listener, dsh_app).await.unwrap() });
+
+    let (st_pair, pair_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{dsh_conn_id}/dsh-pair"),
+        &cookie,
+        Some(json!({
+            "hostUrl": format!("http://{dsh_addr}"),
+            "username": "lanadmin",
+            "password": "lansecret"
+        })),
+    )
+    .await;
+    assert_eq!(st_pair, StatusCode::OK, "pair failed: {pair_body}");
+    assert_eq!(pair_body["ok"], true);
+    assert_eq!(pair_body["paired"], true);
+    assert!(logged_out.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Verify configuration view reflects MCP_URL, preserved EXCLUDED_WORKSPACES, secrets, and webhookReceivedAt.
+    let (st_cfg, cfg_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugin-connections/{dsh_conn_id}/configuration"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    assert_eq!(cfg_body["status"], "ready");
+    assert_eq!(
+        cfg_body["values"]["MCP_URL"],
+        format!("http://{dsh_addr}/mcp")
+    );
+    assert_eq!(cfg_body["values"]["EXCLUDED_WORKSPACES"], "ws-hidden");
+    assert_eq!(cfg_body["secrets"]["API_TOKEN"]["configured"], true);
+    assert_eq!(cfg_body["secrets"]["WEBHOOK_SECRET"]["configured"], true);
+    assert_eq!(cfg_body["supportsWorkWebhook"], true);
+    assert_eq!(
+        cfg_body["webhookUrl"],
+        format!("http://{bs_addr}/api/plugin-webhooks/{dsh_conn_id}")
+    );
+    assert!(cfg_body["webhookReceivedAt"].as_str().is_some());
+
+    // Deliver a real DSH-WEB `session.question_asked` webhook signed with `X-CodingNS-*` headers.
+    let q_body = serde_json::to_vec(&json!({
+        "eventId": "ev-dsh-native-q1",
+        "eventType": "session.question_asked",
+        "occurredAt": Utc::now().to_rfc3339(),
+        "agentId": "agent-1",
+        "workspace": { "id": "ws-prod", "name": "Prod Repo" },
+        "session": { "id": "sess-native-1", "title": "Refactor auth", "adapterName": "Codex" },
+        "data": { "callId": "call-77", "questions": [{ "text": "Proceed with deploy?" }] }
+    }))
+    .unwrap();
+    let ts = Utc::now().timestamp();
+    let sig = format!(
+        "sha256={}",
+        sign_plugin_webhook(expected_whsec.as_bytes(), ts, &q_body)
+    );
+    let q_resp = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!(
+            "http://{bs_addr}/api/plugin-webhooks/{dsh_conn_id}"
+        ))
+        .header("X-CodingNS-Timestamp", ts.to_string())
+        .header("X-CodingNS-Signature", sig)
+        .header("Content-Type", "application/json")
+        .body(q_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::OK);
+    let q_val: Value = q_resp.json().await.unwrap();
+    assert_eq!(q_val["pluginWorkChangedEmitted"], true);
+
+    let (st_work, work_feed) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-work?includeAll=true",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_work, StatusCode::OK);
+    let item = work_feed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["externalId"] == "sess-native-1")
+        .expect("DSH-WEB native webhook work item must be present");
+    assert_eq!(item["state"], "waiting_owner");
+    assert_eq!(item["attention"], "question");
+    assert_eq!(item["agentType"], "Codex");
+    assert_eq!(item["summary"]["workspace"], "Prod Repo");
+    assert_eq!(item["summary"]["detail"], "Proceed with deploy?");
+
+    dsh_server.abort();
+    bs_server.abort();
+}

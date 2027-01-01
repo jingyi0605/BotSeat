@@ -1,37 +1,39 @@
 {
   "setup": {
-    "instructions": "可使用局域网一键配对，或手动填写 MCP 地址与 API 令牌。",
+    "instructions": "可使用下方“局域网一键配置”输入 DSH-WEB 局域网地址、用户名和密码自动完成 MCP 与 Webhook 配置，或手动填写 MCP 地址与 API 令牌。",
     "fields": {
       "MCP_URL": {
         "label": "MCP 地址",
-        "description": "DSH-WEB 提供的 MCP 服务地址。"
+        "placeholder": "http://192.168.1.10:13080/mcp",
+        "description": "DSH-WEB 提供的 MCP 服务地址（含 /mcp）。"
       },
       "API_TOKEN": {
         "label": "API 令牌",
-        "description": "访问 DSH-WEB 所需的令牌。"
+        "description": "访问 DSH-WEB 所需的 API Key（作为 Bearer Token 发送）。"
       },
       "WEBHOOK_SECRET": {
         "label": "Webhook 密钥（可选）",
-        "description": "用于校验 DSH-WEB 回调事件的签名。"
+        "description": "用于校验 DSH-WEB 回调事件的签名。留空时仅通过轮询同步会话状态。"
       },
       "EXCLUDED_WORKSPACES": {
         "label": "排除的工作区（可选）",
-        "description": "不希望被跟踪的工作区，多个用英文逗号分隔。"
+        "placeholder": "ws-1, ws-2",
+        "description": "不希望被跟踪的工作区 ID，多个用英文逗号分隔。隐藏工作区会自动排除。"
       }
     }
   },
   "tools": {
-    "list_sessions": {
-      "title": "列出会话",
-      "description": "列出编程会话。"
-    },
-    "list_workspaces": {
+    "workspace_list": {
       "title": "列出工作区",
-      "description": "列出 DSH-WEB 工作区。"
+      "description": "列出受管理的 DSH-WEB 工作区。"
     },
-    "start_session": {
-      "title": "开始会话",
-      "description": "开始一个编程会话。"
+    "session_list": {
+      "title": "列出会话",
+      "description": "列出受管理工作区中的编程会话。"
+    },
+    "session_create": {
+      "title": "创建会话",
+      "description": "在指定工作区创建一个编程会话。"
     }
   }
 }

@@ -726,6 +726,25 @@ export function ConnectionPanel({
             />
           )}
 
+          {!readonly && conn.pluginKey === "dsh-web" && (
+            <DeviceLinkBlock
+              api={api}
+              bridge={bridge}
+              connection={conn}
+              hasDeviceLink={false}
+              setupInstructions={setupInstructions}
+              notice={deviceLinkNotices[conn.id] ?? null}
+              onDismissNotice={() => clearDeviceLinkNotice(conn.id)}
+              locale={locale}
+              disabled={readonly}
+              busy={isBusy}
+              run={run}
+              onConnectionUpdated={mergeConnection}
+              onRefresh={refresh}
+              onChanged={onChanged}
+            />
+          )}
+
           {!readonly && setupFields.length > 0 && (
             <SetupForm
               connectionId={conn.id}
@@ -741,7 +760,7 @@ export function ConnectionPanel({
             />
           )}
 
-          {!readonly && (
+          {!readonly && conn.pluginKey !== "dsh-web" && (
             <DeviceLinkBlock
               api={api}
               bridge={bridge}
