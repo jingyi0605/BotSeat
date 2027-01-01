@@ -71,6 +71,18 @@ function parseModelOverride(raw: string): FeatureModelOverride | null {
   return { providerId: "default", modelId: trimmed };
 }
 
+function formatEnterpriseWindowLabel(
+  rawWindow: string,
+  t: (key: AppMessageKey) => string,
+): string {
+  if (rawWindow === "today") return t("settingsUsagePeriodToday");
+  if (rawWindow === "7d") return t("settingsUsagePeriod7d");
+  if (rawWindow === "30d") return t("settingsUsagePeriod30d");
+  if (rawWindow === "current_month") return t("settingsUsagePeriodMonth");
+  if (rawWindow === "all") return t("settingsUsagePeriodAll");
+  return rawWindow;
+}
+
 /**
  * Enterprise space strictly mounts ONLY this read-only Token Usage panel
  * and NEVER mounts any model provider or model override DOM.
@@ -121,72 +133,164 @@ export function EnterpriseUsageSection({
     void load();
   }, [load]);
 
-  const inputTokens = usage?.inputTokens ?? settings?.tokenUsage?.inputTokens ?? null;
-  const outputTokens = usage?.outputTokens ?? settings?.tokenUsage?.outputTokens ?? null;
-  const totalTokens =
-    usage?.totalTokens ??
-    (inputTokens != null && outputTokens != null ? inputTokens + outputTokens : null);
+  const summaryReady = usage
+    ? usage.status === "ready"
+    : settings?.tokenUsage?.status === "ready";
+  const inputTokens = summaryReady
+    ? (usage?.inputTokens ?? settings?.tokenUsage?.inputTokens ?? null)
+    : null;
+  const outputTokens = summaryReady
+    ? (usage?.outputTokens ?? settings?.tokenUsage?.outputTokens ?? null)
+    : null;
+  const totalTokens = summaryReady
+    ? (usage?.totalTokens ??
+      (inputTokens != null && outputTokens != null ? inputTokens + outputTokens : null))
+    : null;
+  const rawWindow = usage?.windowLabel || settings?.tokenUsage?.periodLabel || "current_month";
+  const windowLabel = formatEnterpriseWindowLabel(rawWindow, t);
+  const effectivePolicyState = policyState || "active";
+  const inputShare = formatUsagePercent(inputTokens, totalTokens, 1);
+  const outputShare = formatUsagePercent(outputTokens, totalTokens, 1);
+
+  const maxProjectTokens = useMemo(
+    () =>
+      Math.max(
+        0,
+        ...projectUsage.map((item) =>
+          item.totalTokens != null && item.totalTokens > 0 ? item.totalTokens : 0,
+        ),
+      ),
+    [projectUsage],
+  );
+  const projectSumTokens = useMemo(
+    () =>
+      projectUsage.reduce(
+        (sum, item) =>
+          sum + (item.totalTokens != null && item.totalTokens > 0 ? item.totalTokens : 0),
+        0,
+      ),
+    [projectUsage],
+  );
+  const projectShareDenominator =
+    rawWindow === "current_month" && totalTokens != null && totalTokens > 0
+      ? totalTokens
+      : projectSumTokens;
 
   return (
     <div data-testid="enterprise-readonly-usage">
       <SettingsIntro>{t("enterpriseModelHiddenNotice")}</SettingsIntro>
-      <SettingsGroup>
-        <SettingsRow
-          title={t("settingsUsageTotalTokens")}
-          description={t("settingsEnterpriseUsageDesc")}
-          control={
-            <span className="font-mono text-[14px] font-semibold text-[var(--text-primary)] tabular-nums">
-              {formatCompactTokens(totalTokens, t("usageUnknown"))}
-            </span>
-          }
-        />
-        <SettingsRow
-          title={t("settingsUsageInputTokens")}
-          control={
-            <span className="font-mono text-[13px] text-[var(--text-secondary)] tabular-nums">
-              {formatCompactTokens(inputTokens, t("usageUnknown"))}
-            </span>
-          }
-        />
-        <SettingsRow
-          title={t("settingsUsageOutputTokens")}
-          control={
-            <span className="font-mono text-[13px] text-[var(--text-secondary)] tabular-nums">
-              {formatCompactTokens(outputTokens, t("usageUnknown"))}
-            </span>
-          }
-        />
-        <SettingsRow
-          title={t("settingsUsageWindowLabel")}
-          control={
-            <Badge tone="enterprise" size="sm">
-              {usage?.windowLabel || settings?.tokenUsage?.periodLabel || "current_month"}
-            </Badge>
-          }
-        />
-        <SettingsRow
-          title={t("policyStateLabel")}
-          control={
-            <Badge tone="neutral" size="sm">
-              {policyState || "active"}
-            </Badge>
-          }
-        />
-        <SettingsRow
-          title={t("settingsUsageLastUpdatedLabel")}
-          control={
-            <span className="text-[12px] text-[var(--text-tertiary)]">
-              {usage?.updatedAt
+
+      <SettingsGroup className="mb-5">
+        <div className="py-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <BarChart3
+                className="size-4 shrink-0 text-[var(--text-secondary)]"
+                strokeWidth={1.75}
+              />
+              <div className="min-w-0">
+                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  {t("settingsUsageCardTitle")}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  {t("settingsEnterpriseUsageDesc")}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Badge tone="enterprise" size="sm" data-testid="enterprise-usage-window-badge">
+                {windowLabel}
+              </Badge>
+              <Badge tone="neutral" size="sm" data-testid="enterprise-usage-policy-badge">
+                {effectivePolicyState}
+              </Badge>
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={loading}
+                aria-label={t("settingsRefreshBtn")}
+                title={t("settingsRefreshBtn")}
+                onClick={() => void load()}
+              >
+                <RefreshCw className="size-3.5" strokeWidth={1.75} />
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 tabular-nums">
+            <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
+              <div className="text-[11px] text-[var(--text-tertiary)]">
+                {t("settingsUsageTotalTokens")}
+              </div>
+              <div
+                data-testid="enterprise-usage-total"
+                className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]"
+              >
+                {formatCompactTokens(totalTokens, t("usageUnknown"))}
+              </div>
+            </div>
+            <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
+              <div className="flex items-baseline justify-between gap-1.5">
+                <span className="text-[11px] text-[var(--text-tertiary)] truncate">
+                  {t("settingsUsageInputTokens")}
+                </span>
+                {inputShare ? (
+                  <span
+                    data-testid="enterprise-usage-input-share"
+                    className="shrink-0 font-mono text-[10px] font-medium whitespace-nowrap text-[var(--text-secondary)]"
+                  >
+                    {inputShare}
+                  </span>
+                ) : null}
+              </div>
+              <div
+                data-testid="enterprise-usage-input"
+                className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]"
+              >
+                {formatCompactTokens(inputTokens, t("usageUnknown"))}
+              </div>
+            </div>
+            <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
+              <div className="flex items-baseline justify-between gap-1.5">
+                <span className="text-[11px] text-[var(--text-tertiary)] truncate">
+                  {t("settingsUsageOutputTokens")}
+                </span>
+                {outputShare ? (
+                  <span
+                    data-testid="enterprise-usage-output-share"
+                    className="shrink-0 font-mono text-[10px] font-medium whitespace-nowrap text-[var(--text-secondary)]"
+                  >
+                    {outputShare}
+                  </span>
+                ) : null}
+              </div>
+              <div
+                data-testid="enterprise-usage-output"
+                className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]"
+              >
+                {formatCompactTokens(outputTokens, t("usageUnknown"))}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-[11.5px] text-[var(--text-tertiary)]">
+            <span>
+              {t("settingsUsageLastUpdatedLabel")}:{" "}
+              {summaryReady && usage?.updatedAt
                 ? new Date(usage.updatedAt).toLocaleString(locale)
                 : t("usageUnknown")}
             </span>
-          }
-        />
+            <span>
+              {t("settingsUsageWindowLabel")}: {windowLabel}
+            </span>
+          </div>
+        </div>
       </SettingsGroup>
+
       <div className="mt-4" data-testid="enterprise-project-usage-section">
         <SectionLabel>{t("settingsEnterpriseProjectUsageTitle")}</SectionLabel>
         <SettingsGroup testId="enterprise-project-usage-list">
-          {projectUsageStatus === "unknown" ? (
+          {projectUsageStatus !== "ready" ? (
             <SettingsRow
               title={t("settingsEnterpriseProjectUsageUnavailable")}
               control={
@@ -203,34 +307,64 @@ export function EnterpriseUsageSection({
               }
             />
           ) : (
-            projectUsage.map((item) => (
-              <SettingsRow
-                key={item.projectId}
-                title={item.projectName || item.projectId}
-                description={`${t("settingsUsageInputShort")} ${formatCompactTokens(item.inputTokens, t("usageUnknown"))} · ${t("settingsUsageOutputShort")} ${formatCompactTokens(item.outputTokens, t("usageUnknown"))}`}
-                control={
-                  <span
-                    data-testid={`enterprise-project-usage-row-${item.projectId}`}
-                    className="font-mono text-[13px] font-semibold text-[var(--text-primary)] tabular-nums"
-                  >
-                    {formatCompactTokens(item.totalTokens, t("usageUnknown"))}
-                  </span>
-                }
-              />
-            ))
+            <div className="divide-y divide-[var(--border-hairline)]">
+              {projectUsage.map((item) => {
+                const barPct =
+                  item.totalTokens != null && item.totalTokens > 0 && maxProjectTokens > 0
+                    ? Math.max(
+                        2,
+                        Math.min(100, Math.round((item.totalTokens / maxProjectTokens) * 100)),
+                      )
+                    : 0;
+                const projectShare = formatUsagePercent(
+                  item.totalTokens,
+                  projectShareDenominator,
+                  1,
+                );
+                return (
+                  <div key={item.projectId} className="space-y-1.5 py-2.5 tabular-nums">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13px] font-medium text-[var(--text-primary)] truncate">
+                        {item.projectName || item.projectId}
+                      </span>
+                      <span
+                        data-testid={`enterprise-project-usage-row-${item.projectId}`}
+                        className="shrink-0 font-mono text-[13px] font-semibold text-[var(--text-primary)] tabular-nums"
+                      >
+                        {formatCompactTokens(item.totalTokens, t("usageUnknown"))}
+                      </span>
+                    </div>
+                    <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--border-hairline)]">
+                      {barPct > 0 ? (
+                        <div
+                          data-testid={`enterprise-project-usage-bar-${item.projectId}`}
+                          className="h-full rounded-full bg-[var(--accent)]/80 transition-[width] duration-200"
+                          style={{ width: `${barPct}%` }}
+                        />
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                      <span className="truncate">
+                        {t("settingsUsageInputShort")}{" "}
+                        {formatCompactTokens(item.inputTokens, t("usageUnknown"))} ·{" "}
+                        {t("settingsUsageOutputShort")}{" "}
+                        {formatCompactTokens(item.outputTokens, t("usageUnknown"))}
+                      </span>
+                      {projectShare ? (
+                        <span
+                          data-testid={`enterprise-project-usage-share-${item.projectId}`}
+                          className="shrink-0 font-mono"
+                        >
+                          {projectShare}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </SettingsGroup>
-      </div>
-      <div className="mt-3 flex justify-end">
-        <Button
-          variant="secondary"
-          size="xs"
-          loading={loading}
-          leftIcon={<RefreshCw strokeWidth={1.75} />}
-          onClick={() => void load()}
-        >
-          {t("settingsRefreshBtn")}
-        </Button>
       </div>
     </div>
   );
