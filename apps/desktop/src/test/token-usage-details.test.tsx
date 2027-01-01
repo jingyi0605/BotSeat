@@ -475,7 +475,7 @@ describe("ModelSection usage request & summary card", () => {
 });
 
 describe("EnterpriseUsageSection per-project read-only token usage (Hub Spec 014 Req 10.3)", () => {
-  it("fetches and renders caller's own per-project token usage rows read-only in zh-CN and en-US", async () => {
+  it("fetches and renders caller's own KPI summary cards and per-project breakdown bars read-only in zh-CN and en-US", async () => {
     const getWorkspaceTokenUsage = vi.fn().mockResolvedValue({
       status: "ready",
       windowLabel: "current_month",
@@ -523,6 +523,30 @@ describe("EnterpriseUsageSection per-project read-only token usage (Hub Spec 014
       "100K",
     );
     expect(screen.getByTestId("enterprise-project-usage-row-proj-beta")).toHaveTextContent("50K");
+
+    // Summary KPI cards and header badges
+    expect(screen.getByTestId("enterprise-usage-window-badge")).toHaveTextContent("本月");
+    expect(screen.getByTestId("enterprise-usage-policy-badge")).toHaveTextContent("active");
+    expect(screen.getByTestId("enterprise-usage-total")).toHaveTextContent("150K");
+    expect(screen.getByTestId("enterprise-usage-input")).toHaveTextContent("110K");
+    expect(screen.getByTestId("enterprise-usage-input-share")).toHaveTextContent("73.3%");
+    expect(screen.getByTestId("enterprise-usage-output")).toHaveTextContent("40K");
+    expect(screen.getByTestId("enterprise-usage-output-share")).toHaveTextContent("26.7%");
+
+    // Project proportional bars & shares
+    expect(screen.getByTestId("enterprise-project-usage-bar-proj-alpha")).toHaveStyle({
+      width: "100%",
+    });
+    expect(screen.getByTestId("enterprise-project-usage-bar-proj-beta")).toHaveStyle({
+      width: "50%",
+    });
+    expect(screen.getByTestId("enterprise-project-usage-share-proj-alpha")).toHaveTextContent(
+      "66.7%",
+    );
+    expect(screen.getByTestId("enterprise-project-usage-share-proj-beta")).toHaveTextContent(
+      "33.3%",
+    );
+
     expect(container).toHaveTextContent("按项目拆分用量");
     expect(container).toHaveTextContent("Alpha Launch");
     expect(container).toHaveTextContent("Beta Ops");
@@ -540,5 +564,133 @@ describe("EnterpriseUsageSection per-project read-only token usage (Hub Spec 014
       />,
     );
     expect(screen.getByTestId("enterprise-readonly-usage")).toHaveTextContent("Usage by project");
+    expect(screen.getByTestId("enterprise-usage-window-badge")).toHaveTextContent("This month");
+  });
+
+  it("falls back to unknown labels cleanly when enterprise usage data is not ready", async () => {
+    const getWorkspaceTokenUsage = vi.fn().mockResolvedValue({
+      status: "unknown",
+      windowLabel: "custom_window",
+      totalTokens: null,
+      inputTokens: null,
+      outputTokens: null,
+      updatedAt: null,
+    });
+    const getWorkspaceProjectTokenUsage = vi.fn().mockResolvedValue({
+      status: "unknown",
+      window: "current_month",
+      projects: [],
+    });
+    const mockApi = {
+      getWorkspaceTokenUsage,
+      getWorkspaceProjectTokenUsage,
+    } as unknown as WorkspaceApi;
+
+    render(
+      <EnterpriseUsageSection
+        api={mockApi}
+        locale="zh-CN"
+        settings={{
+          tokenUsage: {
+            status: "ready",
+            periodLabel: "current_month",
+            inputTokens: 99_999,
+            outputTokens: 11_111,
+          },
+        } as unknown as Parameters<typeof EnterpriseUsageSection>[0]["settings"]}
+        policyState="restricted"
+      />,
+    );
+
+    const container = await screen.findByTestId("enterprise-readonly-usage");
+    await waitFor(() => {
+      expect(screen.getByTestId("enterprise-usage-window-badge")).toHaveTextContent(
+        "custom_window",
+      );
+    });
+    expect(screen.getByTestId("enterprise-usage-policy-badge")).toHaveTextContent("restricted");
+    expect(screen.getByTestId("enterprise-usage-total")).toHaveTextContent("未知");
+    expect(screen.getByTestId("enterprise-usage-input")).toHaveTextContent("未知");
+    expect(screen.getByTestId("enterprise-usage-output")).toHaveTextContent("未知");
+    expect(screen.queryByTestId("enterprise-usage-input-share")).toBeNull();
+    expect(screen.queryByTestId("enterprise-usage-output-share")).toBeNull();
+    expect(screen.getByTestId("enterprise-project-usage-list")).toHaveTextContent("未知");
+    expect(within(container).queryByRole("textbox")).toBeNull();
+    expect(within(container).queryByRole("combobox")).toBeNull();
+  });
+
+  it("refreshes enterprise summary and per-project usage when clicking the compact refresh button", async () => {
+    const getWorkspaceTokenUsage = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "ready",
+        windowLabel: "today",
+        totalTokens: 10_000,
+        inputTokens: 6_000,
+        outputTokens: 4_000,
+        updatedAt: "2026-12-31T09:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        status: "ready",
+        windowLabel: "7d",
+        totalTokens: 20_000,
+        inputTokens: 15_000,
+        outputTokens: 5_000,
+        updatedAt: "2026-12-31T10:00:00Z",
+      });
+    const getWorkspaceProjectTokenUsage = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "ready",
+        window: "current_month",
+        projects: [],
+      })
+      .mockResolvedValueOnce({
+        status: "ready",
+        window: "current_month",
+        projects: [
+          {
+            projectId: "proj-gamma",
+            projectName: "Gamma Core",
+            inputTokens: 15_000,
+            outputTokens: 5_000,
+            totalTokens: 20_000,
+          },
+        ],
+      });
+    const mockApi = {
+      getWorkspaceTokenUsage,
+      getWorkspaceProjectTokenUsage,
+    } as unknown as WorkspaceApi;
+
+    render(<EnterpriseUsageSection api={mockApi} locale="zh-CN" settings={null} />);
+
+    const container = await screen.findByTestId("enterprise-readonly-usage");
+    await waitFor(() => {
+      expect(screen.getByTestId("enterprise-usage-total")).toHaveTextContent("10K");
+    });
+    expect(screen.getByTestId("enterprise-usage-window-badge")).toHaveTextContent("今天");
+    expect(screen.getByTestId("enterprise-project-usage-list")).toHaveTextContent("0");
+
+    const refreshBtn = within(container).getByRole("button", { name: "刷新" });
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(getWorkspaceTokenUsage).toHaveBeenCalledTimes(2);
+      expect(getWorkspaceProjectTokenUsage).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("enterprise-usage-total")).toHaveTextContent("20K");
+    });
+    expect(screen.getByTestId("enterprise-usage-window-badge")).toHaveTextContent("近 7 天");
+    expect(screen.getByTestId("enterprise-usage-input-share")).toHaveTextContent("75.0%");
+    expect(screen.getByTestId("enterprise-usage-output-share")).toHaveTextContent("25.0%");
+    expect(screen.getByTestId("enterprise-project-usage-row-proj-gamma")).toHaveTextContent("20K");
+    expect(screen.getByTestId("enterprise-project-usage-bar-proj-gamma")).toHaveStyle({
+      width: "100%",
+    });
+    expect(screen.getByTestId("enterprise-project-usage-share-proj-gamma")).toHaveTextContent(
+      "100%",
+    );
+    expect(within(container).queryByRole("textbox")).toBeNull();
+    expect(within(container).queryByRole("combobox")).toBeNull();
   });
 });
