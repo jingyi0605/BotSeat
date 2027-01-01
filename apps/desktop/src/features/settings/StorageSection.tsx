@@ -225,6 +225,7 @@ export function StorageSection({
   );
 
   const openModal = (next: ActiveModal) => {
+    if (isEnterprise && next.kind !== "client-cache") return;
     setActionError(null);
     setIncludeMemories(false);
     setChatRangeDays("all");
@@ -234,6 +235,7 @@ export function StorageSection({
 
   const handleConfirm = async () => {
     if (!modal || busy) return;
+    if (isEnterprise && modal.kind !== "client-cache") return;
     setBusy(true);
     setActionError(null);
     setFeedback(null);
@@ -538,16 +540,18 @@ export function StorageSection({
               memories: totalBotMemories,
             })}
             control={
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={!api?.cleanupStorageBots || bots.length === 0 || busy}
-                onClick={() => openModal({ kind: "bots-all" })}
-                data-testid="storage-clean-all-bots-btn"
-              >
-                <Trash2 className="size-3.5" strokeWidth={1.75} />
-                <span>{t("storageBotsCleanAll")}</span>
-              </Button>
+              isEnterprise ? undefined : (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={!api?.cleanupStorageBots || bots.length === 0 || busy}
+                  onClick={() => openModal({ kind: "bots-all" })}
+                  data-testid="storage-clean-all-bots-btn"
+                >
+                  <Trash2 className="size-3.5" strokeWidth={1.75} />
+                  <span>{t("storageBotsCleanAll")}</span>
+                </Button>
+              )
             }
           />
           {bots.length === 0 ? (
@@ -571,15 +575,17 @@ export function StorageSection({
                       <span className="text-[12px] tabular-nums text-[var(--text-secondary)]">
                         {formatBytes(bot.estimatedBytes)}
                       </span>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={!api?.cleanupStorageBots || busy}
-                        onClick={() => openModal({ kind: "bot-one", bot })}
-                        data-testid={`storage-clean-bot-${bot.botId}`}
-                      >
-                        {t("storageBotsCleanOne")}
-                      </Button>
+                      {!isEnterprise ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!api?.cleanupStorageBots || busy}
+                          onClick={() => openModal({ kind: "bot-one", bot })}
+                          data-testid={`storage-clean-bot-${bot.botId}`}
+                        >
+                          {t("storageBotsCleanOne")}
+                        </Button>
+                      ) : null}
                     </div>
                   }
                 />
@@ -657,32 +663,34 @@ export function StorageSection({
               }
             />
           ) : null}
-          <SettingsRow
-            title={t("storageSectionAttachments")}
-            control={
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={(!api?.cleanupStorageAttachments && !isDesktop) || busy}
-                  onClick={() => openModal({ kind: "attachments-orphans" })}
-                  data-testid="storage-clean-orphan-attachments-btn"
-                >
-                  {t("storageAttachmentsCleanOrphans")}
-                </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  disabled={!api?.cleanupStorageAttachments || busy}
-                  onClick={() => openModal({ kind: "attachments-chat" })}
-                  data-testid="storage-clean-chat-attachments-btn"
-                >
-                  <Trash2 className="size-3.5" strokeWidth={1.75} />
-                  <span>{t("storageAttachmentsCleanChat")}</span>
-                </Button>
-              </div>
-            }
-          />
+          {!isEnterprise ? (
+            <SettingsRow
+              title={t("storageSectionAttachments")}
+              control={
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={(!api?.cleanupStorageAttachments && !isDesktop) || busy}
+                    onClick={() => openModal({ kind: "attachments-orphans" })}
+                    data-testid="storage-clean-orphan-attachments-btn"
+                  >
+                    {t("storageAttachmentsCleanOrphans")}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={!api?.cleanupStorageAttachments || busy}
+                    onClick={() => openModal({ kind: "attachments-chat" })}
+                    data-testid="storage-clean-chat-attachments-btn"
+                  >
+                    <Trash2 className="size-3.5" strokeWidth={1.75} />
+                    <span>{t("storageAttachmentsCleanChat")}</span>
+                  </Button>
+                </div>
+              }
+            />
+          ) : null}
         </SettingsGroup>
       </div>
 
@@ -732,21 +740,23 @@ export function StorageSection({
               }
             />
           ) : null}
-          <SettingsRow
-            title={t("storageSectionLogs")}
-            control={
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={(!api?.cleanupStorageLogs && !isDesktop) || busy}
-                onClick={() => openModal({ kind: "logs" })}
-                data-testid="storage-clean-logs-btn"
-              >
-                <Trash2 className="size-3.5" strokeWidth={1.75} />
-                <span>{t("storageLogsCleanButton")}</span>
-              </Button>
-            }
-          />
+          {!isEnterprise ? (
+            <SettingsRow
+              title={t("storageSectionLogs")}
+              control={
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={(!api?.cleanupStorageLogs && !isDesktop) || busy}
+                  onClick={() => openModal({ kind: "logs" })}
+                  data-testid="storage-clean-logs-btn"
+                >
+                  <Trash2 className="size-3.5" strokeWidth={1.75} />
+                  <span>{t("storageLogsCleanButton")}</span>
+                </Button>
+              }
+            />
+          ) : null}
         </SettingsGroup>
       </div>
 
