@@ -30,6 +30,10 @@ use botseat_core::prompt_sections::{
     format_timestamp_reminder, render_instructions_update_block, render_section_diff,
 };
 use botseat_core::sandbox::SandboxCapabilitiesMetadata;
+use botseat_core::session_reference::{
+    ProjectedSessionMessage, render_referenced_sessions_block, resolve_reference_byte_budget,
+    retain_referenced_session,
+};
 use botseat_core::space_env::SandboxProviderKind;
 use botseat_core::subagent::{
     is_task_tool_enabled, normalize_subagent_type, parent_only_tools_for,
@@ -598,6 +602,171 @@ impl DaemonBotRunExecutor {
             String::new()
         };
         Ok((msgs, last_user_prompt))
+    }
+
+    /// Automatically capture a bounded, read-only, untrusted `@session`-style snapshot of `bot`'s
+    /// active main DM session (`bot_dm`) for temporary sessions, parallel tasks, and enterprise
+    /// project groups.
+    ///
+    /// - Enforces active ownership/handover boundaries (`archived_at IS NULL` + `channel_members`).
+    /// - Rejects self-reference when `exclude_channel_id == Some(dm_channel_id)`.
+    /// - Projects the full active surface (compaction checkpoint + post-checkpoint user/assistant
+    ///   messages, zero arbitrary message-count cap) and bounds strictly by UTF-8 JSON bytes.
+    /// - Skips re-injection when the exact `(dm_channel_id, captured_through_seq, compaction_hash)`
+    ///   receipt is already visibly present in `snapshot_state` for `session_epoch`.
+    async fn load_main_session_reference_block(
+        &self,
+        bot: &Bot,
+        exclude_channel_id: Option<Uuid>,
+        context_window_tokens: Option<u32>,
+        snapshot_state: &PromptSnapshotState,
+        session_epoch: i32,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let dm_row = sqlx::query(
+            r#"
+            SELECT c.id, c.name
+            FROM channels c
+            INNER JOIN channel_members cm ON cm.channel_id = c.id
+            WHERE c.kind = 'bot_dm'
+              AND c.archived_at IS NULL
+              AND cm.bot_id = $1
+            ORDER BY c.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot.id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(dm_row) = dm_row else {
+            return Ok(None);
+        };
+        let dm_channel_id: Uuid = dm_row.try_get("id")?;
+        if exclude_channel_id == Some(dm_channel_id) {
+            return Ok(None);
+        }
+        let dm_name: Option<String> = dm_row.try_get("name").ok().flatten();
+
+        let dm_snapshot: Option<Value> = sqlx::query_scalar(
+            r#"
+            SELECT prompt_snapshot
+            FROM context_sessions
+            WHERE bot_id = $1 AND scope = 'channel' AND scope_id = $2
+            ORDER BY updated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot.id)
+        .bind(dm_channel_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let compaction_summary = dm_snapshot
+            .as_ref()
+            .and_then(|v| v.get("compactionSummary"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let checkpoint_through_seq = compaction_summary.as_ref().and_then(|_| {
+            dm_snapshot
+                .as_ref()
+                .and_then(|v| v.get("throughSequence"))
+                .and_then(Value::as_i64)
+        });
+
+        let rows = sqlx::query(
+            r#"
+            SELECT sequence, sender_kind, content, metadata
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND COALESCE(metadata->>'kind', '') <> 'task_anchor'
+              AND sender_kind IN ('user', 'agent')
+              AND ($2::bigint IS NULL OR sequence > $2)
+            ORDER BY sequence ASC
+            "#,
+        )
+        .bind(dm_channel_id)
+        .bind(checkpoint_through_seq)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut projected =
+            Vec::with_capacity(rows.len() + usize::from(compaction_summary.is_some()));
+        if let Some(ref summary) = compaction_summary {
+            projected.push(ProjectedSessionMessage {
+                role: "user".to_owned(),
+                text: summary.clone(),
+                checkpoint: true,
+            });
+        }
+
+        let mut captured_through_seq = checkpoint_through_seq;
+        for row in rows {
+            let seq: i64 = row.try_get("sequence")?;
+            let sender_kind: String = row.try_get("sender_kind")?;
+            let raw_content: String = row.try_get("content")?;
+            let metadata: Value = row.try_get("metadata")?;
+            captured_through_seq = Some(captured_through_seq.map_or(seq, |prev| prev.max(seq)));
+
+            let text = format_channel_message_content(raw_content, &metadata);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let role = if sender_kind == "agent" {
+                "assistant"
+            } else {
+                "user"
+            };
+            projected.push(ProjectedSessionMessage {
+                role: role.to_owned(),
+                text,
+                checkpoint: false,
+            });
+        }
+
+        if projected.is_empty() {
+            return Ok(None);
+        }
+
+        let compaction_hash = compaction_summary
+            .as_deref()
+            .map(sha256_short_hex)
+            .unwrap_or_default();
+        let receipt_token = format!(
+            "{dm_channel_id}:{}:{compaction_hash}",
+            captured_through_seq.unwrap_or(0)
+        );
+        if snapshot_state.is_section_visible_in_context(
+            session_epoch,
+            "main_session_reference",
+            &receipt_token,
+            None,
+        ) {
+            return Ok(None);
+        }
+
+        let label = dm_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("{name} (main session)"))
+            .unwrap_or_else(|| format!("{} (main session)", bot.name));
+        let max_bytes = resolve_reference_byte_budget(context_window_tokens);
+        let Some(retained) = retain_referenced_session(
+            dm_channel_id.to_string(),
+            label,
+            captured_through_seq,
+            projected,
+            max_bytes,
+        ) else {
+            return Ok(None);
+        };
+
+        Ok(Some((
+            render_referenced_sessions_block(&retained),
+            receipt_token,
+        )))
     }
 }
 
@@ -4065,11 +4234,69 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             );
         }
 
-        let user_prompt = if tail_reminders.is_empty() {
+        let a2a_reply_to = req
+            .payload
+            .get("a2aReplyToBotId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let model_override = if self.model_runtime.is_enterprise() {
+            None
+        } else {
+            extract_bot_model_override(&bot)
+        };
+
+        // Automatic `@session`-style main-session recall for temporary sessions (`BotSideChat`)
+        // and enterprise project groups (`EnterpriseChannel`), strictly in Layer 3 user-role context.
+        let main_session_reference = if matches!(
+            channel_kind,
+            Some(ChannelKind::BotSideChat | ChannelKind::EnterpriseChannel)
+        ) && !is_silent_digest
+            && a2a_reply_to.is_none()
+            && project_message.is_none()
+        {
+            let ctx_window = self
+                .model_runtime
+                .resolve_context_window_tokens(None, model_override.as_deref())
+                .await;
+            match self
+                .load_main_session_reference_block(
+                    &bot,
+                    Some(req.channel_id),
+                    ctx_window,
+                    &snapshot_state,
+                    session_epoch,
+                )
+                .await
+            {
+                Ok(Some((ref_block, receipt_token))) => {
+                    sections_delivered_this_turn
+                        .insert("main_session_reference".to_owned(), receipt_token);
+                    Some(ref_block)
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    warn!(
+                        bot_id = %req.bot_id,
+                        channel_id = %req.channel_id,
+                        error = %err,
+                        "failed to capture main-session reference snapshot; continuing without it"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut user_prompt = if tail_reminders.is_empty() {
             base_user_prompt.clone()
         } else {
             format!("{}\n\n{base_user_prompt}", tail_reminders.join("\n\n"))
         };
+        if let Some(ref_block) = main_session_reference {
+            user_prompt.push_str("\n\n");
+            user_prompt.push_str(&ref_block);
+        }
         let lazy_internal_categories = if project_message.is_some() {
             Vec::new()
         } else {
@@ -4084,17 +4311,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             (system_prompt, user_prompt, history, effective_allowed_tools)
         };
 
-        let model_override = if self.model_runtime.is_enterprise() {
-            None
-        } else {
-            extract_bot_model_override(&bot)
-        };
         let delivery = Arc::<TurnDelivery>::default();
-        let a2a_reply_to = req
-            .payload
-            .get("a2aReplyToBotId")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok());
         let preview_publisher =
             if project_message.is_none() && !is_silent_digest && a2a_reply_to.is_none() {
                 internal_client.as_ref().map(|client| {
@@ -4707,6 +4924,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             None
         };
 
+        let sub_ctx_window = self
+            .model_runtime
+            .resolve_context_window_tokens(provider_override.as_deref(), model_override.as_deref())
+            .await;
         let model_provider = self.model_runtime.provider_for_turn(TurnModelContext {
             owner_user_id: parent_bot.owner_user_id.clone(),
             bot_id: Some(req.parent_bot_id),
@@ -4899,7 +5120,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .consume_pending_subagent_messages(req.subagent_id)
             .await
             .unwrap_or_default();
-        let effective_sub_prompt = if sub_replay_history.is_empty() {
+        let mut effective_sub_prompt = if sub_replay_history.is_empty() {
             if initial_steers.is_empty() {
                 req.prompt.clone()
             } else {
@@ -4927,6 +5148,55 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             "<system_reminder>\nContinue this task from your prior context and finish cleanly.\n</system_reminder>"
                 .to_owned()
         };
+
+        // Automatic `@session`-style main-session recall for parallel tasks/subagents
+        // using a fail-closed allowlist (preserving group, external DM, A2A, and zero-tool isolation).
+        let mut sub_sections_delivered: BTreeMap<String, String> = BTreeMap::new();
+        let allow_subagent_main_recall = if is_zero_tool {
+            false
+        } else if let Some(parent_cid) = req.parent_channel_id {
+            matches!(
+                chat_repo
+                    .get_channel(parent_cid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|c| c.kind),
+                Some(
+                    ChannelKind::BotDm | ChannelKind::BotSideChat | ChannelKind::EnterpriseChannel
+                )
+            )
+        } else {
+            true
+        };
+        if allow_subagent_main_recall {
+            match self
+                .load_main_session_reference_block(
+                    &parent_bot,
+                    None,
+                    sub_ctx_window,
+                    &sub_snapshot,
+                    sub_epoch,
+                )
+                .await
+            {
+                Ok(Some((ref_block, receipt_token))) => {
+                    effective_sub_prompt.push_str("\n\n");
+                    effective_sub_prompt.push_str(&ref_block);
+                    sub_sections_delivered
+                        .insert("main_session_reference".to_owned(), receipt_token);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        bot_id = %req.parent_bot_id,
+                        subagent_id = %req.subagent_id,
+                        error = %err,
+                        "failed to capture main-session reference snapshot for subagent; continuing without it"
+                    );
+                }
+            }
+        }
 
         agent_loop = agent_loop.with_step_boundary_hook(Arc::new(SubagentStepHook {
             pool: self.pool.clone(),
@@ -4992,7 +5262,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 user_content: effective_sub_prompt,
                 messages: agent_messages_to_replay(generated_slice),
                 find_tools_delivered: outcome.delivered_find_tools.clone(),
-                sections_delivered: BTreeMap::new(),
+                sections_delivered: sub_sections_delivered,
                 through_channel_seq: None,
                 run_id: Some(req.run_id.to_string()),
             });
