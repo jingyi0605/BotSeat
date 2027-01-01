@@ -185,10 +185,12 @@ impl PluginNotificationDispatcher {
                 continue;
             }
 
-            let secrets = repo
-                .decrypt_connection_secrets(&conn, &self.auth_secret)
-                .await
-                .unwrap_or(Value::Null);
+            let secrets = crate::plugins::oauth_tokens::load_connection_secrets(
+                &self.pool,
+                &self.auth_secret,
+                &conn,
+            )
+            .await;
 
             // Spec 010.6: Generic manifest-driven `notifications.deliverTool` dispatch for external MCP plugins
             let manifest = load_notif_manifest(&repo, &conn.plugin_key).await;
