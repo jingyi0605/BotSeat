@@ -88,16 +88,65 @@ pub async fn post_vnc_ticket(
         resolved.base_url.trim_end_matches('/')
     );
     let client = reqwest::Client::new();
-    let mut http_req = client.get(&screen_url);
-    if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
-        http_req = http_req.bearer_auth(tok);
+    let build_screen_req = || {
+        let mut r = client.get(&screen_url);
+        if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
+            r = r.bearer_auth(tok);
+        }
+        r
+    };
+    let resp = match build_screen_req().send().await {
+        Ok(r) => r,
+        Err(first_err) if state.config.is_enterprise() => {
+            if state
+                .enterprise
+                .hub_client
+                .ensure_computer_awake(&state.config, Some(&auth.user_id), "screen_vnc_connect")
+                .await
+                .is_ok()
+            {
+                let live_url = format!("{}/health/live", resolved.base_url.trim_end_matches('/'));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(ok_resp) = client
+                        .get(&live_url)
+                        .timeout(std::time::Duration::from_secs(2))
+                        .send()
+                        .await
+                        && ok_resp.status().is_success()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                build_screen_req().send().await.map_err(|e| {
+                    ApiError::unavailable(
+                        "computer_unreachable",
+                        format!("Failed to query virtual screen session after wake: {e}"),
+                    )
+                })?
+            } else {
+                return Err(ApiError::unavailable(
+                    "computer_unreachable",
+                    format!("Failed to query virtual screen session: {first_err}"),
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(ApiError::unavailable(
+                "computer_unreachable",
+                format!("Failed to query virtual screen session: {e}"),
+            ));
+        }
+    };
+    if state.config.is_enterprise() {
+        let hub_client = state.enterprise.hub_client.clone();
+        let cfg = state.config.clone();
+        let uid = auth.user_id.clone();
+        tokio::spawn(async move {
+            hub_client.report_computer_activity(&cfg, Some(&uid)).await;
+        });
     }
-    let resp = http_req.send().await.map_err(|e| {
-        ApiError::unavailable(
-            "computer_unreachable",
-            format!("Failed to query virtual screen session: {e}"),
-        )
-    })?;
     if !resp.status().is_success() {
         return Err(ApiError::unavailable(
             "screen_unavailable",

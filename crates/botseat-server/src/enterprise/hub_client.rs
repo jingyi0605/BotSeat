@@ -835,4 +835,56 @@ impl EnterpriseHubClient {
         })?;
         self.decode_hub_response(resp).await
     }
+
+    /// Ask Enterprise Hub to wake this instance's companion cloud computer (`botseat-computer`)
+    /// if it was independently hibernated while the employee worker stayed running.
+    pub async fn ensure_computer_awake(
+        &self,
+        config: &ServerConfig,
+        member_id: Option<&str>,
+        trigger: &str,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/api/v1/internal/instances/computer/ensure-awake");
+        let body = json!({
+            "enterpriseId": config.space_env.enterprise_id,
+            "memberId": member_id,
+            "instanceId": config.instance_id,
+            "trigger": trigger,
+        });
+        let req = match member_id.filter(|s| !s.trim().is_empty()) {
+            Some(mid) => self.apply_member_headers(self.http.post(&url), config, mid),
+            None => self.apply_internal_headers(self.http.post(&url), config),
+        };
+        let resp = req
+            .timeout(Duration::from_secs(90))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                ApiError::unavailable(
+                    "hub_unreachable",
+                    format!("Enterprise Hub computer wake request failed: {e}"),
+                )
+            })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// Notify Enterprise Hub of active cloud computer usage so idle computer auto-sleep resets.
+    pub async fn report_computer_activity(&self, config: &ServerConfig, member_id: Option<&str>) {
+        let Ok(base) = self.hub_base(config) else {
+            return;
+        };
+        let url = format!("{base}/api/v1/internal/instances/computer/activity");
+        let body = json!({
+            "enterpriseId": config.space_env.enterprise_id,
+            "memberId": member_id,
+            "instanceId": config.instance_id,
+        });
+        let req = match member_id.filter(|s| !s.trim().is_empty()) {
+            Some(mid) => self.apply_member_headers(self.http.post(&url), config, mid),
+            None => self.apply_internal_headers(self.http.post(&url), config),
+        };
+        let _ = req.timeout(Duration::from_secs(3)).json(&body).send().await;
+    }
 }
