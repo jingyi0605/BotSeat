@@ -3711,11 +3711,26 @@ describe("Enterprise unassigned employee instance gate", () => {
           ],
         },
       })),
-      listBots: vi.fn(async () => []),
-      listModels: vi.fn(async () => []),
-      listSessions: vi.fn(async () => []),
-      listRoutines: vi.fn(async () => []),
-      listNotifications: vi.fn(async () => []),
+      getClientBootstrap: vi.fn(async () => ({
+        cursor: "1",
+        workspace: { userId, username: "jackson", locationEnabled: false },
+        bots: [],
+        channels: [],
+        latestMessages: [],
+        activeRuns: [],
+        channelRounds: [],
+        subagents: [],
+        runtime: {},
+        capabilities: { instance: [], modelSettingsHidden: true },
+        spaceContext: {
+          spaceType: "enterprise" as const,
+          serverKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+          instanceId: "inst-wake-ready-1",
+          policyState: "active" as const,
+        },
+      })),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
       listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
@@ -3748,5 +3763,127 @@ describe("Enterprise unassigned employee instance gate", () => {
     expect(gate).not.toHaveTextContent("正在为您创建企业工作实例");
     expect(gate).not.toHaveTextContent("实时创建动态");
     expect(gate).not.toHaveTextContent("当前进展");
+  });
+
+  it("auto-polls READY after waking a hibernated instance and enters workspace without manual refresh", async () => {
+    const enterpriseId = "ent-live-wake-poll";
+    const userId = "u-wake-poll";
+    const serverUrl = "https://hub.corp.example";
+    let ready = false;
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        mode: "live",
+        serverUrl,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId,
+        enterpriseName: "测试组织",
+        authMode: "required",
+        user: { id: userId, username: "jackson", displayName: "Jackson Zhang" },
+      }),
+      readAuthToken: vi.fn(async () => "ent-session-wake-poll"),
+    });
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "enterprise_hub" as const,
+        space: {
+          spaceKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+        },
+      })),
+      getAuthSession: vi.fn(async () => {
+        // Yield across a macrotask tick so any premature effect cleanup would flip `cancelled = true`
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return {
+          user: {
+            id: userId,
+            username: "jackson",
+            displayName: "Jackson Zhang",
+            role: "member",
+          },
+        };
+      }),
+      getEnterpriseInstanceProvisionStatus: vi.fn(async () =>
+        ready
+          ? {
+              state: "READY",
+              bound: true,
+              canAutoProvision: false,
+              task: null,
+            }
+          : {
+              state: "PROVISIONING",
+              bound: false,
+              canAutoProvision: true,
+              task: {
+                taskId: "task-wake-poll",
+                taskType: "INSTANCE_WAKE",
+                status: "RUNNING",
+                title: "恢复工作实例 · Jackson Zhang",
+                targetLabel: "Jackson Zhang",
+                stage: "WAKING",
+                progressPercent: 15,
+                progressSummary: "正在启动和恢复实例…",
+                logs: [],
+              },
+            },
+      ),
+      getClientBootstrap: vi.fn(async () => ({
+        cursor: "1",
+        workspace: { userId, username: "jackson", locationEnabled: false },
+        bots: [],
+        channels: [],
+        latestMessages: [],
+        activeRuns: [],
+        channelRounds: [],
+        subagents: [],
+        runtime: {},
+        capabilities: { instance: [], modelSettingsHidden: true },
+        spaceContext: {
+          spaceType: "enterprise" as const,
+          serverKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+          instanceId: "inst-wake-ready-1",
+          policyState: "active" as const,
+        },
+      })),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
+      getSettingsWorkspace: vi.fn(async () => null),
+      signOut: vi.fn(async () => {}),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    const gate = await screen.findByTestId("enterprise-instance-provisioning-gate");
+    expect(gate).toHaveTextContent("正在启动和恢复实例");
+
+    // Flip Hub status to READY WITHOUT clicking "刷新进度": the 1.5s auto-poller MUST transition cleanly
+    ready = true;
+    await screen.findByTestId("onboarding-flow", {}, { timeout: 6000 });
+    expect(screen.getByText("创建第一个机器人")).toBeInTheDocument();
   });
 });

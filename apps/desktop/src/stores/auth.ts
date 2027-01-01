@@ -1492,8 +1492,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         const status = await liveApi.getEnterpriseInstanceProvisionStatus(autoStart);
         if (gen !== authGenRef.current) return;
         if (!status || status.state === "READY" || status.bound) {
-          provisionContextRef.current = null;
-          setProvisionStatus(null);
           const verifiedUser = await verifySession(ctx.serverUrl, ctx.token, ctx.config.space.spaceKind);
           if (gen !== authGenRef.current) return;
           await activateAuthenticatedSession({
@@ -1504,6 +1502,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             user: verifiedUser,
             persistToken: false,
           });
+          provisionContextRef.current = null;
+          setProvisionStatus(null);
           return;
         }
         if (status.state === "PROVISIONING" || status.state === "FAILED") {
@@ -1531,7 +1531,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     [activateAuthenticatedSession, makeLiveApi, retryRestore, verifySession],
   );
 
-  // Auto-poll Hub live provisioning status every 1.5s while instance is being created
+  // Auto-poll Hub live provisioning status every 1.5s while instance is being created or woken
   useEffect(() => {
     if (phase !== "enterprise_instance_provisioning") return;
     if (provisionStatus?.state !== "PROVISIONING") return;
@@ -1539,20 +1539,24 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     if (!ctx) return;
 
     let cancelled = false;
+    let inFlight = false;
     const timer = window.setInterval(() => {
-      if (cancelled) return;
+      if (cancelled || inFlight) return;
       const liveApi = makeLiveApi(ctx.serverUrl, () => {}, ctx.token);
       if (!liveApi.getEnterpriseInstanceProvisionStatus) return;
+      inFlight = true;
+      const gen = authGenRef.current;
       void liveApi
         .getEnterpriseInstanceProvisionStatus(false)
         .then(async (status) => {
-          if (cancelled) return;
+          if (cancelled || gen !== authGenRef.current) return;
           if (!status || status.state === "READY" || status.bound) {
-            provisionContextRef.current = null;
-            setProvisionStatus(null);
+            // Keep `provisionStatus` intact until session verification and activation complete;
+            // clearing it early changes `provisionStatus?.state`, triggering effect cleanup
+            // (`cancelled = true`) and permanently stranding the user on the provisioning screen.
             try {
               const verifiedUser = await verifySession(ctx.serverUrl, ctx.token, ctx.config.space.spaceKind);
-              if (cancelled) return;
+              if (cancelled || gen !== authGenRef.current) return;
               await activateAuthenticatedSession({
                 mode: "live",
                 serverUrl: ctx.serverUrl,
@@ -1561,8 +1565,10 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
                 user: verifiedUser,
                 persistToken: false,
               });
+              provisionContextRef.current = null;
+              setProvisionStatus(null);
             } catch {
-              // Next tick or manual refresh can retry verification
+              // Next tick or manual refresh can retry verification without losing context
             }
             return;
           }
@@ -1577,7 +1583,10 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           setErrorCode("employee_instance_unassigned");
           setPhase("enterprise_instance_unassigned");
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
     }, 1500);
 
     return () => {
