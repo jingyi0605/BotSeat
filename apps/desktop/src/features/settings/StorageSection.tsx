@@ -4,11 +4,13 @@ import {
   Database,
   FileArchive,
   HardDrive,
+  Laptop,
   RefreshCw,
   ScrollText,
+  Server,
   Trash2,
 } from "lucide-react";
-import { Banner, Button, Modal, Select, Spinner, Switch } from "../../components/ui";
+import { Badge, Banner, Button, Modal, Select, Spinner, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
@@ -36,7 +38,17 @@ type ActiveModal =
   | { kind: "attachments-orphans" }
   | { kind: "attachments-chat" }
   | { kind: "logs" }
-  | { kind: "client-cache" };
+  | { kind: "client-cache" }
+  | { kind: "local-attachment-cache" }
+  | { kind: "local-logs" };
+
+function isEnterpriseLocalModal(kind: ActiveModal["kind"]): boolean {
+  return (
+    kind === "client-cache" ||
+    kind === "local-attachment-cache" ||
+    kind === "local-logs"
+  );
+}
 
 interface CategorySegment {
   id:
@@ -45,7 +57,9 @@ interface CategorySegment {
     | "logs"
     | "database_other"
     | "models_and_plugins"
-    | "runtime_and_cache";
+    | "runtime_and_cache"
+    | "server_storage"
+    | "local_client";
   labelKey: AppMessageKey;
   bytes: number;
   colorClass: string;
@@ -205,9 +219,52 @@ export function StorageSection({
     ];
   }, [serverSummary, desktopSummary]);
 
+  const serverTotalBytes = useMemo(() => {
+    return (
+      getCategoryBytes(serverSummary, "bot_data") +
+      getCategoryBytes(serverSummary, "attachments") +
+      getCategoryBytes(serverSummary, "logs") +
+      getCategoryBytes(serverSummary, "database_other") +
+      getCategoryBytes(serverSummary, "models_and_plugins") +
+      getCategoryBytes(serverSummary, "sandbox_workspace")
+    );
+  }, [serverSummary]);
+
+  const localClientBytes = useMemo(() => {
+    if (!isDesktop || !desktopSummary) return 0;
+    return (
+      desktopSummary.attachmentPreviewCache.bytes +
+      desktopSummary.clientLogs.bytes +
+      desktopSummary.faviconCache.bytes +
+      desktopSummary.otherClientCache.bytes +
+      desktopSummary.draftAndStaging.bytes
+    );
+  }, [isDesktop, desktopSummary]);
+
+  const overviewSegments = useMemo<CategorySegment[]>(() => {
+    if (!isEnterprise) return segments;
+    const list: CategorySegment[] = [
+      {
+        id: "server_storage",
+        labelKey: "storageEnterpriseCatServer",
+        bytes: serverTotalBytes,
+        colorClass: "bg-[var(--status-enterprise-dot)]",
+      },
+    ];
+    if (isDesktop) {
+      list.push({
+        id: "local_client",
+        labelKey: "storageEnterpriseCatLocal",
+        bytes: localClientBytes,
+        colorClass: "bg-[var(--status-info-dot)]",
+      });
+    }
+    return list;
+  }, [isEnterprise, segments, serverTotalBytes, isDesktop, localClientBytes]);
+
   const grandTotalBytes = useMemo(
-    () => segments.reduce((sum, seg) => sum + seg.bytes, 0),
-    [segments],
+    () => overviewSegments.reduce((sum, seg) => sum + seg.bytes, 0),
+    [overviewSegments],
   );
 
   const bots = serverSummary?.bots ?? [];
@@ -225,6 +282,7 @@ export function StorageSection({
   );
 
   const openModal = (next: ActiveModal) => {
+    if (isEnterprise && !isEnterpriseLocalModal(next.kind)) return;
     setActionError(null);
     setIncludeMemories(false);
     setChatRangeDays("all");
@@ -234,6 +292,7 @@ export function StorageSection({
 
   const handleConfirm = async () => {
     if (!modal || busy) return;
+    if (isEnterprise && !isEnterpriseLocalModal(modal.kind)) return;
     setBusy(true);
     setActionError(null);
     setFeedback(null);
@@ -356,6 +415,39 @@ export function StorageSection({
             bytes: formatBytes(deskRes?.freedBytes ?? 0),
           }),
         );
+      } else if (modal.kind === "local-attachment-cache") {
+        if (!isDesktop || !bridge.cleanupDesktopStorage) {
+          throw new Error("Desktop storage cleanup unavailable");
+        }
+        const deskRes = await bridge.cleanupDesktopStorage({
+          scope: "attachment_cache",
+          includeLocalStack: false,
+        });
+        anySucceeded = true;
+        setFeedback(
+          tv("storageLocalPreviewCleanupSuccess", {
+            files: deskRes?.deletedFiles ?? 0,
+            bytes: formatBytes(deskRes?.freedBytes ?? 0),
+          }),
+        );
+      } else if (modal.kind === "local-logs") {
+        if (!isDesktop || !bridge.cleanupDesktopStorage) {
+          throw new Error("Desktop storage cleanup unavailable");
+        }
+        const retainDays = logRetainDays === "all" ? 0 : Number(logRetainDays);
+        const deskRes = await bridge.cleanupDesktopStorage({
+          scope: "logs",
+          retainDays,
+          includeLocalStack: false,
+        });
+        anySucceeded = true;
+        const localFiles = (deskRes?.deletedFiles ?? 0) + (deskRes?.truncatedFiles ?? 0);
+        setFeedback(
+          tv("storageLocalLogsCleanupSuccess", {
+            files: localFiles,
+            bytes: formatBytes(deskRes?.freedBytes ?? 0),
+          }),
+        );
       }
 
       if (errors.length > 0) {
@@ -413,7 +505,7 @@ export function StorageSection({
 
   return (
     <div data-testid="settings-storage-panel" className="space-y-6">
-      <SettingsIntro>{t("storageIntro")}</SettingsIntro>
+      <SettingsIntro>{isEnterprise ? t("storageEnterpriseIntro") : t("storageIntro")}</SettingsIntro>
 
       {loadError ? <Banner tone="warning">{loadError}</Banner> : null}
       {feedback ? (
@@ -430,7 +522,7 @@ export function StorageSection({
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-secondary)]">
                 <HardDrive className="size-3.5 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-                <span>{t("storageTotalUsage")}</span>
+                <span>{isEnterprise ? t("storageEnterpriseTotalUsage") : t("storageTotalUsage")}</span>
               </div>
               <div
                 data-testid="storage-grand-total"
@@ -439,7 +531,13 @@ export function StorageSection({
                 {formatBytes(grandTotalBytes)}
               </div>
               <div className="text-[12px] leading-[17px] text-[var(--text-secondary)]">
-                {isDesktop ? t("storageTotalSubtitle") : t("storageTotalSubtitleWeb")}
+                {isEnterprise
+                  ? isDesktop
+                    ? t("storageEnterpriseTotalSubtitle")
+                    : t("storageEnterpriseTotalSubtitleWeb")
+                  : isDesktop
+                    ? t("storageTotalSubtitle")
+                    : t("storageTotalSubtitleWeb")}
               </div>
             </div>
             <Button
@@ -462,10 +560,10 @@ export function StorageSection({
             data-testid="storage-usage-bar"
             className="flex h-3 w-full overflow-hidden rounded-full bg-[var(--surface-sunken)]"
             role="img"
-            aria-label={t("storageTotalUsage")}
+            aria-label={isEnterprise ? t("storageEnterpriseTotalUsage") : t("storageTotalUsage")}
           >
             {grandTotalBytes > 0 ? (
-              segments.map((seg) => {
+              overviewSegments.map((seg) => {
                 if (seg.bytes <= 0) return null;
                 const pct = Math.max(1.5, (seg.bytes / grandTotalBytes) * 100);
                 return (
@@ -487,7 +585,7 @@ export function StorageSection({
 
           {/* Legend grid */}
           <div className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
-            {segments.map((seg) => {
+            {overviewSegments.map((seg) => {
               const pct =
                 grandTotalBytes > 0 ? Math.round((seg.bytes / grandTotalBytes) * 100) : 0;
               return (
@@ -513,345 +611,636 @@ export function StorageSection({
         </div>
       </SettingsGroup>
 
-      {/* Section 1: Bot Data */}
-      <div>
-        <SectionLabel
-          action={
-            <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
-              {formatBytes(botDataSegment?.bytes ?? 0)}
-            </span>
-          }
-        >
-          {t("storageSectionBots")}
-        </SectionLabel>
-        <SettingsGroup testId="storage-bots-group">
-          <SettingsRow
-            title={
+      {isEnterprise ? (
+        <>
+          {/* Enterprise Group 1: Local Client Storage (cleanable by employee) */}
+          <div data-testid="storage-enterprise-local-section">
+            <SectionLabel
+              action={
+                <span
+                  data-testid="storage-enterprise-local-total"
+                  className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]"
+                >
+                  {formatBytes(localClientBytes)}
+                </span>
+              }
+            >
               <span className="inline-flex items-center gap-1.5">
-                <Bot className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                <span>{t("storageCatBotData")}</span>
+                <Laptop className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                <span>{t("storageEnterpriseSectionLocal")}</span>
               </span>
-            }
-            description={tv("storageBotsSummaryDesc", {
-              messages: totalBotMessages,
-              runs: totalBotRuns,
-              memories: totalBotMemories,
-            })}
-            control={
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={!api?.cleanupStorageBots || bots.length === 0 || busy}
-                onClick={() => openModal({ kind: "bots-all" })}
-                data-testid="storage-clean-all-bots-btn"
-              >
-                <Trash2 className="size-3.5" strokeWidth={1.75} />
-                <span>{t("storageBotsCleanAll")}</span>
-              </Button>
-            }
-          />
-          {bots.length === 0 ? (
-            <div className="px-4 py-3 text-[12px] text-[var(--text-tertiary)]">
-              {t("storageBotsEmpty")}
-            </div>
-          ) : (
-            <>
-              {(showAllBots ? bots : bots.slice(0, 5)).map((bot) => (
-                <SettingsRow
-                  key={bot.botId}
-                  title={bot.name}
-                  description={tv("storageBotRowMeta", {
-                    messages: bot.messageCount,
-                    runs: bot.runCount,
-                    memories: bot.memoryCount,
-                    attachments: formatBytes(bot.attachmentBytes),
-                  })}
-                  control={
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-[12px] tabular-nums text-[var(--text-secondary)]">
-                        {formatBytes(bot.estimatedBytes)}
-                      </span>
+            </SectionLabel>
+            <SettingsGroup testId="storage-enterprise-local-group">
+              {isDesktop ? (
+                <>
+                  <SettingsRow
+                    title={t("storageAttachmentsLocalPreview")}
+                    description={tv("storageAttachmentsLocalPreviewDesc", {
+                      count: desktopSummary?.attachmentPreviewCache.fileCount ?? 0,
+                    })}
+                    control={
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                          {formatBytes(desktopSummary?.attachmentPreviewCache.bytes ?? 0)}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!bridge.cleanupDesktopStorage || busy}
+                          onClick={() => openModal({ kind: "local-attachment-cache" })}
+                          data-testid="storage-clean-local-preview-cache-btn"
+                        >
+                          {t("storageLocalPreviewCleanBtn")}
+                        </Button>
+                      </div>
+                    }
+                  />
+                  <SettingsRow
+                    title={t("storageLocalLogsTitle")}
+                    description={tv("storageLogsClientOnlyFilesDesc", {
+                      count: desktopSummary?.clientLogs.fileCount ?? 0,
+                    })}
+                    control={
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                          {formatBytes(desktopSummary?.clientLogs.bytes ?? 0)}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!bridge.cleanupDesktopStorage || busy}
+                          onClick={() => openModal({ kind: "local-logs" })}
+                          data-testid="storage-clean-local-logs-btn"
+                        >
+                          {t("storageLocalLogsCleanBtn")}
+                        </Button>
+                      </div>
+                    }
+                  />
+                  <SettingsRow
+                    title={t("storageCompClientCache")}
+                    description={tv("storageCompClientCacheDesc", {
+                      cache: formatBytes(desktopGeneralCacheBytes),
+                      drafts: formatBytes(desktopSummary?.draftAndStaging.bytes ?? 0),
+                    })}
+                    control={
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                          {formatBytes(
+                            desktopGeneralCacheBytes +
+                              (desktopSummary?.draftAndStaging.bytes ?? 0),
+                          )}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!bridge.cleanupDesktopStorage || busy}
+                          onClick={() => openModal({ kind: "client-cache" })}
+                          data-testid="storage-clean-client-cache-btn"
+                        >
+                          {t("storageCompCleanClientCache")}
+                        </Button>
+                      </div>
+                    }
+                  />
+                </>
+              ) : (
+                <div className="px-4 py-3 text-[12px] text-[var(--text-secondary)]">
+                  {t("storageEnterpriseLocalWebNote")}
+                </div>
+              )}
+            </SettingsGroup>
+          </div>
+
+          {/* Enterprise Group 2: Server Storage (strictly read-only) */}
+          <div data-testid="storage-enterprise-server-section" className="space-y-4">
+            <SectionLabel
+              action={
+                <span className="inline-flex items-center gap-2">
+                  <Badge tone="neutral" size="sm">
+                    {t("storageEnterpriseReadOnlyBadge")}
+                  </Badge>
+                  <span
+                    data-testid="storage-enterprise-server-total"
+                    className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]"
+                  >
+                    {formatBytes(serverTotalBytes)}
+                  </span>
+                </span>
+              }
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Server className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                <span>{t("storageEnterpriseSectionServer")}</span>
+              </span>
+            </SectionLabel>
+
+            {/* Server Bots (read-only) */}
+            <SettingsGroup testId="storage-bots-group">
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <Bot className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageCatBotData")}</span>
+                  </span>
+                }
+                description={tv("storageBotsSummaryDesc", {
+                  messages: totalBotMessages,
+                  runs: totalBotRuns,
+                  memories: totalBotMemories,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(getCategoryBytes(serverSummary, "bot_data"))}
+                  </span>
+                }
+              />
+              {bots.length === 0 ? (
+                <div className="px-4 py-3 text-[12px] text-[var(--text-tertiary)]">
+                  {t("storageBotsEmpty")}
+                </div>
+              ) : (
+                <>
+                  {(showAllBots ? bots : bots.slice(0, 5)).map((bot) => (
+                    <SettingsRow
+                      key={bot.botId}
+                      title={bot.name}
+                      description={tv("storageBotRowMeta", {
+                        messages: bot.messageCount,
+                        runs: bot.runCount,
+                        memories: bot.memoryCount,
+                        attachments: formatBytes(bot.attachmentBytes),
+                      })}
+                      control={
+                        <span className="text-[12px] tabular-nums text-[var(--text-secondary)]">
+                          {formatBytes(bot.estimatedBytes)}
+                        </span>
+                      }
+                    />
+                  ))}
+                  {bots.length > 5 ? (
+                    <div className="flex justify-center border-t border-[var(--border-hairline)] px-4 py-2">
                       <Button
-                        variant="secondary"
+                        variant="ghost"
                         size="sm"
-                        disabled={!api?.cleanupStorageBots || busy}
-                        onClick={() => openModal({ kind: "bot-one", bot })}
-                        data-testid={`storage-clean-bot-${bot.botId}`}
+                        onClick={() => setShowAllBots((v) => !v)}
+                        data-testid="storage-bots-toggle-more"
                       >
-                        {t("storageBotsCleanOne")}
+                        {showAllBots
+                          ? t("storageBotsShowLess")
+                          : tv("storageBotsShowMore", { count: bots.length - 5 })}
                       </Button>
                     </div>
+                  ) : null}
+                </>
+              )}
+            </SettingsGroup>
+
+            {/* Server Attachments, Logs & Components (read-only) */}
+            <SettingsGroup testId="storage-enterprise-server-group">
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <FileArchive className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageAttachmentsServerAssets")}</span>
+                  </span>
+                }
+                description={tv("storageAttachmentsServerAssetsDesc", {
+                  referenced: formatBytes(refAssets.bytes),
+                  orphan: formatBytes(orphanAssets.bytes),
+                  temp: formatBytes(tempUploads.bytes),
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(refAssets.bytes + orphanAssets.bytes + tempUploads.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageAttachmentsPluginMedia")}
+                description={tv("storageAttachmentsPluginMediaDesc", {
+                  count: pluginMedia.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(pluginMedia.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <ScrollText className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageLogsServerDb")}</span>
+                  </span>
+                }
+                description={tv("storageLogsServerDbDesc", {
+                  events: serverSummary?.logsSummary.eventCount ?? 0,
+                  jobs: serverSummary?.logsSummary.finishedJobCount ?? 0,
+                  plugins: serverSummary?.logsSummary.pluginLogCount ?? 0,
+                  routines: serverSummary?.logsSummary.routineExecutionCount ?? 0,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(serverSummary?.logsSummary.totalBytes ?? 0)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <Database className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageCompDatabaseOther")}</span>
+                  </span>
+                }
+                description={tv("storageCompDatabaseOtherDesc", {
+                  count: outcomeLibrary.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(getCategoryBytes(serverSummary, "database_other"))}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompVoiceModels")}
+                description={tv("storageCompVoiceModelsDesc", {
+                  count: voiceModels.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(voiceModels.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompPluginState")}
+                description={tv("storageCompPluginStateDesc", {
+                  count: pluginState.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(pluginState.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompOsSandbox")}
+                description={tv("storageCompOsSandboxDesc", {
+                  count: osSandbox.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(osSandbox.bytes)}
+                  </span>
+                }
+              />
+            </SettingsGroup>
+          </div>
+        </>
+      ) : (
+        <>
+          {/* Section 1: Bot Data */}
+          <div>
+            <SectionLabel
+              action={
+                <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
+                  {formatBytes(botDataSegment?.bytes ?? 0)}
+                </span>
+              }
+            >
+              {t("storageSectionBots")}
+            </SectionLabel>
+            <SettingsGroup testId="storage-bots-group">
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <Bot className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageCatBotData")}</span>
+                  </span>
+                }
+                description={tv("storageBotsSummaryDesc", {
+                  messages: totalBotMessages,
+                  runs: totalBotRuns,
+                  memories: totalBotMemories,
+                })}
+                control={
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={!api?.cleanupStorageBots || bots.length === 0 || busy}
+                    onClick={() => openModal({ kind: "bots-all" })}
+                    data-testid="storage-clean-all-bots-btn"
+                  >
+                    <Trash2 className="size-3.5" strokeWidth={1.75} />
+                    <span>{t("storageBotsCleanAll")}</span>
+                  </Button>
+                }
+              />
+              {bots.length === 0 ? (
+                <div className="px-4 py-3 text-[12px] text-[var(--text-tertiary)]">
+                  {t("storageBotsEmpty")}
+                </div>
+              ) : (
+                <>
+                  {(showAllBots ? bots : bots.slice(0, 5)).map((bot) => (
+                    <SettingsRow
+                      key={bot.botId}
+                      title={bot.name}
+                      description={tv("storageBotRowMeta", {
+                        messages: bot.messageCount,
+                        runs: bot.runCount,
+                        memories: bot.memoryCount,
+                        attachments: formatBytes(bot.attachmentBytes),
+                      })}
+                      control={
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-[12px] tabular-nums text-[var(--text-secondary)]">
+                            {formatBytes(bot.estimatedBytes)}
+                          </span>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={!api?.cleanupStorageBots || busy}
+                            onClick={() => openModal({ kind: "bot-one", bot })}
+                            data-testid={`storage-clean-bot-${bot.botId}`}
+                          >
+                            {t("storageBotsCleanOne")}
+                          </Button>
+                        </div>
+                      }
+                    />
+                  ))}
+                  {bots.length > 5 ? (
+                    <div className="flex justify-center border-t border-[var(--border-hairline)] px-4 py-2">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setShowAllBots((v) => !v)}
+                        data-testid="storage-bots-toggle-more"
+                      >
+                        {showAllBots
+                          ? t("storageBotsShowLess")
+                          : tv("storageBotsShowMore", { count: bots.length - 5 })}
+                      </Button>
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </SettingsGroup>
+          </div>
+
+          {/* Section 2: Attachments & Media */}
+          <div>
+            <SectionLabel
+              action={
+                <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
+                  {formatBytes(attachmentsSegment?.bytes ?? 0)}
+                </span>
+              }
+            >
+              {t("storageSectionAttachments")}
+            </SectionLabel>
+            <SettingsGroup testId="storage-attachments-group">
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <FileArchive className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageAttachmentsServerAssets")}</span>
+                  </span>
+                }
+                description={tv("storageAttachmentsServerAssetsDesc", {
+                  referenced: formatBytes(refAssets.bytes),
+                  orphan: formatBytes(orphanAssets.bytes),
+                  temp: formatBytes(tempUploads.bytes),
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(refAssets.bytes + orphanAssets.bytes + tempUploads.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageAttachmentsPluginMedia")}
+                description={tv("storageAttachmentsPluginMediaDesc", {
+                  count: pluginMedia.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(pluginMedia.bytes)}
+                  </span>
+                }
+              />
+              {isDesktop ? (
+                <SettingsRow
+                  title={t("storageAttachmentsLocalPreview")}
+                  description={tv("storageAttachmentsLocalPreviewDesc", {
+                    count: desktopSummary?.attachmentPreviewCache.fileCount ?? 0,
+                  })}
+                  control={
+                    <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                      {formatBytes(desktopSummary?.attachmentPreviewCache.bytes ?? 0)}
+                    </span>
                   }
                 />
-              ))}
-              {bots.length > 5 ? (
-                <div className="flex justify-center border-t border-[var(--border-hairline)] px-4 py-2">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setShowAllBots((v) => !v)}
-                    data-testid="storage-bots-toggle-more"
-                  >
-                    {showAllBots
-                      ? t("storageBotsShowLess")
-                      : tv("storageBotsShowMore", { count: bots.length - 5 })}
-                  </Button>
-                </div>
               ) : null}
-            </>
-          )}
-        </SettingsGroup>
-      </div>
+              <SettingsRow
+                title={t("storageSectionAttachments")}
+                control={
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={(!api?.cleanupStorageAttachments && !isDesktop) || busy}
+                      onClick={() => openModal({ kind: "attachments-orphans" })}
+                      data-testid="storage-clean-orphan-attachments-btn"
+                    >
+                      {t("storageAttachmentsCleanOrphans")}
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={!api?.cleanupStorageAttachments || busy}
+                      onClick={() => openModal({ kind: "attachments-chat" })}
+                      data-testid="storage-clean-chat-attachments-btn"
+                    >
+                      <Trash2 className="size-3.5" strokeWidth={1.75} />
+                      <span>{t("storageAttachmentsCleanChat")}</span>
+                    </Button>
+                  </div>
+                }
+              />
+            </SettingsGroup>
+          </div>
 
-      {/* Section 2: Attachments & Media */}
-      <div>
-        <SectionLabel
-          action={
-            <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
-              {formatBytes(attachmentsSegment?.bytes ?? 0)}
-            </span>
-          }
-        >
-          {t("storageSectionAttachments")}
-        </SectionLabel>
-        <SettingsGroup testId="storage-attachments-group">
-          <SettingsRow
-            title={
-              <span className="inline-flex items-center gap-1.5">
-                <FileArchive className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                <span>{t("storageAttachmentsServerAssets")}</span>
-              </span>
-            }
-            description={tv("storageAttachmentsServerAssetsDesc", {
-              referenced: formatBytes(refAssets.bytes),
-              orphan: formatBytes(orphanAssets.bytes),
-              temp: formatBytes(tempUploads.bytes),
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(refAssets.bytes + orphanAssets.bytes + tempUploads.bytes)}
-              </span>
-            }
-          />
-          <SettingsRow
-            title={t("storageAttachmentsPluginMedia")}
-            description={tv("storageAttachmentsPluginMediaDesc", {
-              count: pluginMedia.itemCount,
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(pluginMedia.bytes)}
-              </span>
-            }
-          />
-          {isDesktop ? (
-            <SettingsRow
-              title={t("storageAttachmentsLocalPreview")}
-              description={tv("storageAttachmentsLocalPreviewDesc", {
-                count: desktopSummary?.attachmentPreviewCache.fileCount ?? 0,
-              })}
-              control={
-                <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                  {formatBytes(desktopSummary?.attachmentPreviewCache.bytes ?? 0)}
+          {/* Section 3: Logs & Run Records */}
+          <div>
+            <SectionLabel
+              action={
+                <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
+                  {formatBytes(logsSegment?.bytes ?? 0)}
                 </span>
               }
-            />
-          ) : null}
-          <SettingsRow
-            title={t("storageSectionAttachments")}
-            control={
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={(!api?.cleanupStorageAttachments && !isDesktop) || busy}
-                  onClick={() => openModal({ kind: "attachments-orphans" })}
-                  data-testid="storage-clean-orphan-attachments-btn"
-                >
-                  {t("storageAttachmentsCleanOrphans")}
-                </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  disabled={!api?.cleanupStorageAttachments || busy}
-                  onClick={() => openModal({ kind: "attachments-chat" })}
-                  data-testid="storage-clean-chat-attachments-btn"
-                >
-                  <Trash2 className="size-3.5" strokeWidth={1.75} />
-                  <span>{t("storageAttachmentsCleanChat")}</span>
-                </Button>
-              </div>
-            }
-          />
-        </SettingsGroup>
-      </div>
+            >
+              {t("storageSectionLogs")}
+            </SectionLabel>
+            <SettingsGroup testId="storage-logs-group">
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <ScrollText className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageLogsServerDb")}</span>
+                  </span>
+                }
+                description={tv("storageLogsServerDbDesc", {
+                  events: serverSummary?.logsSummary.eventCount ?? 0,
+                  jobs: serverSummary?.logsSummary.finishedJobCount ?? 0,
+                  plugins: serverSummary?.logsSummary.pluginLogCount ?? 0,
+                  routines: serverSummary?.logsSummary.routineExecutionCount ?? 0,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(serverSummary?.logsSummary.totalBytes ?? 0)}
+                  </span>
+                }
+              />
+              {isDesktop ? (
+                <SettingsRow
+                  title={t("storageLogsLocalFiles")}
+                  description={
+                    includeLocalStack
+                      ? tv("storageLogsLocalFilesDesc", { count: localLogsCount })
+                      : tv("storageLogsClientOnlyFilesDesc", { count: localLogsCount })
+                  }
+                  control={
+                    <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                      {formatBytes(localLogsBytes)}
+                    </span>
+                  }
+                />
+              ) : null}
+              <SettingsRow
+                title={t("storageSectionLogs")}
+                control={
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={(!api?.cleanupStorageLogs && !isDesktop) || busy}
+                    onClick={() => openModal({ kind: "logs" })}
+                    data-testid="storage-clean-logs-btn"
+                  >
+                    <Trash2 className="size-3.5" strokeWidth={1.75} />
+                    <span>{t("storageLogsCleanButton")}</span>
+                  </Button>
+                }
+              />
+            </SettingsGroup>
+          </div>
 
-      {/* Section 3: Logs & Run Records */}
-      <div>
-        <SectionLabel
-          action={
-            <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
-              {formatBytes(logsSegment?.bytes ?? 0)}
-            </span>
-          }
-        >
-          {t("storageSectionLogs")}
-        </SectionLabel>
-        <SettingsGroup testId="storage-logs-group">
-          <SettingsRow
-            title={
-              <span className="inline-flex items-center gap-1.5">
-                <ScrollText className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                <span>{t("storageLogsServerDb")}</span>
-              </span>
-            }
-            description={tv("storageLogsServerDbDesc", {
-              events: serverSummary?.logsSummary.eventCount ?? 0,
-              jobs: serverSummary?.logsSummary.finishedJobCount ?? 0,
-              plugins: serverSummary?.logsSummary.pluginLogCount ?? 0,
-              routines: serverSummary?.logsSummary.routineExecutionCount ?? 0,
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(serverSummary?.logsSummary.totalBytes ?? 0)}
-              </span>
-            }
-          />
-          {isDesktop ? (
-            <SettingsRow
-              title={t("storageLogsLocalFiles")}
-              description={
-                includeLocalStack
-                  ? tv("storageLogsLocalFilesDesc", { count: localLogsCount })
-                  : tv("storageLogsClientOnlyFilesDesc", { count: localLogsCount })
-              }
-              control={
-                <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                  {formatBytes(localLogsBytes)}
-                </span>
-              }
-            />
-          ) : null}
-          <SettingsRow
-            title={t("storageSectionLogs")}
-            control={
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={(!api?.cleanupStorageLogs && !isDesktop) || busy}
-                onClick={() => openModal({ kind: "logs" })}
-                data-testid="storage-clean-logs-btn"
-              >
-                <Trash2 className="size-3.5" strokeWidth={1.75} />
-                <span>{t("storageLogsCleanButton")}</span>
-              </Button>
-            }
-          />
-        </SettingsGroup>
-      </div>
-
-      {/* Section 4: Other Suite Components */}
-      <div>
-        <SectionLabel>{t("storageSectionComponents")}</SectionLabel>
-        <SettingsGroup testId="storage-components-group">
-          <SettingsRow
-            title={
-              <span className="inline-flex items-center gap-1.5">
-                <Database className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                <span>{t("storageCompDatabaseOther")}</span>
-              </span>
-            }
-            description={tv("storageCompDatabaseOtherDesc", {
-              count: outcomeLibrary.itemCount,
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(getCategoryBytes(serverSummary, "database_other"))}
-              </span>
-            }
-          />
-          <SettingsRow
-            title={t("storageCompVoiceModels")}
-            description={tv("storageCompVoiceModelsDesc", {
-              count: voiceModels.itemCount,
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(voiceModels.bytes)}
-              </span>
-            }
-          />
-          <SettingsRow
-            title={t("storageCompPluginState")}
-            description={tv("storageCompPluginStateDesc", {
-              count: pluginState.itemCount,
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(pluginState.bytes)}
-              </span>
-            }
-          />
-          <SettingsRow
-            title={t("storageCompOsSandbox")}
-            description={tv("storageCompOsSandboxDesc", {
-              count: osSandbox.itemCount,
-            })}
-            control={
-              <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                {formatBytes(osSandbox.bytes)}
-              </span>
-            }
-          />
-          {isDesktop && (desktopSummary?.localInstalled || localRuntimeBytes > 0) ? (
-            <SettingsRow
-              title={t("storageCompLocalRuntime")}
-              description={tv("storageCompLocalRuntimeDesc", {
-                count: localRuntimeCount,
-              })}
-              control={
-                <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                  {formatBytes(localRuntimeBytes)}
-                </span>
-              }
-            />
-          ) : null}
-          {isDesktop &&
-          (desktopSummary?.localInstalled || (desktopSummary?.localBackups.bytes ?? 0) > 0) ? (
-            <SettingsRow
-              title={t("storageCompLocalBackups")}
-              description={tv("storageCompLocalBackupsDesc", {
-                count: desktopSummary?.localBackups.fileCount ?? 0,
-              })}
-              control={
-                <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                  {formatBytes(desktopSummary?.localBackups.bytes ?? 0)}
-                </span>
-              }
-            />
-          ) : null}
-          {isDesktop ? (
-            <SettingsRow
-              title={t("storageCompClientCache")}
-              description={tv("storageCompClientCacheDesc", {
-                cache: formatBytes(desktopGeneralCacheBytes),
-                drafts: formatBytes(desktopSummary?.draftAndStaging.bytes ?? 0),
-              })}
-              control={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!bridge.cleanupDesktopStorage || busy}
-                  onClick={() => openModal({ kind: "client-cache" })}
-                  data-testid="storage-clean-client-cache-btn"
-                >
-                  {t("storageCompCleanClientCache")}
-                </Button>
-              }
-            />
-          ) : null}
-        </SettingsGroup>
-      </div>
+          {/* Section 4: Other Suite Components */}
+          <div>
+            <SectionLabel>{t("storageSectionComponents")}</SectionLabel>
+            <SettingsGroup testId="storage-components-group">
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <Database className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>{t("storageCompDatabaseOther")}</span>
+                  </span>
+                }
+                description={tv("storageCompDatabaseOtherDesc", {
+                  count: outcomeLibrary.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(getCategoryBytes(serverSummary, "database_other"))}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompVoiceModels")}
+                description={tv("storageCompVoiceModelsDesc", {
+                  count: voiceModels.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(voiceModels.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompPluginState")}
+                description={tv("storageCompPluginStateDesc", {
+                  count: pluginState.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(pluginState.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompOsSandbox")}
+                description={tv("storageCompOsSandboxDesc", {
+                  count: osSandbox.itemCount,
+                })}
+                control={
+                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(osSandbox.bytes)}
+                  </span>
+                }
+              />
+              {isDesktop && (desktopSummary?.localInstalled || localRuntimeBytes > 0) ? (
+                <SettingsRow
+                  title={t("storageCompLocalRuntime")}
+                  description={tv("storageCompLocalRuntimeDesc", {
+                    count: localRuntimeCount,
+                  })}
+                  control={
+                    <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                      {formatBytes(localRuntimeBytes)}
+                    </span>
+                  }
+                />
+              ) : null}
+              {isDesktop &&
+              (desktopSummary?.localInstalled || (desktopSummary?.localBackups.bytes ?? 0) > 0) ? (
+                <SettingsRow
+                  title={t("storageCompLocalBackups")}
+                  description={tv("storageCompLocalBackupsDesc", {
+                    count: desktopSummary?.localBackups.fileCount ?? 0,
+                  })}
+                  control={
+                    <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                      {formatBytes(desktopSummary?.localBackups.bytes ?? 0)}
+                    </span>
+                  }
+                />
+              ) : null}
+              {isDesktop ? (
+                <SettingsRow
+                  title={t("storageCompClientCache")}
+                  description={tv("storageCompClientCacheDesc", {
+                    cache: formatBytes(desktopGeneralCacheBytes),
+                    drafts: formatBytes(desktopSummary?.draftAndStaging.bytes ?? 0),
+                  })}
+                  control={
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!bridge.cleanupDesktopStorage || busy}
+                      onClick={() => openModal({ kind: "client-cache" })}
+                      data-testid="storage-clean-client-cache-btn"
+                    >
+                      {t("storageCompCleanClientCache")}
+                    </Button>
+                  }
+                />
+              ) : null}
+            </SettingsGroup>
+          </div>
+        </>
+      )}
 
       {/* Confirmation Modal */}
       <Modal
@@ -868,7 +1257,11 @@ export function StorageSection({
                 ? t("storageAttachmentsChatConfirmTitle")
                 : modal?.kind === "logs"
                   ? t("storageLogsConfirmTitle")
-                  : t("storageClientCacheConfirmTitle")
+                  : modal?.kind === "local-attachment-cache"
+                    ? t("storageLocalPreviewConfirmTitle")
+                    : modal?.kind === "local-logs"
+                      ? t("storageLocalLogsConfirmTitle")
+                      : t("storageClientCacheConfirmTitle")
         }
         description={
           modal?.kind === "bots-all"
@@ -881,7 +1274,11 @@ export function StorageSection({
                   ? t("storageAttachmentsChatConfirmDesc")
                   : modal?.kind === "logs"
                     ? t("storageLogsConfirmDesc")
-                    : t("storageClientCacheConfirmDesc")
+                    : modal?.kind === "local-attachment-cache"
+                      ? t("storageLocalPreviewConfirmDesc")
+                      : modal?.kind === "local-logs"
+                        ? t("storageLocalLogsConfirmDesc")
+                        : t("storageClientCacheConfirmDesc")
         }
         closeLabel={t("close")}
         footer={
@@ -946,7 +1343,7 @@ export function StorageSection({
             </div>
           ) : null}
 
-          {modal?.kind === "logs" ? (
+          {modal?.kind === "logs" || modal?.kind === "local-logs" ? (
             <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-3">
               <span className="text-[13px] font-medium text-[var(--text-primary)]">
                 {t("storageLogsRetainLabel")}
