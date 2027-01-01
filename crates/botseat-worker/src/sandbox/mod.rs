@@ -38,7 +38,7 @@ pub use concurrency::{
     mark_workspace_hydrated, normalize_lexical_path, resolve_task_scoped_path,
 };
 pub use daytona::{DaytonaConfig, DaytonaDriver};
-pub use docker::{DockerComputerConfig, DockerComputerDriver};
+pub use docker::{DockerComputerConfig, DockerComputerDriver, HubComputerWakeConfig};
 pub use e2b::{E2bConfig, E2bDriver};
 pub use home_store::{AgentHomeStore, HomeStoreBackend, LocalVolumeHomeBackend};
 pub use local_vm::{LocalVmConfig, LocalVmDriver};

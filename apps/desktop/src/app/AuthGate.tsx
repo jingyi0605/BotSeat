@@ -66,16 +66,22 @@ export function AuthGate(props: AuthGateProps) {
     const enterpriseName = probedConfig?.space.enterpriseName;
     const accountLabel = pendingUser?.displayName || pendingUser?.username;
     const task = provisionStatus?.task ?? null;
+    const isWaking =
+      task?.taskType === "INSTANCE_WAKE" ||
+      task?.kind === "INSTANCE_WAKE" ||
+      task?.stage?.toUpperCase() === "WAKING";
     const isFailed = provisionStatus?.state === "FAILED" || task?.status === "FAILED";
     const percent = Math.max(
       0,
       Math.min(100, isFailed ? 100 : (task?.progressPercent ?? 15)),
     );
-    const summaryText =
-      (isFailed ? provisionStatus?.errorMessage || task?.errorMessage : null) ||
-      task?.progressSummary ||
-      translate(props.locale, "enterpriseProvisioningDesc");
-    const stepLogs = (task?.logs ?? []).slice(-6);
+    const summaryText = isWaking
+      ? (isFailed ? provisionStatus?.errorMessage || task?.errorMessage : null) ||
+        translate(props.locale, "enterpriseWakeProgressFallback")
+      : (isFailed ? provisionStatus?.errorMessage || task?.errorMessage : null) ||
+        task?.progressSummary ||
+        translate(props.locale, "enterpriseProvisioningDesc");
+    const stepLogs = isWaking ? [] : (task?.logs ?? []).slice(-6);
 
     return (
       <main
@@ -83,7 +89,9 @@ export function AuthGate(props: AuthGateProps) {
         aria-live="polite"
         className="h-screen w-screen flex items-center justify-center p-6 bg-[var(--bg-window)] text-[var(--text-primary)]"
       >
-        <div className="w-full max-w-[520px] rounded-[var(--radius-lg)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-sm space-y-4">
+        <div
+          className={`w-full ${isWaking ? "max-w-[440px]" : "max-w-[520px]"} rounded-[var(--radius-lg)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-sm space-y-4`}
+        >
           <div className="flex items-center gap-2.5">
             {isFailed ? (
               <AlertTriangle
@@ -96,7 +104,13 @@ export function AuthGate(props: AuthGateProps) {
             <h1 className="text-h2 text-[var(--text-primary)]">
               {translate(
                 props.locale,
-                isFailed ? "enterpriseProvisioningFailedTitle" : "enterpriseProvisioningTitle",
+                isWaking
+                  ? isFailed
+                    ? "enterpriseWakeFailedTitle"
+                    : "enterpriseWakeTitle"
+                  : isFailed
+                    ? "enterpriseProvisioningFailedTitle"
+                    : "enterpriseProvisioningTitle",
               )}
             </h1>
           </div>
@@ -104,11 +118,17 @@ export function AuthGate(props: AuthGateProps) {
           <p className="text-body-sm text-[var(--text-secondary)]">
             {translate(
               props.locale,
-              isFailed ? "enterpriseProvisioningFailedDesc" : "enterpriseProvisioningDesc",
+              isWaking
+                ? isFailed
+                  ? "enterpriseWakeFailedDesc"
+                  : "enterpriseWakeDesc"
+                : isFailed
+                  ? "enterpriseProvisioningFailedDesc"
+                  : "enterpriseProvisioningDesc",
             )}
           </p>
 
-          {(enterpriseName || accountLabel || probedServerUrl) && (
+          {!isWaking && (enterpriseName || accountLabel || probedServerUrl) && (
             <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 space-y-1 text-caption">
               {enterpriseName && (
                 <div className="flex items-center justify-between gap-3">
@@ -177,7 +197,7 @@ export function AuthGate(props: AuthGateProps) {
             </div>
           </div>
 
-          {/* Live step logs */}
+          {/* Live step logs (creation flow only) */}
           {stepLogs.length > 0 && (
             <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 space-y-1.5">
               <div className="text-caption font-medium text-[var(--text-secondary)]">
@@ -231,7 +251,11 @@ export function AuthGate(props: AuthGateProps) {
             >
               {translate(
                 props.locale,
-                isFailed ? "enterpriseProvisioningRetryBtn" : "enterpriseProvisioningRefreshBtn",
+                isFailed
+                  ? isWaking
+                    ? "enterpriseWakeRetryBtn"
+                    : "enterpriseProvisioningRetryBtn"
+                  : "enterpriseProvisioningRefreshBtn",
               )}
             </Button>
             <Button
