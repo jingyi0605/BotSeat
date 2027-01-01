@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
-import { Plus } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Plus, ShieldCheck } from "lucide-react";
 import { Button, SegmentedControl } from "../../components/ui";
 import type { BotSummary } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
+import { AutoAcceptPanel } from "./AutoAcceptPanel";
 import type { EnterpriseClient } from "./client";
 import { DelegationCard } from "./DelegationCard";
 import { NewDelegationDialog } from "./NewDelegationDialog";
@@ -49,7 +50,12 @@ export function DelegationsPanel({
 }: DelegationsPanelProps) {
   const [direction, setDirection] = useState<DelegationDirection>("inbound");
   const [composeOpen, setComposeOpen] = useState(false);
+  const [showRules, setShowRules] = useState(false);
   const list = useLoad(() => client.listDelegations(), true, [client, refreshSeq]);
+
+  useEffect(() => {
+    if (composeFor !== null) setShowRules(false);
+  }, [composeFor]);
 
   const items = list.data ?? [];
   const byDirection = useMemo(() => items.filter((d) => d.direction === direction), [items, direction]);
@@ -81,6 +87,19 @@ export function DelegationsPanel({
 
   const dialogOpen = composeOpen || composeFor !== null;
 
+  if (showRules) {
+    return (
+      <AutoAcceptPanel
+        client={client}
+        t={t}
+        locale={locale}
+        bots={bots}
+        paused={paused}
+        onBack={() => setShowRules(false)}
+      />
+    );
+  }
+
   return (
     <div data-testid="enterprise-delegations">
       <PanelHeader
@@ -89,20 +108,33 @@ export function DelegationsPanel({
         loading={list.loading}
         onRefresh={list.reload}
         t={t}
-        actions={<div className="flex flex-wrap gap-2">
-          {onChat && <Button size="sm" variant="primary" disabled={paused} onClick={() => onChat(t("chatPrompt"))}>
-            {t("chatDelegate")}
-          </Button>}
-          <Button
-            size="sm"
-            variant={onChat ? "secondary" : "primary"}
-            disabled={paused}
-            leftIcon={<Plus className="size-3.5" />}
-            onClick={() => setComposeOpen(true)}
-          >
-            {t("newDelegation")}
-          </Button>
-        </div>}
+        actions={
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              leftIcon={<ShieldCheck className="size-3.5" strokeWidth={1.75} />}
+              onClick={() => setShowRules(true)}
+              data-testid="open-auto-accept-rules-btn"
+            >
+              {t("navRules")}
+            </Button>
+            {onChat ? (
+              <Button size="sm" variant="primary" disabled={paused} onClick={() => onChat(t("chatPrompt"))}>
+                {t("chatDelegate")}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              variant={onChat ? "secondary" : "primary"}
+              disabled={paused}
+              leftIcon={<Plus className="size-3.5" />}
+              onClick={() => setComposeOpen(true)}
+            >
+              {t("newDelegation")}
+            </Button>
+          </div>
+        }
       />
       <SegmentedControl
         ariaLabel={t("navDelegations")}

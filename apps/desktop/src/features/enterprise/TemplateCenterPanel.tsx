@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { FileUp, Plus, Trash2 } from "lucide-react";
 import { Badge, Banner, Button, Card, Input, Modal, SearchInput, SegmentedControl, Select, Switch } from "../../components/ui";
+import type { BotSummary } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
 import type { EnterpriseClient } from "./client";
 import { ProjectPicker } from "./ProjectPicker";
+import { SubmissionPanel } from "./SubmissionPanel";
 import {
   EmptyState,
   ErrorBar,
@@ -20,6 +22,7 @@ export interface TemplateCenterPanelProps {
   client: EnterpriseClient;
   t: EntT;
   locale: Locale;
+  bots?: BotSummary[];
   paused: boolean;
   /** Open the private chat of a bot just created from a template. */
   onOpenBot: (botId: string) => void;
@@ -342,17 +345,25 @@ function UseTemplateForm({
   );
 }
 
-export function TemplateCenterPanel({ client, t, locale, paused, onOpenBot, onChanged }: TemplateCenterPanelProps) {
+export function TemplateCenterPanel({
+  client,
+  t,
+  locale,
+  bots = [],
+  paused,
+  onOpenBot,
+  onChanged,
+}: TemplateCenterPanelProps) {
   const catalog = useLoad(() => client.catalog(), true, [client]);
   const provenance = useLoad(() => client.provenance(), true, [client]);
   const permissions = useLoad(() => client.templatePermissions(), true, [client]);
   const [kind, setKind] = useState<KindFilter>("all");
   const [query, setQuery] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [using, setUsing] = useState<TemplateCatalogItem | null>(null);
   const [reauthError, setReauthError] = useState<unknown>(null);
   const [reauthTarget, setReauthTarget] = useState<AssetView | null>(null);
   const [reauthConfirmed, setReauthConfirmed] = useState(false);
-  void locale;
   // Missing permission data means "allowed"; only an explicit refusal locks the use buttons.
   const canUse = permissions.data ? permissions.data.canInstantiate : true;
 
@@ -375,6 +386,19 @@ export function TemplateCenterPanel({ client, t, locale, paused, onOpenBot, onCh
     }
   };
 
+  if (submitting) {
+    return (
+      <SubmissionPanel
+        client={client}
+        t={t}
+        locale={locale}
+        bots={bots}
+        paused={paused}
+        onBack={() => setSubmitting(false)}
+      />
+    );
+  }
+
   return (
     <div data-testid="enterprise-templates">
       <PanelHeader
@@ -386,6 +410,17 @@ export function TemplateCenterPanel({ client, t, locale, paused, onOpenBot, onCh
           provenance.reload();
         }}
         t={t}
+        actions={
+          <Button
+            size="sm"
+            variant="primary"
+            leftIcon={<FileUp className="size-3.5" strokeWidth={1.75} />}
+            onClick={() => setSubmitting(true)}
+            data-testid="open-template-submit-btn"
+          >
+            {t("navSubmit")}
+          </Button>
+        }
       />
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <SegmentedControl

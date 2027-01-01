@@ -3379,6 +3379,10 @@
     padding: 28px 32px 36px;
   }
 
+  .bs-enterprise-scroll {
+    padding: 0 28px 32px;
+  }
+
   .bs-settings-view-enter {
     animation: bs-settings-enter 200ms var(--ease-spring) both;
   }
@@ -3484,6 +3488,9 @@
     }
     .bs-settings-scroll {
       padding: 20px 16px 28px;
+    }
+    .bs-enterprise-scroll {
+      padding: 0 16px 24px;
     }
   }
 

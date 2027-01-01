@@ -53,30 +53,51 @@ describe("EnterpriseCenterModal", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("shows the enterprise panels (skills moved to plugin center) and loads delegations first", async () => {
+  it("shows the consolidated enterprise panels and opens rules/submit from their parent panels", async () => {
     const { api, find } = fakeEnterpriseApi(emptyRoutes);
-    render(modal({ api: api as never }));
+    const onOpenChange = vi.fn();
+    render(modal({ api: api as never, onOpenChange }));
     for (const id of [
       "delegations",
       "projects",
       "directory",
       "channels",
-      "rules",
       "templates",
-      "submit",
       "handover",
-      "project-spaces",
     ]) {
       expect(screen.getByTestId(`enterprise-tab-${id}`)).toBeVisible();
     }
     expect(screen.queryByTestId("enterprise-tab-skills")).toBeNull();
+    expect(screen.queryByTestId("enterprise-tab-rules")).toBeNull();
+    expect(screen.queryByTestId("enterprise-tab-submit")).toBeNull();
+    expect(screen.queryByTestId("enterprise-tab-project-spaces")).toBeNull();
     await screen.findByTestId("enterprise-delegations");
     await waitFor(() => expect(find("GET", "/api/enterprise/collab/delegations").length).toBeGreaterThan(0));
-    fireEvent.click(screen.getByTestId("enterprise-tab-project-spaces"));
-    await screen.findByTestId("enterprise-project-spaces");
+
+    // Auto-accept rules live behind a button inside Delegations
+    fireEvent.click(screen.getByTestId("open-auto-accept-rules-btn"));
     await screen.findByTestId("enterprise-rules");
+    fireEvent.click(screen.getByRole("button", { name: T("back") }));
+    await screen.findByTestId("enterprise-delegations");
+
+    // Project collaboration tab renders the unified ProjectSpacesCenter
+    fireEvent.click(screen.getByTestId("enterprise-tab-projects"));
+    await screen.findByTestId("enterprise-project-spaces");
+
+    // Template submission lives behind a button inside Template Center
+    fireEvent.click(screen.getByTestId("enterprise-tab-templates"));
+    await screen.findByTestId("enterprise-templates");
+    fireEvent.click(screen.getByTestId("open-template-submit-btn"));
+    await screen.findByTestId("enterprise-submissions");
+    fireEvent.click(screen.getByRole("button", { name: T("back") }));
+    await screen.findByTestId("enterprise-templates");
+
     fireEvent.click(screen.getByTestId("enterprise-tab-handover"));
     await screen.findByTestId("enterprise-handover");
+
+    // Aligned close button inside PanelHeader closes the modal
+    fireEvent.click(screen.getByRole("button", { name: T("closeCenter") }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
   it("shows the paused banner and disables writes", async () => {

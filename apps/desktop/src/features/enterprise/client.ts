@@ -31,9 +31,6 @@ import type {
   PendingVerificationView,
   PolicySyncResult,
   PreflightInput,
-  ProjectMessage,
-  ProjectWorkspace,
-  ProjectScope,
   PreflightResult,
   ProjectCardRefView,
   ProjectKnowledgeItemView,
@@ -785,27 +782,6 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
     });
 
   return {
-    async projects() {
-      const result = await get<{ workspaces: ProjectWorkspace[] }>("/api/v1/me/workspaces");
-      return result.workspaces.filter((p) => p.participating);
-    },
-    async authorizeProject(id: string, seat: string, version: number, scope?: ProjectScope, primary?: {id: string; ownershipEpoch: number}) {
-      return send("POST", `/api/v1/projects/${enc(id)}/seats/${enc(seat)}/authorization`, {
-        action: scope ? "authorize" : "revoke", version, scope,
-        ...(scope && primary ? {botId: primary.id, ownershipEpoch: primary.ownershipEpoch} : {}),
-      });
-    },
-    async projectMessages(id: string) {
-      return (await get<{ messages: ProjectMessage[] }>(`/api/v1/projects/${enc(id)}/messages`)).messages;
-    },
-    async publishProjectMessage(id: string, content: string, clientRequestId: string, targetSeatId?: string) {
-      return send("POST", `/api/v1/projects/${enc(id)}/messages`, { content, clientRequestId, targetSeatId });
-    },
-    async reviewProjectTask(id: string, version: number, decision: "accept" | "rework", feedback: string) {
-      return send("POST", `/api/v1/collab/delegations/${enc(id)}/acceptance`, {
-        decision, expectedAcceptanceLockVersion: version, feedback,
-      });
-    },
     // ---- collaboration ----
     async listDelegations(direction?: DelegationDirection, signal?: AbortSignal): Promise<DelegationView[]> {
       const qs = direction ? `?direction=${direction}` : "";
@@ -1094,12 +1070,17 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
       projectId: string,
       seatId: string,
       action: "authorize" | "revoke",
+      opts?: { botId?: string },
     ): Promise<ProjectSeatView> {
+      const payload: Record<string, unknown> = { action };
+      if (action === "authorize" && opts?.botId && opts.botId.trim()) {
+        payload.primaryBotId = opts.botId.trim();
+      }
       const raw = rec(
         await send<unknown>(
           "POST",
           `${BASE}/projects/${enc(projectId)}/seats/${enc(seatId)}/authorization`,
-          { action },
+          payload,
           sessionHeaders(),
         ),
       );

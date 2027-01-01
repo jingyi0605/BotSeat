@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { RefreshCw } from "lucide-react";
-import { Badge, Banner, Button, Spinner, StatusDot, type BadgeTone } from "../../components/ui";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronLeft, RefreshCw, X } from "lucide-react";
+import { Badge, Banner, Button, IconButton, Spinner, StatusDot, type BadgeTone } from "../../components/ui";
 import { BotSeatApiError } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import { entTranslate, type EntKey } from "../../i18n/enterprise";
@@ -203,50 +203,80 @@ export function ErrorBar({
   );
 }
 
+/** Provided by `EnterpriseCenterModal` so every panel header aligns its close button with its actions. */
+export const EnterpriseModalCloseContext = createContext<(() => void) | null>(null);
+
 export function PanelHeader({
   title,
   intro,
   loading,
   onRefresh,
+  onBack,
   actions,
+  showClose = true,
   t,
 }: {
   title: string;
   intro?: string;
   loading?: boolean;
   onRefresh?: () => void;
+  onBack?: () => void;
   actions?: ReactNode;
+  showClose?: boolean;
   t: EntT;
 }) {
+  const onModalClose = useContext(EnterpriseModalCloseContext);
+  const renderClose = showClose && Boolean(onModalClose);
+  const hasRightTools = Boolean(onRefresh || actions || (loading && !onRefresh));
+
   return (
-    <header className="mb-4 flex items-start justify-between gap-3">
-      <div className="min-w-0">
-        <h2 className="font-[var(--bs-font-display)] text-[18px] font-semibold leading-6 tracking-[-0.018em] text-[var(--text-primary)]">
-          {title}
-        </h2>
-        {intro ? (
-          <p className="mt-1 text-[12.5px] leading-5 text-[var(--text-secondary)]">{intro}</p>
-        ) : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {loading && !onRefresh ? <Spinner size={14} /> : null}
-        {onRefresh ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            leftIcon={
+    <header
+      className={
+        renderClose
+          ? "sticky top-0 z-10 mb-4 bg-[var(--bg-canvas-elevated)]/95 pt-6 pb-3 backdrop-blur-sm"
+          : "mb-4"
+      }
+    >
+      <div className="flex min-h-[30px] items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {onBack ? (
+            <IconButton label={t("back")} size="sm" onClick={onBack} className="-ml-1.5 shrink-0">
+              <ChevronLeft strokeWidth={1.75} />
+            </IconButton>
+          ) : null}
+          <h2 className="truncate font-[var(--bs-font-display)] text-[18px] font-semibold leading-6 tracking-[-0.018em] text-[var(--text-primary)]">
+            {title}
+          </h2>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {loading && !onRefresh ? <Spinner size={14} /> : null}
+          {onRefresh ? (
+            <IconButton label={t("refresh")} size="sm" onClick={onRefresh}>
               <RefreshCw
                 strokeWidth={1.75}
-                className={loading ? "size-3.5 animate-spin" : "size-3.5"}
+                className={loading ? "animate-spin" : undefined}
               />
-            }
-            onClick={onRefresh}
-          >
-            {t("refresh")}
-          </Button>
-        ) : null}
-        {actions}
+            </IconButton>
+          ) : null}
+          {actions}
+          {renderClose && onModalClose ? (
+            <>
+              {hasRightTools ? (
+                <span
+                  aria-hidden="true"
+                  className="mx-1 h-4 w-px shrink-0 bg-[var(--border-hairline)]"
+                />
+              ) : null}
+              <IconButton label={t("closeCenter")} size="sm" pill onClick={onModalClose}>
+                <X strokeWidth={1.75} />
+              </IconButton>
+            </>
+          ) : null}
+        </div>
       </div>
+      {intro ? (
+        <p className="mt-1.5 text-[12.5px] leading-5 text-[var(--text-secondary)]">{intro}</p>
+      ) : null}
     </header>
   );
 }
