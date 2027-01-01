@@ -80,7 +80,7 @@ describe("BotSeat Design System (Phase 0.2)", () => {
     fireEvent.click(screen.getByRole("radio", { name: "鸢尾紫" }));
     expect(document.documentElement.dataset.accent).toBe("purple");
 
-    fireEvent.click(screen.getByRole("radio", { name: "实色降级" }));
+    fireEvent.click(screen.getByRole("radio", { name: "实色兼容" }));
     expect(document.documentElement.dataset.glassDisabled).toBe("true");
 
     fireEvent.click(screen.getByRole("radio", { name: "EN" }));
