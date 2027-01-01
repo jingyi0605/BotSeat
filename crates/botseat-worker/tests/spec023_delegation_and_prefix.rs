@@ -501,13 +501,37 @@ async fn cross_turn_prefix_stability_message_anchoring_side_chat_isolation_and_f
         }
     }
 
-    // Temporary session uses distinct cache key, separate transcript (no DM messages),
-    // yet shares bot's long-term memory!
+    // Temporary session uses distinct cache key, keeps its own channel_messages separate from DM,
+    // shares bot's long-term memory, and auto-recalls the bot's main DM snapshot strictly in Layer 3!
     assert_ne!(
         reqs[2]["prompt_cache_key"], reqs[0]["prompt_cache_key"],
         "temporary session must have its own prompt_cache_key"
     );
-    assert!(!reqs[2]["messages"].to_string().contains("方案A"));
+    assert!(
+        !reqs[2]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("方案A"),
+        "main DM snapshot must stay out of Layer 0/1 system prompt"
+    );
+    let side_chat_user_msg = reqs[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        side_chat_user_msg.contains("<referenced-sessions>")
+            && side_chat_user_msg.contains("方案A"),
+        "temporary session must automatically recall main DM via untrusted <referenced-sessions> snapshot"
+    );
+    let side_chat_history = chat_repo
+        .list_history(sc.channel.id, None, 20)
+        .await
+        .unwrap();
+    assert!(
+        !side_chat_history
+            .iter()
+            .any(|m| m.content.contains("方案A")),
+        "temporary session channel_messages must remain separate from main DM history"
+    );
     assert!(
         reqs[2]["messages"][0]["content"]
             .as_str()
