@@ -391,6 +391,10 @@ fn default_blocked_cidrs() -> Vec<String> {
     vec!["169.254.0.0/16".to_owned()]
 }
 
+fn default_public_egress_mode() -> String {
+    "deny".to_owned()
+}
+
 fn default_voice_max_concurrent() -> Option<u32> {
     Some(3)
 }
@@ -997,6 +1001,16 @@ pub struct ComputerNetworkEffectivePolicy {
     pub blocked_cidrs: Vec<String>,
     #[serde(default = "default_true")]
     pub allow_bot_proposals: bool,
+    /// Cloud computer public internet egress mode: `deny` (default), `allowlist`, or `open`.
+    /// Unknown values must be treated as `deny` by consumers.
+    #[serde(default = "default_public_egress_mode")]
+    pub public_egress_mode: String,
+    /// Public domains reachable in `allowlist` mode (`example.com` or `*.example.com`).
+    #[serde(default)]
+    pub allowed_domains: Option<Vec<String>>,
+    /// Domains always blocked regardless of `public_egress_mode`.
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
 }
 
 impl Default for ComputerNetworkEffectivePolicy {
@@ -1006,6 +1020,9 @@ impl Default for ComputerNetworkEffectivePolicy {
             permitted_cidrs: None,
             blocked_cidrs: default_blocked_cidrs(),
             allow_bot_proposals: true,
+            public_egress_mode: default_public_egress_mode(),
+            allowed_domains: None,
+            blocked_domains: Vec::new(),
         }
     }
 }
@@ -1213,6 +1230,9 @@ mod tests {
             minimal.computer_network.blocked_cidrs,
             vec!["169.254.0.0/16".to_owned()]
         );
+        assert_eq!(minimal.computer_network.public_egress_mode, "deny");
+        assert!(minimal.computer_network.allowed_domains.is_none());
+        assert!(minimal.computer_network.blocked_domains.is_empty());
 
         let mut snap = minimal;
         let mut web_bucket = ClientScopedPolicyBucket::default();
@@ -1297,5 +1317,27 @@ mod tests {
         assert_eq!(lmcp.credential_mode, "employee_personal");
         assert_eq!(lmcp.transport, "http");
         assert!(lmcp.shared_headers.is_empty());
+    }
+
+    #[test]
+    fn computer_network_egress_fields_use_camel_case_and_ignore_unknown() {
+        let json = serde_json::json!({
+            "computerNetwork": {
+                "publicEgressMode": "allowlist",
+                "allowedDomains": ["*.ifeng.com"],
+                "blockedDomains": ["pastebin.com"],
+                "futureField": 1
+            }
+        });
+        let snap: EffectivePolicySnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(snap.computer_network.public_egress_mode, "allowlist");
+        assert_eq!(
+            snap.computer_network.allowed_domains,
+            Some(vec!["*.ifeng.com".to_owned()])
+        );
+        assert_eq!(snap.computer_network.blocked_domains, vec!["pastebin.com"]);
+        let out = serde_json::to_value(&snap.computer_network).unwrap();
+        assert_eq!(out["publicEgressMode"], "allowlist");
+        assert_eq!(out["blockedDomains"][0], "pastebin.com");
     }
 }
