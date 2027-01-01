@@ -395,6 +395,22 @@ fn default_public_egress_mode() -> String {
     "deny".to_owned()
 }
 
+fn default_egress_enforcement_mode() -> String {
+    "legacy_direct".to_owned()
+}
+
+fn default_worker_public_egress_mode() -> String {
+    "inherit".to_owned()
+}
+
+fn default_allowed_egress_ports() -> Vec<String> {
+    vec!["80".to_owned(), "443".to_owned()]
+}
+
+fn default_egress_pool_code() -> String {
+    "default".to_owned()
+}
+
 fn default_voice_max_concurrent() -> Option<u32> {
     Some(3)
 }
@@ -1011,6 +1027,28 @@ pub struct ComputerNetworkEffectivePolicy {
     /// Domains always blocked regardless of `public_egress_mode`.
     #[serde(default)]
     pub blocked_domains: Vec<String>,
+    /// Unified egress enforcement mode (`Spec 020`): `proxy_enforced` | `legacy_direct`.
+    /// Defaults to `legacy_direct` when absent from legacy Hub snapshots.
+    #[serde(default = "default_egress_enforcement_mode")]
+    pub egress_enforcement_mode: String,
+    /// Worker public egress override (`Spec 020`): `inherit` | `deny` | `allowlist` | `open`.
+    #[serde(default = "default_worker_public_egress_mode")]
+    pub worker_public_egress_mode: String,
+    /// Worker-specific public domain allowlist when `worker_public_egress_mode == "allowlist"`.
+    #[serde(default)]
+    pub worker_allowed_domains: Option<Vec<String>>,
+    /// Allowed outbound TCP port specs (`"80"`, `"443"`, `"8000-8999"`).
+    #[serde(default = "default_allowed_egress_ports")]
+    pub allowed_egress_ports: Vec<String>,
+    /// Whether business access to intranet SMB/NFSv4 shares via Hub Gateway is permitted.
+    #[serde(default)]
+    pub allow_intranet_smb_nfs: bool,
+    /// Permitted intranet SMB/NFSv4 targets (`smb://host[:445]`, `nfs4://host[:2049]`).
+    #[serde(default)]
+    pub permitted_smb_nfs_targets: Option<Vec<String>>,
+    /// Bound Gateway egress pool code (`default` in Community; custom pool code in Enterprise).
+    #[serde(default = "default_egress_pool_code")]
+    pub egress_pool_code: String,
 }
 
 impl Default for ComputerNetworkEffectivePolicy {
@@ -1023,6 +1061,13 @@ impl Default for ComputerNetworkEffectivePolicy {
             public_egress_mode: default_public_egress_mode(),
             allowed_domains: None,
             blocked_domains: Vec::new(),
+            egress_enforcement_mode: default_egress_enforcement_mode(),
+            worker_public_egress_mode: default_worker_public_egress_mode(),
+            worker_allowed_domains: None,
+            allowed_egress_ports: default_allowed_egress_ports(),
+            allow_intranet_smb_nfs: false,
+            permitted_smb_nfs_targets: None,
+            egress_pool_code: default_egress_pool_code(),
         }
     }
 }
@@ -1339,5 +1384,56 @@ mod tests {
         let out = serde_json::to_value(&snap.computer_network).unwrap();
         assert_eq!(out["publicEgressMode"], "allowlist");
         assert_eq!(out["blockedDomains"][0], "pastebin.com");
+        // Legacy snapshots omitting Spec 020 fields must deserialize with safe backward-compatible defaults
+        assert_eq!(
+            snap.computer_network.egress_enforcement_mode,
+            "legacy_direct"
+        );
+        assert_eq!(snap.computer_network.worker_public_egress_mode, "inherit");
+        assert_eq!(
+            snap.computer_network.allowed_egress_ports,
+            vec!["80", "443"]
+        );
+        assert!(!snap.computer_network.allow_intranet_smb_nfs);
+        assert_eq!(snap.computer_network.egress_pool_code, "default");
+
+        // Full Spec 020 payload round-trip
+        let full_json = serde_json::json!({
+            "computerNetwork": {
+                "egressEnforcementMode": "proxy_enforced",
+                "workerPublicEgressMode": "allowlist",
+                "workerAllowedDomains": ["api.github.com"],
+                "allowedEgressPorts": ["80", "443", "8000-8999"],
+                "allowIntranetSmbNfs": true,
+                "permittedSmbNfsTargets": ["smb://10.20.0.10:445", "nfs4://10.20.0.20:2049"],
+                "egressPoolCode": "finance-nat"
+            }
+        });
+        let full_snap: EffectivePolicySnapshot = serde_json::from_value(full_json).unwrap();
+        assert_eq!(
+            full_snap.computer_network.egress_enforcement_mode,
+            "proxy_enforced"
+        );
+        assert_eq!(
+            full_snap.computer_network.worker_public_egress_mode,
+            "allowlist"
+        );
+        assert_eq!(
+            full_snap.computer_network.worker_allowed_domains,
+            Some(vec!["api.github.com".to_owned()])
+        );
+        assert_eq!(
+            full_snap.computer_network.allowed_egress_ports,
+            vec!["80", "443", "8000-8999"]
+        );
+        assert!(full_snap.computer_network.allow_intranet_smb_nfs);
+        assert_eq!(
+            full_snap.computer_network.permitted_smb_nfs_targets,
+            Some(vec![
+                "smb://10.20.0.10:445".to_owned(),
+                "nfs4://10.20.0.20:2049".to_owned()
+            ])
+        );
+        assert_eq!(full_snap.computer_network.egress_pool_code, "finance-nat");
     }
 }
