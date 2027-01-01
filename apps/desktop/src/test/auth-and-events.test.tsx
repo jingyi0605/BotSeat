@@ -766,6 +766,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       fireEvent.click(await openAccountMenu());
       const dialog = await screen.findByTestId("settings-floating-modal");
       if (enterprise) {
+        fireEvent.click(await screen.findByTestId("settings-tab-usage"));
         await screen.findByTestId("enterprise-readonly-usage");
         expect(screen.queryByTestId("settings-tab-model")).toBeNull();
       } else {

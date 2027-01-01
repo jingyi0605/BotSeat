@@ -43,6 +43,9 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
     expect(hostedEnterpriseTabs).not.toContain("model");
     expect(hostedEnterpriseTabs).not.toContain("providers");
     expect(hostedEnterpriseTabs).not.toContain("keyboard");
+    expect(hostedEnterpriseTabs).not.toContain("server");
+    expect(hostedEnterpriseTabs).not.toContain("tools");
+    expect(hostedEnterpriseTabs).not.toContain("cloud-computers");
     expect(hostedEnterpriseTabs).toContain("usage");
   });
 
