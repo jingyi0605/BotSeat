@@ -177,11 +177,7 @@ function renderContentWithMentions(content: string): ReactNode {
   const parts = content.split(/(@[^\s@]+)/g);
   return parts.map((part, idx) =>
     part.startsWith("@") && part.length > 1 ? (
-      <span
-        key={idx}
-        className="rounded px-1 py-0.5 font-medium"
-        style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
-      >
+      <span key={idx} className="bs-message-mention">
         {part}
       </span>
     ) : (
