@@ -28,6 +28,7 @@ pub mod push;
 pub mod rfb;
 pub mod routine;
 pub mod sandbox;
+pub mod session_reference;
 pub mod space;
 pub mod space_env;
 pub mod storage;
