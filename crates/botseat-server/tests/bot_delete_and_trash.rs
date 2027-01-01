@@ -807,3 +807,389 @@ async fn active_bot_count_excludes_deleted_archived_and_frozen_bots_and_cleans_a
         .collect();
     assert_eq!(after_names, vec!["雪兔", "青禾", "寻风"]);
 }
+
+#[tokio::test]
+async fn empty_library_trash_purges_trashed_entries_preserves_referenced_assets_and_archived_files()
+{
+    let app = personal_app_no_auth().await;
+
+    // Primary bot + secondary bot (to create an archived entry via bot deletion)
+    let resp_primary = app
+        .send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Primary" }),
+        ))
+        .await;
+    assert_eq!(resp_primary.status(), StatusCode::CREATED);
+    let body_primary = response_json(resp_primary).await;
+    let primary_bot = Uuid::parse_str(body_primary["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_primary = Uuid::parse_str(body_primary["dmChannelId"].as_str().unwrap()).unwrap();
+
+    let resp_sec = app
+        .send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Secondary" }),
+        ))
+        .await;
+    assert_eq!(resp_sec.status(), StatusCode::CREATED);
+    let sec_bot =
+        Uuid::parse_str(response_json(resp_sec).await["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // 1) Direct upload to be trashed -> orphan asset MUST be removed from DB & disk on empty trash
+    let sha_orphan = upload_test_asset(&app, "orphan-trash.png", "image/png", b"orphan-img").await;
+    let up_orphan = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": primary_bot,
+                "attachments": [{ "sha256": sha_orphan, "fileName": "orphan-trash.png", "mimeType": "image/png" }],
+                "clientRequestId": "req-empty-trash-1"
+            }),
+        ))
+        .await;
+    assert_eq!(up_orphan.status(), StatusCode::CREATED);
+    let entry_orphan = response_json(up_orphan).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2) Chat attachment to be trashed -> library entry MUST be deleted, but asset MUST stay preserved
+    let sha_chat = upload_test_asset(&app, "chat-img.png", "image/png", b"chat-img-bytes").await;
+    let msg_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/channels/{dm_primary}/messages"),
+            json!({
+                "content": "Image in chat",
+                "clientId": "msg-empty-trash-chat-1",
+                "metadata": {
+                    "attachments": [{
+                        "sha256": sha_chat,
+                        "fileName": "chat-img.png",
+                        "mimeType": "image/png",
+                        "byteSize": 14
+                    }]
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(msg_resp.status(), StatusCode::ACCEPTED);
+
+    // 3) Active (non-trashed) upload -> MUST remain untouched
+    let sha_active = upload_test_asset(&app, "keep-active.txt", "text/plain", b"active").await;
+    let up_active = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": primary_bot,
+                "attachments": [{ "sha256": sha_active, "fileName": "keep-active.txt", "mimeType": "text/plain" }],
+                "clientRequestId": "req-empty-trash-2"
+            }),
+        ))
+        .await;
+    assert_eq!(up_active.status(), StatusCode::CREATED);
+    let entry_active = response_json(up_active).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4) Archived entry via secondary bot deletion -> MUST remain untouched
+    let sha_archived = upload_test_asset(&app, "sec-archived.txt", "text/plain", b"archived").await;
+    let up_sec = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": sec_bot,
+                "attachments": [{ "sha256": sha_archived, "fileName": "sec-archived.txt", "mimeType": "text/plain" }],
+                "clientRequestId": "req-empty-trash-3"
+            }),
+        ))
+        .await;
+    assert_eq!(up_sec.status(), StatusCode::CREATED);
+    let del_sec = app
+        .send(json_req(
+            "DELETE",
+            &format!("/api/v0/bots/{sec_bot}"),
+            json!({ "confirm": true }),
+        ))
+        .await;
+    assert_eq!(del_sec.status(), StatusCode::OK);
+
+    // Find the chat attachment library entry id
+    let all_lib = response_json(
+        app.send(empty_req("GET", "/api/v0/library/entries?scope=all"))
+            .await,
+    )
+    .await;
+    let entry_chat = all_lib["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["fileName"] == "chat-img.png")
+        .expect("chat attachment should be indexed in library")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Move both orphan direct upload and chat attachment to Trash
+    for eid in [&entry_orphan, &entry_chat] {
+        let r = app
+            .send(json_req(
+                "POST",
+                &format!("/api/v0/library/entries/{eid}/trash"),
+                json!({}),
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // Confirm orphan blob file currently exists on disk
+    let orphan_storage_path: String =
+        sqlx::query_scalar("SELECT storage_path FROM assets WHERE sha256 = $1")
+            .bind(&sha_orphan)
+            .fetch_one(&app.state.pool)
+            .await
+            .unwrap();
+    assert!(
+        app.state
+            .config
+            .asset_root
+            .join(&orphan_storage_path)
+            .exists()
+    );
+
+    // Verify Trash has 2 entries before emptying
+    let trash_before = response_json(
+        app.send(empty_req("GET", "/api/v0/library/entries?scope=trash"))
+            .await,
+    )
+    .await;
+    assert_eq!(trash_before["items"].as_array().unwrap().len(), 2);
+    assert_eq!(trash_before["scopeCounts"]["trash"], 2);
+    assert_eq!(trash_before["scopeCounts"]["archived"], 1);
+    assert_eq!(trash_before["scopeCounts"]["all"], 1);
+
+    // Call DELETE /api/v0/library/trash
+    let empty_resp = app.send(empty_req("DELETE", "/api/v0/library/trash")).await;
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    let empty_body = response_json(empty_resp).await;
+    assert_eq!(empty_body["ok"], true);
+    assert_eq!(empty_body["deletedEntries"], 2);
+
+    // Trash is now empty, active & archived entries remain untouched
+    let trash_after = response_json(
+        app.send(empty_req("GET", "/api/v0/library/entries?scope=trash"))
+            .await,
+    )
+    .await;
+    assert_eq!(trash_after["items"].as_array().unwrap().len(), 0);
+    assert_eq!(trash_after["scopeCounts"]["trash"], 0);
+    assert_eq!(trash_after["scopeCounts"]["archived"], 1);
+    assert_eq!(trash_after["scopeCounts"]["all"], 1);
+
+    let active_after = response_json(
+        app.send(empty_req("GET", "/api/v0/library/entries?scope=all"))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        active_after["items"].as_array().unwrap()[0]["id"],
+        entry_active
+    );
+
+    // Orphan asset deleted from DB & disk
+    let orphan_asset: Option<String> =
+        sqlx::query_scalar("SELECT sha256 FROM assets WHERE sha256 = $1")
+            .bind(&sha_orphan)
+            .fetch_optional(&app.state.pool)
+            .await
+            .unwrap();
+    assert!(
+        orphan_asset.is_none(),
+        "Orphan trashed asset must be removed"
+    );
+    assert!(
+        !app.state
+            .config
+            .asset_root
+            .join(&orphan_storage_path)
+            .exists(),
+        "Orphan blob file must be deleted from disk"
+    );
+
+    // Chat-referenced asset is STILL preserved in DB & downloadable
+    let chat_asset_dl = app
+        .send(empty_req("GET", &format!("/api/v0/assets/{sha_chat}")))
+        .await;
+    assert_eq!(chat_asset_dl.status(), StatusCode::OK);
+
+    // Calling DELETE /api/v0/library/trash again when empty is idempotent
+    let second_empty = app.send(empty_req("DELETE", "/api/v0/library/trash")).await;
+    assert_eq!(second_empty.status(), StatusCode::OK);
+    let second_body = response_json(second_empty).await;
+    assert_eq!(second_body["ok"], true);
+    assert_eq!(second_body["deletedEntries"], 0);
+}
+
+#[tokio::test]
+async fn single_entry_delete_works_for_any_trashed_file_and_preserves_chat_asset() {
+    let app = personal_app_no_auth().await;
+
+    let resp_primary = app
+        .send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Primary" }),
+        ))
+        .await;
+    assert_eq!(resp_primary.status(), StatusCode::CREATED);
+    let body_primary = response_json(resp_primary).await;
+    let primary_bot = Uuid::parse_str(body_primary["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_primary = Uuid::parse_str(body_primary["dmChannelId"].as_str().unwrap()).unwrap();
+
+    // 1) Chat attachment
+    let sha_chat =
+        upload_test_asset(&app, "single-chat.png", "image/png", b"single-chat-img").await;
+    let msg_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/channels/{dm_primary}/messages"),
+            json!({
+                "content": "Single delete chat image",
+                "clientId": "msg-single-del-1",
+                "metadata": {
+                    "attachments": [{
+                        "sha256": sha_chat,
+                        "fileName": "single-chat.png",
+                        "mimeType": "image/png",
+                        "byteSize": 15
+                    }]
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(msg_resp.status(), StatusCode::ACCEPTED);
+
+    // 2) Direct upload
+    let sha_orphan =
+        upload_test_asset(&app, "single-orphan.png", "image/png", b"single-orphan-img").await;
+    let up_orphan = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": primary_bot,
+                "attachments": [{ "sha256": sha_orphan, "fileName": "single-orphan.png", "mimeType": "image/png" }],
+                "clientRequestId": "req-single-del-orphan"
+            }),
+        ))
+        .await;
+    assert_eq!(up_orphan.status(), StatusCode::CREATED);
+    let entry_orphan = response_json(up_orphan).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let all_lib = response_json(
+        app.send(empty_req("GET", "/api/v0/library/entries?scope=all"))
+            .await,
+    )
+    .await;
+    let entry_chat = all_lib["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["fileName"] == "single-chat.png")
+        .expect("chat attachment indexed")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Non-trashed entry MUST still be rejected with 409 library_delete_not_allowed
+    let del_active = app
+        .send(empty_req(
+            "DELETE",
+            &format!("/api/v0/library/entries/{entry_chat}"),
+        ))
+        .await;
+    assert_eq!(del_active.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(del_active).await["error"]["code"],
+        "library_delete_not_allowed"
+    );
+
+    // Move both to Trash
+    for eid in [&entry_chat, &entry_orphan] {
+        let r = app
+            .send(json_req(
+                "POST",
+                &format!("/api/v0/library/entries/{eid}/trash"),
+                json!({}),
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // Both trashed items advertise canDeletePermanently = true
+    let trash_list = response_json(
+        app.send(empty_req("GET", "/api/v0/library/entries?scope=trash"))
+            .await,
+    )
+    .await;
+    let items = trash_list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item["canDeletePermanently"], true);
+    }
+
+    // Delete single trashed chat attachment -> succeeds, asset stays preserved for chat history
+    let del_chat = app
+        .send(empty_req(
+            "DELETE",
+            &format!("/api/v0/library/entries/{entry_chat}"),
+        ))
+        .await;
+    assert_eq!(del_chat.status(), StatusCode::OK);
+    assert_eq!(response_json(del_chat).await["deleted"], true);
+
+    let chat_asset_dl = app
+        .send(empty_req("GET", &format!("/api/v0/assets/{sha_chat}")))
+        .await;
+    assert_eq!(chat_asset_dl.status(), StatusCode::OK);
+
+    // Delete single trashed direct upload -> succeeds, orphan asset removed from DB & disk
+    let orphan_storage_path: String =
+        sqlx::query_scalar("SELECT storage_path FROM assets WHERE sha256 = $1")
+            .bind(&sha_orphan)
+            .fetch_one(&app.state.pool)
+            .await
+            .unwrap();
+    let del_orphan = app
+        .send(empty_req(
+            "DELETE",
+            &format!("/api/v0/library/entries/{entry_orphan}"),
+        ))
+        .await;
+    assert_eq!(del_orphan.status(), StatusCode::OK);
+    assert_eq!(response_json(del_orphan).await["deleted"], true);
+
+    let orphan_asset: Option<String> =
+        sqlx::query_scalar("SELECT sha256 FROM assets WHERE sha256 = $1")
+            .bind(&sha_orphan)
+            .fetch_optional(&app.state.pool)
+            .await
+            .unwrap();
+    assert!(orphan_asset.is_none());
+    assert!(
+        !app.state
+            .config
+            .asset_root
+            .join(&orphan_storage_path)
+            .exists()
+    );
+}

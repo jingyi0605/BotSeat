@@ -667,8 +667,7 @@ async fn hydrate_entries_to_json(
             && e.asset_sha256.is_none()
             && byte_size.map(|sz| sz <= 25 * 1024 * 1024).unwrap_or(true);
         let can_restore = e.trashed_at.is_some() && e.archived_at.is_none();
-        let can_delete_permanently =
-            e.trashed_at.is_some() && e.archived_at.is_none() && e.source_kind == "direct_upload";
+        let can_delete_permanently = e.trashed_at.is_some() && e.archived_at.is_none();
         let pinned_at = if e.pinned { Some(e.updated_at) } else { None };
 
         obj.insert("byteSize".to_owned(), json!(byte_size));
@@ -1409,16 +1408,42 @@ pub async fn forward_library_entry_handler(
         .into_response())
 }
 
-/// `DELETE /api/v0/library/entries/:eid` — strictly allows ONLY trashed `direct_upload` files.
+/// `DELETE /api/v0/library/entries/:eid` — permanently delete a single trashed (non-archived) entry
+/// and reclaim any resulting unreferenced asset blob.
 pub async fn delete_library_entry_handler(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(eid): Path<Uuid>,
 ) -> ApiResult<Response> {
     let repo = LibraryRepo::new(state.pool.clone());
-    repo.hard_delete_trashed_direct_upload(&auth.user_id, eid)
-        .await?;
+    let report = repo.hard_delete_trashed_entry(&auth.user_id, eid).await?;
+    for rel_path in &report.deleted_asset_paths {
+        let candidate = state.config.asset_root.join(rel_path);
+        let _ = tokio::fs::remove_file(&candidate).await;
+    }
     Ok((StatusCode::OK, Json(json!({ "deleted": true }))).into_response())
+}
+
+/// `DELETE /api/v0/library/trash` — permanently clear all trashed (non-archived) library entries
+/// belonging to the authenticated owner and reclaim any resulting unreferenced asset blobs.
+pub async fn empty_library_trash_handler(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Response> {
+    let repo = LibraryRepo::new(state.pool.clone());
+    let report = repo.empty_trash(&auth.user_id).await?;
+    for rel_path in &report.deleted_asset_paths {
+        let candidate = state.config.asset_root.join(rel_path);
+        let _ = tokio::fs::remove_file(&candidate).await;
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "deletedEntries": report.deleted_entries,
+        })),
+    )
+        .into_response())
 }
 
 /// `POST /api/v0/library/entries/:eid/links`
