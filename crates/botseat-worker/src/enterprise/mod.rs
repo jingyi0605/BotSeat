@@ -22,6 +22,7 @@ use botseat_plugins::{
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 /// Default consecutive Hub directive poll failures before downgrading runtime `policyState`
 /// to `paused_unverified`.
@@ -553,9 +554,215 @@ pub async fn poll_enterprise_policy_directives_with_plugin_policy(
                     .await?;
             }
         }
+
+        let action = dir
+            .action
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let target_status = match (ptype.as_str(), action.as_str()) {
+            ("template_force_revoked", _)
+            | ("template_revoked_force_stop", _)
+            | (_, "pause_active")
+            | (_, "pause_running")
+            | (_, "block_new_import") => Some("paused_by_policy"),
+            ("reauth_required", _) | (_, "require_reauth") => Some("paused_by_auth"),
+            ("asset_suspended", _) | ("tool_suspended", _) | ("knowledge_suspended", _) => {
+                Some("suspended_by_policy")
+            }
+            _ => None,
+        };
+        if let Some(new_status) = target_status {
+            let _ = assets_repo
+                .apply_policy_status(
+                    &cfg.enterprise_id,
+                    dir.target_asset_key.as_deref(),
+                    dir.target_entity_type.as_deref(),
+                    dir.target_entity_id.as_deref(),
+                    new_status,
+                    dir.policy_version.as_deref(),
+                    &ptype,
+                )
+                .await?;
+        }
     }
 
     Ok(directives.len())
+}
+
+/// Fail-closed 4-condition Hub preflight guard before executing a scheduled enterprise
+/// routine or outcome derived from an enterprise template (`FP-081`).
+///
+/// - Zero-overhead `Ok(())` when the entity (and its bot) has no `TemplateProvenance`.
+/// - Immediately blocks when local provenance is already `paused_by_policy` / `paused_by_auth` / `suspended_by_policy`.
+/// - Calls Hub `POST /api/v1/templates/preflight-check` and verifies all 4 conditions:
+///   (1) owner/project active, (2) plugins/assets approved, (3) template not force-revoked,
+///   (4) policy version current. Fails closed if Hub is unreachable.
+pub async fn check_scheduled_template_preflight(
+    pool: &PgPool,
+    cfg: &EnterpriseSyncConfig,
+    entity_type: &str,
+    entity_id: &str,
+    bot_id: Option<Uuid>,
+) -> Result<(), String> {
+    let assets_repo = Spec011AssetsRepo::new(pool.clone());
+    let mut provenance = assets_repo
+        .get_by_entity(&cfg.enterprise_id, entity_type, entity_id)
+        .await
+        .map_err(|e| format!("provenance_lookup_failed:{e}"))?;
+    if provenance.is_none()
+        && entity_type == "routine"
+        && let Some(bid) = bot_id
+    {
+        provenance = assets_repo
+            .get_by_entity(&cfg.enterprise_id, "bot", &bid.to_string())
+            .await
+            .map_err(|e| format!("bot_provenance_lookup_failed:{e}"))?;
+    }
+
+    let Some(prov) = provenance else {
+        return Ok(());
+    };
+
+    if matches!(
+        prov.policy_status.as_str(),
+        "paused_by_policy" | "paused_by_auth" | "suspended_by_policy"
+    ) {
+        return Err(format!("provenance_{}_requires_reauth", prov.policy_status));
+    }
+
+    let Some(token) = cfg.hub_instance_token.as_deref() else {
+        return Err("hub_unreachable:missing_instance_token".to_owned());
+    };
+
+    let url = format!(
+        "{}/api/v1/templates/preflight-check",
+        cfg.hub_url.trim_end_matches('/')
+    );
+    let project_id = prov
+        .metadata
+        .get("chargebackProjectId")
+        .or_else(|| prov.metadata.get("projectId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let required_plugins: Vec<String> = prov
+        .metadata
+        .get("approvedPlugins")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let owner_id = prov
+        .metadata
+        .get("ownerId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| cfg.owner_user_id.clone())
+        .unwrap_or_else(|| prov.owner_user_id.clone());
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut req = client
+        .post(&url)
+        .header("x-hub-internal-token", token)
+        .header("x-botseat-enterprise-id", &cfg.enterprise_id)
+        .header("x-botseat-member-id", &owner_id);
+    if let Some(inst) = cfg.instance_id.as_deref() {
+        req = req.header("x-botseat-instance-id", inst);
+    }
+
+    let body = json!({
+        "enterpriseId": cfg.enterprise_id,
+        "memberId": owner_id,
+        "templateId": prov.asset_key,
+        "version": prov.asset_version,
+        "triggerType": "scheduled",
+        "localPolicyVersion": prov.policy_version,
+        "projectId": project_id,
+        "requiredPluginIds": required_plugins,
+    });
+
+    let resp = req
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("hub_unreachable:{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("hub_unreachable:http_{}", resp.status().as_u16()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("hub_invalid_json:{e}"))?;
+
+    let allowed = val.get("allowed").and_then(Value::as_bool).unwrap_or(false)
+        && val.get("passed").and_then(Value::as_bool).unwrap_or(true)
+        && val
+            .get("ownerAndProjectAuthorized")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        && val
+            .get("pluginAndDataGrantsValid")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        && val
+            .get("templateNotForceRevoked")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        && val
+            .get("policyVersionCurrent")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+    if allowed {
+        return Ok(());
+    }
+
+    let template_ok = val
+        .get("templateNotForceRevoked")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let policy_ver_ok = val
+        .get("policyVersionCurrent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let next_status = if !template_ok || !policy_ver_ok {
+        "paused_by_policy"
+    } else {
+        "paused_by_auth"
+    };
+    let reason = val
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("template_preflight_blocked")
+        .to_owned();
+    let latest_ver = val
+        .get("latestMandatoryPolicyVersion")
+        .or_else(|| val.get("policyVersion"))
+        .and_then(Value::as_str);
+
+    let _ = assets_repo
+        .apply_policy_status(
+            &cfg.enterprise_id,
+            Some(&prov.asset_key),
+            prov.entity_type.as_deref(),
+            prov.entity_id.as_deref(),
+            next_status,
+            latest_ver,
+            &reason,
+        )
+        .await;
+
+    Err(reason)
 }
 
 /// Synchronize the member's unified CVAD/GPO `EffectivePolicySnapshot` from Hub

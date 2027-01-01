@@ -651,21 +651,33 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                     config.control_token.clone(),
                 ),
             ));
-            runtime.register_handler(
-                JobQueueName::Automation,
-                2,
-                Arc::new(
-                    botseat_worker::spec005::routines::AutomationQueueHandler::new(
-                        pool.clone(),
-                        hooks.bot_run_executor.clone(),
-                    )
-                    .with_enterprise_policy(Arc::clone(&enterprise_policy))
-                    .with_internal_callback_target(
-                        internal_server_url.clone(),
-                        config.control_token.clone(),
-                    ),
-                ),
-            );
+            let mut automation_handler =
+                botseat_worker::spec005::routines::AutomationQueueHandler::new(
+                    pool.clone(),
+                    hooks.bot_run_executor.clone(),
+                )
+                .with_enterprise_policy(Arc::clone(&enterprise_policy))
+                .with_internal_callback_target(
+                    internal_server_url.clone(),
+                    config.control_token.clone(),
+                );
+            if config.is_enterprise()
+                && let (Some(hub_url), Some(ent_id)) = (
+                    config.space_env.hub_url.clone(),
+                    config.space_env.enterprise_id.clone(),
+                )
+            {
+                automation_handler = automation_handler.with_enterprise_sync_config(
+                    botseat_worker::EnterpriseSyncConfig {
+                        hub_url,
+                        hub_instance_token: config.space_env.hub_instance_token.clone(),
+                        enterprise_id: ent_id,
+                        instance_id: config.instance_id.clone(),
+                        owner_user_id: config.enterprise_owner_user_id.clone(),
+                    },
+                );
+            }
+            runtime.register_handler(JobQueueName::Automation, 2, Arc::new(automation_handler));
             // Multiplex `JobQueueName::BotWake` across Spec 005 & Spec 007 without mutual overwrite
             let group_voice_notifier = Arc::new(
                 botseat_worker::voice::HttpGroupVoiceSettlementNotifier::new(
