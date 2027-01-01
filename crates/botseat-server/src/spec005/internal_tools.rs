@@ -8925,18 +8925,36 @@ pub async fn post_internal_tool_call(
                     "Enterprise templates are only available in enterprise spaces",
                 ));
             }
+            let ent_id = state
+                .config
+                .space_env
+                .enterprise_id
+                .clone()
+                .unwrap_or_else(|| "enterprise".to_owned());
             let query = req
                 .arguments
                 .get("query")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_lowercase())
                 .unwrap_or_default();
-            let kind_filter = req
+            let raw_kind = req
                 .arguments
-                .get("kind")
+                .get("templateKind")
+                .or_else(|| req.arguments.get("kind"))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s != "all");
+            let normalized_kind = raw_kind.as_deref().map(|k| match k {
+                "enterprise_bot" | "role_bot" | "bot_role" | "role" => "bot_role",
+                "outcome_workflow" | "workflow" => "outcome_workflow",
+                other => other,
+            });
+            let include_skills = req
+                .arguments
+                .get("includeSkills")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
             let catalog = state
                 .enterprise
                 .hub_client
@@ -8952,24 +8970,178 @@ pub async fn post_internal_tool_call(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let filtered: Vec<Value> = items
+
+            let assets_repo = botseat_db::Spec011AssetsRepo::new(state.pool.clone());
+            let prov_assets = assets_repo
+                .list_assets(
+                    &ent_id,
+                    Some(&bot.owner_user_id),
+                    Some(botseat_core::enums::EnterpriseAssetKind::TemplateProvenance),
+                )
+                .await
+                .unwrap_or_default();
+            let installed_skills = assets_repo
+                .list_assets(
+                    &ent_id,
+                    Some(&bot.owner_user_id),
+                    Some(botseat_core::enums::EnterpriseAssetKind::EnterpriseSkill),
+                )
+                .await
+                .unwrap_or_default();
+            let active_bots = botseat_db::BotRepo::new(state.pool.clone())
+                .list_active_bots_by_owner(&bot.owner_user_id)
+                .await
+                .unwrap_or_default();
+
+            let filtered_templates: Vec<Value> = items
                 .into_iter()
                 .filter(|item| {
-                    if let Some(kf) = kind_filter
-                        && item.get("kind").and_then(Value::as_str) != Some(kf)
-                    {
-                        return false;
+                    if let Some(kf) = normalized_kind {
+                        let item_k = item
+                            .get("kind")
+                            .or_else(|| item.get("templateKind"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let item_norm = match item_k {
+                            "enterprise_bot" | "role_bot" | "bot_role" => "bot_role",
+                            other => other,
+                        };
+                        if item_norm != kf {
+                            return false;
+                        }
                     }
                     if query.is_empty() {
                         return true;
                     }
                     item.to_string().to_lowercase().contains(&query)
                 })
+                .map(|item| {
+                    let tid = item
+                        .get("templateId")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let applied_prefix = format!("template:{tid}:");
+                    let applied_to_current_bot = installed_skills.iter().any(|sk| {
+                        sk.bot_id == Some(bot.id)
+                            && sk.policy_status == "active"
+                            && sk.asset_key.starts_with(&applied_prefix)
+                    });
+                    let instantiated_bots: Vec<Value> = prov_assets
+                        .iter()
+                        .filter(|p| {
+                            p.entity_type.as_deref() == Some("bot") && p.asset_key == tid
+                        })
+                        .filter_map(|p| {
+                            let bid = p.bot_id?;
+                            let matched_bot = active_bots.iter().find(|b| {
+                                b.id == bid
+                                    && b.status == BotStatus::Active
+                                    && b.enterprise_lifecycle == EnterpriseLifecycle::Active
+                            })?;
+                            Some(json!({
+                                "botId": matched_bot.id,
+                                "name": matched_bot.name,
+                                "templateVersion": p.asset_version,
+                                "policyStatus": p.policy_status,
+                            }))
+                        })
+                        .collect();
+
+                    let mut out = item.clone();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert(
+                            "appliedToCurrentBot".to_owned(),
+                            json!(applied_to_current_bot),
+                        );
+                        obj.insert("instantiatedBots".to_owned(), json!(instantiated_bots));
+                    }
+                    out
+                })
                 .collect();
+
+            let skills_list: Vec<Value> = if include_skills {
+                let raw_skills = state
+                    .enterprise
+                    .hub_client
+                    .get_collab_json(
+                        &state.config,
+                        &bot.owner_user_id,
+                        "/api/v1/templates/assets?kind=skill",
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("items")
+                            .or_else(|| v.get("assets"))
+                            .or_else(|| v.get("skills"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                    })
+                    .unwrap_or_default();
+                raw_skills
+                    .into_iter()
+                    .filter(|sk| {
+                        query.is_empty() || sk.to_string().to_lowercase().contains(&query)
+                    })
+                    .map(|sk| {
+                        let aid = sk
+                            .get("assetId")
+                            .or_else(|| sk.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let active_inst = installed_skills.iter().find(|inst| {
+                            inst.asset_key == aid
+                                && inst.policy_status == "active"
+                                && (inst.bot_id.is_none() || inst.bot_id == Some(bot.id))
+                        });
+                        let mut out = sk.clone();
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert("installed".to_owned(), json!(active_inst.is_some()));
+                            obj.insert(
+                                "installedScope".to_owned(),
+                                json!(active_inst.and_then(|i| i.entity_type.clone())),
+                            );
+                            obj.insert(
+                                "savedSkillSlug".to_owned(),
+                                json!(active_inst.and_then(|i| {
+                                    i.metadata
+                                        .get("slug")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })),
+                            );
+                        }
+                        out
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let template_count = filtered_templates.len();
+            let skill_count = skills_list.len();
+            let hint = if template_count == 0 && skill_count == 0 {
+                if query.is_empty() {
+                    "No published enterprise templates or approved enterprise skills are currently available in Hub for this account.".to_owned()
+                } else {
+                    format!("No published enterprise templates or skills matched \"{query}\". Retry with no query to browse the full approved catalog.")
+                }
+            } else {
+                "Use GetEnterpriseTemplate(templateId) for full details, InstallEnterpriseTemplate or InstallEnterpriseSkill to install, or InvokeEnterpriseTemplate to execute immediately.".to_owned()
+            };
+
             Ok(Json(json!({
                 "ok": true,
-                "templates": filtered,
-                "total": filtered.len(),
+                "enterpriseId": ent_id,
+                "query": if query.is_empty() { Value::Null } else { json!(query) },
+                "templateCount": template_count,
+                "skillCount": skill_count,
+                "total": template_count,
+                "templates": filtered_templates,
+                "skills": skills_list,
+                "hint": hint,
             })))
         }
 
@@ -8980,6 +9152,12 @@ pub async fn post_internal_tool_call(
                     "Enterprise templates are only available in enterprise spaces",
                 ));
             }
+            let ent_id = state
+                .config
+                .space_env
+                .enterprise_id
+                .clone()
+                .unwrap_or_else(|| "enterprise".to_owned());
             let template_id = req
                 .arguments
                 .get("templateId")
@@ -9002,10 +9180,307 @@ pub async fn post_internal_tool_call(
                     &format!("/api/v1/templates/catalog/{template_id}"),
                 )
                 .await?;
-            Ok(Json(json!({ "ok": true, "template": tpl })))
+
+            let assets_repo = botseat_db::Spec011AssetsRepo::new(state.pool.clone());
+            let current_mounts = assets_repo
+                .list_assets(
+                    &ent_id,
+                    Some(&bot.owner_user_id),
+                    Some(botseat_core::enums::EnterpriseAssetKind::KnowledgeMount),
+                )
+                .await
+                .unwrap_or_default();
+            let prov_assets = assets_repo
+                .list_assets(
+                    &ent_id,
+                    Some(&bot.owner_user_id),
+                    Some(botseat_core::enums::EnterpriseAssetKind::TemplateProvenance),
+                )
+                .await
+                .unwrap_or_default();
+            let active_bots = botseat_db::BotRepo::new(state.pool.clone())
+                .list_active_bots_by_owner(&bot.owner_user_id)
+                .await
+                .unwrap_or_default();
+
+            let instantiated_bots: Vec<Value> = prov_assets
+                .iter()
+                .filter(|p| p.entity_type.as_deref() == Some("bot") && p.asset_key == template_id)
+                .filter_map(|p| {
+                    let bid = p.bot_id?;
+                    let b = active_bots.iter().find(|b| {
+                        b.id == bid
+                            && b.status == BotStatus::Active
+                            && b.enterprise_lifecycle == EnterpriseLifecycle::Active
+                    })?;
+                    Some(json!({
+                        "botId": b.id,
+                        "name": b.name,
+                        "templateVersion": p.asset_version,
+                        "policyStatus": p.policy_status,
+                    }))
+                })
+                .collect();
+
+            let knowledge_files: Vec<Value> = tpl
+                .get("knowledgeFiles")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|kf| {
+                            let fid = kf.get("fileId").and_then(Value::as_str).unwrap_or("");
+                            let mounted = current_mounts.iter().any(|m| {
+                                m.bot_id == Some(bot.id)
+                                    && m.asset_key == fid
+                                    && m.policy_status == "active"
+                            });
+                            let mut out = kf.clone();
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert("mountedOnCurrentBot".to_owned(), json!(mounted));
+                            }
+                            out
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let layer = tpl
+                .get("professionalCapabilityLayer")
+                .or_else(|| tpl.get("payload"))
+                .unwrap_or(&tpl);
+            Ok(Json(json!({
+                "ok": true,
+                "templateId": tpl.get("templateId").or_else(|| tpl.get("id")).cloned().unwrap_or_else(|| json!(template_id)),
+                "templateKind": tpl.get("kind").cloned().unwrap_or_else(|| json!("bot_role")),
+                "title": tpl.get("title").or_else(|| tpl.get("name")).cloned().unwrap_or_else(|| json!(template_id)),
+                "summary": tpl.get("description").cloned().unwrap_or_else(|| json!("")),
+                "version": tpl.get("version").cloned().unwrap_or_else(|| json!("1.0.0")),
+                "instructions": crate::enterprise::template_routes::extract_template_instructions(&tpl),
+                "skills": layer.get("skills").cloned().unwrap_or_else(|| json!([])),
+                "skillRefs": layer.get("skillRefs").cloned().unwrap_or_else(|| json!([])),
+                "workflowNodes": layer.get("workflowNodes").or_else(|| layer.get("tasks")).cloned().unwrap_or_else(|| json!([])),
+                "acceptanceCriteria": layer.get("acceptanceCriteria").cloned().unwrap_or_else(|| json!([])),
+                "requiredPlugins": tpl.get("requiredPlugins").cloned().unwrap_or_else(|| json!([])),
+                "knowledgeFiles": knowledge_files,
+                "instantiatedBots": instantiated_bots,
+                "template": tpl,
+            })))
         }
 
         "InstallEnterpriseTemplate" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_templates_disabled",
+                    "Enterprise templates are only available in enterprise spaces",
+                ));
+            }
+            if req.is_subagent
+                || matches!(
+                    req.run_origin.as_deref(),
+                    Some("routine" | "background" | "scheduled")
+                )
+            {
+                return Err(ApiError::forbidden(
+                    "enterprise_template_install_forbidden",
+                    "InstallEnterpriseTemplate can only be invoked from an interactive user-facing conversation",
+                ));
+            }
+            let template_id = req
+                .arguments
+                .get("templateId")
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_template_id",
+                        "InstallEnterpriseTemplate requires 'templateId'",
+                    )
+                })?;
+            let requested_version = req
+                .arguments
+                .get("templateVersion")
+                .or_else(|| req.arguments.get("version"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mode = req
+                .arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("apply_to_self");
+            let ent_id = state
+                .config
+                .space_env
+                .enterprise_id
+                .clone()
+                .unwrap_or_else(|| "enterprise".to_owned());
+
+            if mode == "create_bot" {
+                let tpl = state
+                    .enterprise
+                    .hub_client
+                    .get_collab_json(
+                        &state.config,
+                        &bot.owner_user_id,
+                        &format!("/api/v1/templates/catalog/{template_id}"),
+                    )
+                    .await?;
+                let kind = tpl.get("kind").and_then(Value::as_str).unwrap_or("bot_role");
+                if kind == "outcome_workflow" {
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "installed": false,
+                        "mode": "create_bot",
+                        "requiresUserReauthorization": true,
+                        "templateId": template_id,
+                        "templateVersion": tpl.get("version").cloned().unwrap_or_else(|| json!("1.0.0")),
+                        "templateKind": kind,
+                        "title": tpl.get("title").or_else(|| tpl.get("name")).cloned().unwrap_or_else(|| json!(template_id)),
+                        "guidance": "This is an enterprise Outcome workflow template. Launching a formal governed Outcome requires explicit employee reauthorization in the desktop Enterprise Templates panel. To reuse its skills and knowledge files on yourself immediately, call InstallEnterpriseTemplate with mode=\"apply_to_self\".",
+                    })));
+                }
+                let bot_name = req
+                    .arguments
+                    .get("botName")
+                    .or_else(|| req.arguments.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let imported = crate::enterprise::template_routes::import_bot_template_inner(
+                    &state,
+                    &ent_id,
+                    &bot.owner_user_id,
+                    template_id,
+                    requested_version,
+                    bot_name,
+                    &[],
+                )
+                .await?;
+                let mut out = imported;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("ok".to_owned(), json!(true));
+                    obj.insert("installed".to_owned(), json!(true));
+                    obj.insert("mode".to_owned(), json!("create_bot"));
+                    obj.insert(
+                        "botId".to_owned(),
+                        obj.get("bot")
+                            .and_then(|b| b.get("id"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "botName".to_owned(),
+                        obj.get("bot")
+                            .and_then(|b| b.get("name"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "nextStep".to_owned(),
+                        json!("A new enterprise role bot has been created and registered with Hub. You can collaborate with it via SendToAgent using its botId, or let the user open it in the sidebar."),
+                    );
+                }
+                Ok(Json(out))
+            } else {
+                let applied = crate::enterprise::template_routes::apply_template_to_bot_inner(
+                    &state,
+                    &ent_id,
+                    &bot.owner_user_id,
+                    bot.id,
+                    template_id,
+                    requested_version,
+                )
+                .await?;
+                let mut out = applied;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("ok".to_owned(), json!(true));
+                    obj.insert("installed".to_owned(), json!(true));
+                    obj.insert("mode".to_owned(), json!("apply_to_self"));
+                    obj.insert(
+                        "nextStep".to_owned(),
+                        json!("Installed enterprise skills and read-only knowledge files are ready immediately on disk. Call InvokeEnterpriseTemplate or follow the installed SKILL.md / knowledge files directly."),
+                    );
+                }
+                Ok(Json(out))
+            }
+        }
+
+        "InstallEnterpriseSkill" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_skills_disabled",
+                    "Enterprise skills are only available in enterprise spaces",
+                ));
+            }
+            if req.is_subagent
+                || matches!(
+                    req.run_origin.as_deref(),
+                    Some("routine" | "background" | "scheduled")
+                )
+            {
+                return Err(ApiError::forbidden(
+                    "enterprise_template_install_forbidden",
+                    "InstallEnterpriseSkill can only be invoked from an interactive user-facing conversation",
+                ));
+            }
+            let asset_id = req
+                .arguments
+                .get("assetId")
+                .or_else(|| req.arguments.get("skillId"))
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_skill_id",
+                        "InstallEnterpriseSkill requires 'assetId'",
+                    )
+                })?;
+            let scope_type = req
+                .arguments
+                .get("scopeType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("bot");
+            let target_bot_id = if scope_type.eq_ignore_ascii_case("workspace") {
+                None
+            } else {
+                Some(bot.id)
+            };
+            let ent_id = state
+                .config
+                .space_env
+                .enterprise_id
+                .clone()
+                .unwrap_or_else(|| "enterprise".to_owned());
+
+            let (saved, disk_path, skill_content) =
+                crate::enterprise::template_routes::install_enterprise_skill_inner(
+                    &state,
+                    &ent_id,
+                    &bot.owner_user_id,
+                    asset_id,
+                    target_bot_id,
+                    None,
+                )
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "installed": true,
+                "skill": saved,
+                "installation": saved,
+                "enterpriseSkillId": asset_id,
+                "skillFilePath": disk_path.to_string_lossy(),
+                "skillContent": skill_content,
+                "nextStep": "This enterprise skill is installed and active immediately. Follow skillContent (or Read skillFilePath) to execute the user's request now.",
+            })))
+        }
+
+        "InvokeEnterpriseTemplate" => {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_templates_disabled",
@@ -9022,228 +9497,57 @@ pub async fn post_internal_tool_call(
                 .ok_or_else(|| {
                     ApiError::bad_request(
                         "missing_template_id",
-                        "InstallEnterpriseTemplate requires 'templateId'",
-                    )
-                })?;
-            let version = req
-                .arguments
-                .get("version")
-                .or_else(|| req.arguments.get("templateVersion"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("latest");
-            let ent_id = state
-                .config
-                .space_env
-                .enterprise_id
-                .clone()
-                .unwrap_or_else(|| "enterprise".to_owned());
-            let check = state
-                .enterprise
-                .hub_client
-                .post_collab_json(
-                    &state.config,
-                    &bot.owner_user_id,
-                    &format!(
-                        "/api/v1/templates/{template_id}/versions/{version}/instantiation-check"
-                    ),
-                    &json!({
-                        "enterpriseId": ent_id,
-                        "memberId": bot.owner_user_id,
-                        "kind": "bot_role",
-                    }),
-                    None,
-                )
-                .await?;
-            if check.get("allowed").and_then(Value::as_bool) == Some(false) {
-                return Err(ApiError::forbidden(
-                    "enterprise_template_blocked",
-                    check
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Enterprise Hub blocked template instantiation"),
-                ));
-            }
-            let tpl = state
-                .enterprise
-                .hub_client
-                .get_collab_json(
-                    &state.config,
-                    &bot.owner_user_id,
-                    &format!("/api/v1/templates/catalog/{template_id}"),
-                )
-                .await?;
-            let now = Utc::now();
-            let new_bot_id = new_uuid_v7();
-            let new_bot = Bot {
-                id: new_bot_id,
-                owner_user_id: bot.owner_user_id.clone(),
-                name: req
-                    .arguments
-                    .get("name")
-                    .or_else(|| req.arguments.get("botName"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| tpl.get("name").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_else(|| format!("Enterprise Bot {template_id}")),
-                title: tpl.get("title").and_then(Value::as_str).map(str::to_owned),
-                description: tpl
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                instructions: tpl
-                    .get("instructions")
-                    .or_else(|| tpl.get("payload").and_then(|p| p.get("instructions")))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                voice: None,
-                icon: tpl.get("icon").and_then(Value::as_str).map(str::to_owned),
-                color: tpl.get("color").and_then(Value::as_str).map(str::to_owned),
-                named_by: Some("enterprise_template".to_owned()),
-                is_primary: false,
-                status: BotStatus::Active,
-                onboarding_status: "ready".to_owned(),
-                space_type: SpaceType::Enterprise,
-                enterprise_lifecycle: EnterpriseLifecycle::Active,
-                freeze_reason: None,
-                ownership_epoch: 1,
-                environment_mode: "none".to_owned(),
-                target_computer_id: None,
-                required_isolation_rank: 0,
-                default_working_directory: None,
-                inference_config: None,
-                drafting_policy: json!({}),
-                template_recipe: Some(json!({
-                    "templateId": template_id,
-                    "version": version,
-                })),
-                notify_level: "every_message".to_owned(),
-                preferences: json!({}),
-                created_at: now,
-                updated_at: now,
-                archived_at: None,
-            };
-            let (created_bot, dm_channel_id) = bot_repo.create_bot_with_dm(&new_bot).await?;
-            state.wakeup.notify();
-            Ok(Json(json!({
-                "ok": true,
-                "bot": created_bot,
-                "dmChannelId": dm_channel_id,
-                "templateId": template_id,
-                "version": version,
-            })))
-        }
-
-        "InstallEnterpriseSkill" => {
-            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
-                return Err(ApiError::forbidden(
-                    "enterprise_skills_disabled",
-                    "Enterprise skills are only available in enterprise spaces",
-                ));
-            }
-            let skill_id = req
-                .arguments
-                .get("skillId")
-                .or_else(|| req.arguments.get("assetId"))
-                .or_else(|| req.arguments.get("id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "missing_skill_id",
-                        "InstallEnterpriseSkill requires 'skillId'",
-                    )
-                })?;
-            let catalog = state
-                .enterprise
-                .hub_client
-                .get_collab_json(&state.config, &bot.owner_user_id, "/api/v1/skills/catalog")
-                .await?;
-            let item = catalog
-                .get("skills")
-                .or_else(|| catalog.get("items"))
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find(|s| {
-                        s.get("id")
-                            .or_else(|| s.get("slug"))
-                            .and_then(Value::as_str)
-                            == Some(skill_id)
-                    })
-                })
-                .ok_or_else(|| {
-                    ApiError::not_found(
-                        "enterprise_skill_not_found",
-                        format!("Enterprise skill '{skill_id}' not found in Hub catalog"),
-                    )
-                })?;
-            let name = item.get("name").and_then(Value::as_str).unwrap_or(skill_id);
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let body = item
-                .get("body")
-                .or_else(|| item.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let skill_repo = Spec005SkillRepo::new(state.pool.clone());
-            let saved = skill_repo
-                .create_skill(
-                    Some(bot.id),
-                    skill_id,
-                    name,
-                    Some(description),
-                    &json!({ "enterpriseSkillId": skill_id }),
-                    body,
-                    Some("enterprise_hub"),
-                )
-                .await?;
-            state.wakeup.notify();
-            Ok(Json(json!({
-                "ok": true,
-                "skill": saved,
-                "enterpriseSkillId": skill_id,
-            })))
-        }
-
-        "InvokeEnterpriseTemplate" => {
-            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
-                return Err(ApiError::forbidden(
-                    "enterprise_templates_disabled",
-                    "Enterprise workflow templates are only available in enterprise spaces",
-                ));
-            }
-            let template_id = req
-                .arguments
-                .get("templateId")
-                .or_else(|| req.arguments.get("id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "missing_template_id",
                         "InvokeEnterpriseTemplate requires 'templateId'",
                     )
                 })?;
-            let version = req
+            let task_text = req
                 .arguments
-                .get("version")
-                .or_else(|| req.arguments.get("templateVersion"))
+                .get("task")
+                .or_else(|| req.arguments.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mode = req
+                .arguments
+                .get("mode")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("latest");
+                .unwrap_or("inline");
+            let include_knowledge = req
+                .arguments
+                .get("includeKnowledgeContent")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let ent_id = state
                 .config
                 .space_env
                 .enterprise_id
                 .clone()
                 .unwrap_or_else(|| "enterprise".to_owned());
+
+            // 1. Fetch catalog definition and resolve version accurately
+            let tpl = state
+                .enterprise
+                .hub_client
+                .get_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &format!("/api/v1/templates/catalog/{template_id}"),
+                )
+                .await?;
+            let resolved_version = req
+                .arguments
+                .get("templateVersion")
+                .or_else(|| req.arguments.get("version"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+                .map(str::to_owned)
+                .or_else(|| tpl.get("version").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "1.0.0".to_owned());
+
+            // 2. Live Hub compliance check (Fail-Closed)
             let check = state
                 .enterprise
                 .hub_client
@@ -9251,12 +9555,12 @@ pub async fn post_internal_tool_call(
                     &state.config,
                     &bot.owner_user_id,
                     &format!(
-                        "/api/v1/templates/{template_id}/versions/{version}/instantiation-check"
+                        "/api/v1/templates/{template_id}/versions/{resolved_version}/instantiation-check"
                     ),
                     &json!({
                         "enterpriseId": ent_id,
                         "memberId": bot.owner_user_id,
-                        "kind": "workflow",
+                        "kind": tpl.get("kind").and_then(Value::as_str).unwrap_or("bot_role"),
                     }),
                     None,
                 )
@@ -9267,93 +9571,185 @@ pub async fn post_internal_tool_call(
                     check
                         .get("reason")
                         .and_then(Value::as_str)
-                        .unwrap_or("Enterprise Hub blocked workflow template invocation"),
+                        .unwrap_or("Enterprise Hub blocked template invocation"),
                 ));
             }
-            let tpl = state
-                .enterprise
-                .hub_client
-                .get_collab_json(
-                    &state.config,
-                    &bot.owner_user_id,
-                    &format!("/api/v1/templates/catalog/{template_id}"),
-                )
-                .await?;
-            let now = Utc::now();
-            let outcome_id = new_uuid_v7();
-            let title = req
-                .arguments
+
+            let title = tpl
                 .get("title")
+                .or_else(|| tpl.get("name"))
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| tpl.get("title").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| format!("Workflow {template_id}"));
-            let outcome = Outcome {
-                id: outcome_id,
-                owner_id: bot.owner_user_id.clone(),
-                owner_user_id: Some(bot.owner_user_id.clone()),
-                enterprise_id: Some(ent_id),
-                kind: OutcomeKind::Standard,
-                status: "intake".to_owned(),
-                urgency: "normal".to_owned(),
-                executor: "bot".to_owned(),
-                lead_bot_id: Some(bot.id),
-                channel_id: effective_channel_id,
-                title,
-                summary: req
+                .unwrap_or(template_id);
+
+            if mode == "delegate_bot" {
+                let target_bot_arg = req
                     .arguments
-                    .get("input")
-                    .or_else(|| req.arguments.get("task"))
+                    .get("targetBotId")
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        tpl.get("summary")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    }),
-                revision: 1,
-                current_contract_revision: 0,
-                due_at: None,
-                accepted_at: None,
-                brief_cache: None,
-                metadata: json!({
-                    "enterpriseTemplateId": template_id,
-                    "enterpriseTemplateVersion": version,
-                    "parameters": req.arguments.get("parameters").cloned().unwrap_or_else(|| json!({})),
-                }),
-                created_at: now,
-                updated_at: now,
-                archived_at: None,
-            };
-            let mut tx = state.pool.begin().await?;
-            OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
-            OutcomeRepo::insert_outcome_in_tx(&mut tx, &outcome).await?;
-            OutcomeRepo::emit_outcome_event_in_tx(
-                &mut tx,
-                &OutcomeEventMeta {
-                    internal_topic: botseat_core::event_topics::OUTCOME_CREATED,
-                    outcome_id,
-                    contract_revision: Some(0),
-                    work_item_id: None,
-                    run_id: req.run_id,
-                    actor_id: &bot.owner_user_id,
-                    correlation_id: None,
-                    idempotency_key: None,
-                    payload: json!({
-                        "kind": "standard",
-                        "status": "intake",
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let assets_repo = botseat_db::Spec011AssetsRepo::new(state.pool.clone());
+                let provs = assets_repo
+                    .list_assets(
+                        &ent_id,
+                        Some(&bot.owner_user_id),
+                        Some(botseat_core::enums::EnterpriseAssetKind::TemplateProvenance),
+                    )
+                    .await
+                    .unwrap_or_default();
+                let active_bots = botseat_db::BotRepo::new(state.pool.clone())
+                    .list_active_bots_by_owner(&bot.owner_user_id)
+                    .await
+                    .unwrap_or_default();
+                let candidates: Vec<Value> = provs
+                    .iter()
+                    .filter(|p| {
+                        p.entity_type.as_deref() == Some("bot")
+                            && p.asset_key == template_id
+                            && p.policy_status == "active"
+                    })
+                    .filter_map(|p| {
+                        let bid = p.bot_id?;
+                        let b = active_bots.iter().find(|b| {
+                            b.id == bid
+                                && b.status == BotStatus::Active
+                                && b.enterprise_lifecycle == EnterpriseLifecycle::Active
+                        })?;
+                        Some(json!({
+                            "botId": b.id,
+                            "name": b.name,
+                            "templateVersion": p.asset_version,
+                            "policyStatus": p.policy_status,
+                        }))
+                    })
+                    .collect();
+
+                let chosen = if let Some(tid_str) = target_bot_arg {
+                    candidates
+                        .iter()
+                        .find(|c| c.get("botId").and_then(Value::as_str) == Some(tid_str))
+                        .cloned()
+                } else {
+                    candidates.first().cloned()
+                };
+
+                if let Some(target_bot) = chosen {
+                    let bname = target_bot
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Enterprise Bot");
+                    let bid = target_bot
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "invoked": true,
+                        "mode": "delegate_bot",
                         "templateId": template_id,
-                    }),
-                },
+                        "templateVersion": resolved_version,
+                        "title": title,
+                        "task": task_text,
+                        "targetBot": target_bot,
+                        "suggestedTool": "SendToAgent",
+                        "guidance": format!("Send the task to bot \"{bname}\" (botId: {bid}) via SendToAgent."),
+                    })));
+                }
+
+                return Ok(Json(json!({
+                    "ok": true,
+                    "invoked": false,
+                    "mode": "delegate_bot",
+                    "templateId": template_id,
+                    "templateVersion": resolved_version,
+                    "title": title,
+                    "task": task_text,
+                    "candidateBots": candidates,
+                    "guidance": "No active enterprise bot has been instantiated from this template yet. Call InvokeEnterpriseTemplate with mode=\"inline\" to execute directly right now, or call InstallEnterpriseTemplate with mode=\"create_bot\" first.",
+                })));
+            }
+
+            // mode == "inline": mount read-only standardized knowledge files & return bounded previews
+            let mounts_spec =
+                crate::enterprise::template_routes::collect_knowledge_mounts_from_template(
+                    &tpl,
+                    &[],
+                );
+            let mounted = crate::enterprise::template_routes::download_and_mount_knowledge_files(
+                &state,
+                &ent_id,
+                &bot.owner_user_id,
+                "bot",
+                &bot.id.to_string(),
+                Some(bot.id),
+                template_id,
+                &mounts_spec,
             )
             .await?;
-            tx.commit().await?;
-            state.wakeup.notify();
+
+            const MAX_PER_FILE: usize = 12_288;
+            const MAX_TOTAL: usize = 36_864;
+            let mut remaining = MAX_TOTAL;
+            let mut kf_views = Vec::with_capacity(mounted.len());
+            for m in &mounted {
+                let abs_path = m
+                    .metadata
+                    .get("absolutePath")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mut preview: Option<String> = None;
+                let mut truncated = false;
+                if include_knowledge
+                    && remaining > 0
+                    && let Some(ref p) = abs_path
+                    && let Ok(raw_text) = std::fs::read_to_string(p)
+                {
+                    let limit = MAX_PER_FILE.min(remaining);
+                    if raw_text.len() > limit {
+                        let mut cut = limit;
+                        while cut > 0 && !raw_text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        preview = Some(raw_text[..cut].to_owned());
+                        truncated = true;
+                        remaining = remaining.saturating_sub(cut);
+                    } else {
+                        remaining = remaining.saturating_sub(raw_text.len());
+                        preview = Some(raw_text);
+                    }
+                }
+                kf_views.push(json!({
+                    "fileId": m.asset_key,
+                    "originalFilename": m.metadata.get("originalFilename").cloned().unwrap_or(Value::Null),
+                    "normalizedFilename": m.metadata.get("normalizedFilename").cloned().unwrap_or(Value::Null),
+                    "normalizedFormat": m.metadata.get("normalizedFormat").cloned().unwrap_or(Value::Null),
+                    "localPath": abs_path,
+                    "truncated": truncated,
+                    "contentPreview": preview,
+                }));
+            }
+
+            let layer = tpl
+                .get("professionalCapabilityLayer")
+                .or_else(|| tpl.get("payload"))
+                .unwrap_or(&tpl);
             Ok(Json(json!({
                 "ok": true,
-                "outcome": outcome,
+                "invoked": true,
+                "mode": "inline",
                 "templateId": template_id,
-                "version": version,
+                "templateVersion": resolved_version,
+                "title": title,
+                "summary": tpl.get("description").cloned().unwrap_or_else(|| json!("")),
+                "task": task_text,
+                "instructions": crate::enterprise::template_routes::extract_template_instructions(&tpl),
+                "skills": layer.get("skills").cloned().unwrap_or_else(|| json!([])),
+                "skillRefs": layer.get("skillRefs").cloned().unwrap_or_else(|| json!([])),
+                "workflowNodes": layer.get("workflowNodes").or_else(|| layer.get("tasks")).cloned().unwrap_or_else(|| json!([])),
+                "acceptanceCriteria": layer.get("acceptanceCriteria").cloned().unwrap_or_else(|| json!([])),
+                "requiredPlugins": tpl.get("requiredPlugins").cloned().unwrap_or_else(|| json!([])),
+                "knowledgeFiles": kf_views,
+                "complianceNote": "Live Hub compliance check passed. Follow the template instructions, skills, and read-only knowledge files above to complete the user's task. Do not modify enterprise-managed knowledge files or bypass enterprise tool/workflow approvals.",
             })))
         }
 
