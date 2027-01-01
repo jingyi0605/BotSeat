@@ -468,7 +468,7 @@ export const ZH_CN = {
   appearanceLight: "Ceramic 浅色",
   appearanceDark: "Obsidian 深色",
   glassLiquid: "液态玻璃",
-  glassSolid: "实色降级",
+  glassSolid: "实色兼容",
 
   // Chat & Interactive Cards (Task 2.2)
   chatHeaderSub: "实时状态已与服务端同步",

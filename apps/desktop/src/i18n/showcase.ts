@@ -7,7 +7,7 @@ export const SHOWCASE_MESSAGES = {
     themeLight: "Ceramic 浅色",
     themeDark: "Obsidian 深色",
     glassLiquid: "液态玻璃",
-    glassSolid: "实色降级",
+    glassSolid: "实色兼容",
     accentLabel: "强调色",
     accentBlack: "曜石黑",
     accentBlue: "钴蓝",
@@ -56,7 +56,7 @@ export const SHOWCASE_MESSAGES = {
     modalTitle: "确认切回个人空间",
     modalDesc: "切回个人空间将清空当前企业会话缓存与内存状态，不会带走企业凭据与任务。",
     modalBody:
-      "弹窗使用 .bs-glass-overlay 承载 24px 高斯模糊、20px 同心圆角与顶部 Fresnel 高光；开启实色降级后自动回退为高对比度实色面板。按 Esc 或点击遮罩即可关闭。",
+      "弹窗使用 .bs-glass-overlay 承载 24px 高斯模糊、20px 同心圆角与顶部 Fresnel 高光；开启实色兼容后自动回退为高对比度实色面板。按 Esc 或点击遮罩即可关闭。",
     modalCancel: "取消",
     modalConfirm: "确认切换",
     dangerModalTitle: "删除机器人「合同审阅 Lex」？",
