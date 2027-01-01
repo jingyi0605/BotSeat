@@ -1,9 +1,10 @@
-import { useState, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   CalendarDays,
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   CircleCheck,
   CirclePlay,
@@ -313,6 +314,97 @@ export function GuidePanel({ locale }: { locale: Locale }) {
     </ol>
   );
 }
+const UPCOMING_WINDOWS = [
+  [7, "goUpcoming7Days", "goUpcoming7DaysShort"],
+  [15, "goUpcoming15Days", "goUpcoming15DaysShort"],
+  [30, "goUpcoming30Days", "goUpcoming30DaysShort"],
+] as const;
+
+type UpcomingWindow = (typeof UPCOMING_WINDOWS)[number][0];
+
+function UpcomingRangeFilter({
+  value,
+  locale,
+  onChange,
+}: {
+  value: UpcomingWindow;
+  locale: Locale;
+  onChange: (days: UpcomingWindow) => void;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const activeLabel =
+    UPCOMING_WINDOWS.find(([days]) => days === value)?.[1] ?? "goUpcoming7Days";
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, [open]);
+
+  return (
+    <div
+      ref={rootRef}
+      className="go-upcoming-filter"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !open) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }}
+    >
+      <div
+        className="go-upcoming-filter-panel"
+        id={panelId}
+        inert={!open}
+        aria-hidden={!open}
+      >
+        <div
+          className="go-upcoming-filter-options"
+          role="group"
+          aria-label={t("goUpcomingRange")}
+        >
+          {UPCOMING_WINDOWS.map(([days, , optionLabel]) => (
+            <button
+              key={days}
+              type="button"
+              aria-pressed={value === days}
+              onClick={() => {
+                onChange(days);
+                setOpen(false);
+                triggerRef.current?.focus();
+              }}
+            >
+              {t(optionLabel)}
+            </button>
+          ))}
+        </div>
+      </div>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="go-link go-upcoming-filter-trigger"
+        aria-label={`${t("goUpcomingRange")}: ${t(activeLabel)}`}
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <ChevronLeft size={14} aria-hidden />
+        <span>{t(activeLabel)}</span>
+      </button>
+    </div>
+  );
+}
+
 export function GoalDashboard({
   ctx,
   groups,
@@ -337,6 +429,7 @@ export function GoalDashboard({
   const [expanded, setExpanded] = useState(false);
   const [history, setHistory] = useState(false);
   const progress = useRef<HTMLElement>(null);
+  const [upcomingDays, setUpcomingDays] = useState<UpcomingWindow>(7);
   const [showUpcoming, setShowUpcoming] = useState(false);
   const [showWork, setShowWork] = useState(false);
   const goals = all.filter(isGoal);
@@ -355,13 +448,15 @@ export function GoalDashboard({
     (item) => history || localDate(item.updatedAt) >= shift(now, -7),
   );
   const attending = new Set(attention);
+  const upcomingHorizon = shift(now, upcomingDays + 1).getTime();
   const upcoming = all
     .filter(
       (o) =>
         when(o) &&
         !finished(o) &&
         !attending.has(o) &&
-        timestamp(o) >= now.getTime(),
+        timestamp(o) >= now.getTime() &&
+        timestamp(o) < upcomingHorizon,
     )
     .sort((a, b) => timestamp(a) - timestamp(b));
   const completionTime = (o: OutcomeRecord) =>
@@ -496,19 +591,31 @@ export function GoalDashboard({
         </section>
         <section className="go-section go-upcoming">
           <Heading label={t("goUpcoming")} count={upcoming.length}>
-            {upcoming.length > 5
-              ? link(
-                  () => setShowUpcoming(!showUpcoming),
-                  showUpcoming ? "goCollapse" : "goShowAll",
-                )
-              : link(() => navigate("goalCalendar"))}
+            <UpcomingRangeFilter
+              value={upcomingDays}
+              locale={locale}
+              onChange={(days) => {
+                setUpcomingDays(days);
+                setShowUpcoming(false);
+              }}
+            />
           </Heading>
           {upcoming.length ? (
-            <GoalRows
-              ctx={ctx}
-              upcoming
-              items={showUpcoming ? upcoming : upcoming.slice(0, 5)}
-            />
+            <>
+              <GoalRows
+                ctx={ctx}
+                upcoming
+                items={showUpcoming ? upcoming : upcoming.slice(0, 5)}
+              />
+              {upcoming.length > 5 && (
+                <div className="go-upcoming-more">
+                  {link(
+                    () => setShowUpcoming(!showUpcoming),
+                    showUpcoming ? "goCollapse" : "goShowAll",
+                  )}
+                </div>
+              )}
+            </>
           ) : (
             empty("goNoDates", CalendarDays)
           )}
