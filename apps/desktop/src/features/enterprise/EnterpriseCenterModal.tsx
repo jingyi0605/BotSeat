@@ -4,11 +4,9 @@ import {
   BookOpen,
   Contact,
   FolderKanban,
-  FileUp,
   Hash,
   PackageOpen,
   Send,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -18,16 +16,13 @@ import type { Locale } from "../../lib/theme";
 import type { DraftColleague } from "../../lib/chat-drafts";
 import type { BotSummary } from "../../lib/types";
 import type { EntKey } from "../../i18n/enterprise";
-import { AutoAcceptPanel } from "./AutoAcceptPanel";
 import { ChannelsPanel } from "./ChannelsPanel";
 import { createEnterpriseClient } from "./client";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { DirectoryPanel } from "./DirectoryPanel";
 import { HandoverPanel } from "./HandoverPanel";
-import { ProjectSpacesPanel } from "./ProjectSpacesPanel";
-import { SubmissionPanel } from "./SubmissionPanel";
 import { TemplateCenterPanel } from "./TemplateCenterPanel";
-import { useEntT } from "./shared";
+import { EnterpriseModalCloseContext, useEntT } from "./shared";
 import { ProjectSpacesCenter } from "./ProjectSpacesCenter";
 
 export type EnterprisePanelId =
@@ -35,22 +30,16 @@ export type EnterprisePanelId =
   | "projects"
   | "directory"
   | "channels"
-  | "rules"
   | "templates"
-  | "submit"
-  | "handover"
-  | "project-spaces";
+  | "handover";
 
 const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
   { id: "delegations", icon: Send, label: "navDelegations" },
   { id: "projects", icon: FolderKanban, label: "navProjects" },
   { id: "directory", icon: Contact, label: "navDirectory" },
   { id: "channels", icon: Hash, label: "navChannels" },
-  { id: "rules", icon: ShieldCheck, label: "navRules" },
   { id: "templates", icon: BookOpen, label: "navTemplates" },
-  { id: "submit", icon: FileUp, label: "navSubmit" },
   { id: "handover", icon: PackageOpen, label: "navHandover" },
-  { id: "project-spaces", icon: FolderKanban, label: "navProjectSpaces" },
 ];
 
 export interface EnterpriseCenterModalProps {
@@ -168,91 +157,89 @@ export function EnterpriseCenterModal({
           </aside>
 
           <section className="bs-settings-body">
-            <IconButton
-              label={t("closeCenter")}
-              size="sm"
-              pill
-              onClick={() => onOpenChange(false)}
-              className="absolute right-3 top-3 z-10"
-            >
-              <X strokeWidth={1.75} />
-            </IconButton>
-            <div className="bs-settings-scroll">
-              <div key={panel} className="bs-settings-view-enter mx-auto max-w-[720px]">
-                {enterprisePaused ? (
-                  <Banner tone="warning" className="mb-4" data-testid="enterprise-paused-banner">
-                    {t("pausedBanner")}
-                  </Banner>
-                ) : null}
-                {!client ? (
-                  <Banner tone="info" data-testid="enterprise-demo-unsupported">
-                    {t("demoUnsupported")}
-                  </Banner>
-                ) : panel === "projects" ? (
-                  <ProjectSpacesPanel client={client} t={t} locale={locale} paused={enterprisePaused}
-                    primary={bots.find((b) => b.isPrimary)} onOpenBot={openBot} refreshSeq={refreshSeq} />
-                ) : panel === "delegations" ? (
-                  <DelegationsPanel
-                    client={client}
-                    t={t}
-                    locale={locale}
-                    bots={bots}
-                    paused={enterprisePaused}
-                    refreshSeq={refreshSeq}
-                    onChat={startChat}
-                    composeFor={composeFor}
-                    onComposeHandled={() => setComposeFor(null)}
-                    onChanged={changed}
-                  />
-                ) : panel === "directory" ? (
-                  <DirectoryPanel
-                    onChat={startChat}
-                    client={client}
-                    t={t}
-                    paused={enterprisePaused}
-                    onDelegate={(userId) => {
-                      setComposeFor(userId);
-                      setPanel("delegations");
-                    }}
-                  />
-                ) : panel === "channels" ? (
-                  <ChannelsPanel client={client} t={t} locale={locale} paused={enterprisePaused} />
-                ) : panel === "rules" ? (
-                  <AutoAcceptPanel client={client} t={t} locale={locale} bots={bots} paused={enterprisePaused} />
-                ) : panel === "templates" ? (
-                  <TemplateCenterPanel
-                    client={client}
-                    t={t}
-                    locale={locale}
-                    paused={enterprisePaused}
-                    onOpenBot={openBot}
-                    onChanged={changed}
-                  />
-                ) : panel === "submit" ? (
-                  <SubmissionPanel client={client} t={t} locale={locale} bots={bots} paused={enterprisePaused} />
-                ) : panel === "project-spaces" ? (
-                  <ProjectSpacesCenter
-                    client={client}
-                    t={t}
-                    locale={locale}
-                    bots={bots}
-                    paused={enterprisePaused}
-                    refreshSeq={refreshSeq}
-                    focusProjectId={focusProjectId}
-                    onOpenProjectChat={openProjectChat}
-                    onChanged={changed}
-                  />
-                ) : (
-                  <HandoverPanel
-                    client={client}
-                    t={t}
-                    locale={locale}
-                    paused={enterprisePaused}
-                    refreshSeq={refreshSeq}
-                    onOpenBot={openBot}
-                  />
-                )}
-              </div>
+            {!client ? (
+              <IconButton
+                label={t("closeCenter")}
+                size="sm"
+                pill
+                onClick={() => onOpenChange(false)}
+                className="absolute right-4 top-4 z-10"
+              >
+                <X strokeWidth={1.75} />
+              </IconButton>
+            ) : null}
+            <div className="bs-settings-scroll bs-enterprise-scroll">
+              <EnterpriseModalCloseContext.Provider value={() => onOpenChange(false)}>
+                <div key={panel} className="bs-settings-view-enter mx-auto max-w-[720px]">
+                  {enterprisePaused ? (
+                    <Banner tone="warning" className="mt-5 mb-2" data-testid="enterprise-paused-banner">
+                      {t("pausedBanner")}
+                    </Banner>
+                  ) : null}
+                  {!client ? (
+                    <Banner tone="info" className="mt-6" data-testid="enterprise-demo-unsupported">
+                      {t("demoUnsupported")}
+                    </Banner>
+                  ) : panel === "projects" ? (
+                    <ProjectSpacesCenter
+                      client={client}
+                      t={t}
+                      locale={locale}
+                      bots={bots}
+                      paused={enterprisePaused}
+                      refreshSeq={refreshSeq}
+                      focusProjectId={focusProjectId}
+                      onOpenProjectChat={openProjectChat}
+                      onChanged={changed}
+                    />
+                  ) : panel === "delegations" ? (
+                    <DelegationsPanel
+                      client={client}
+                      t={t}
+                      locale={locale}
+                      bots={bots}
+                      paused={enterprisePaused}
+                      refreshSeq={refreshSeq}
+                      onChat={startChat}
+                      composeFor={composeFor}
+                      onComposeHandled={() => setComposeFor(null)}
+                      onChanged={changed}
+                    />
+                  ) : panel === "directory" ? (
+                    <DirectoryPanel
+                      onChat={startChat}
+                      client={client}
+                      t={t}
+                      paused={enterprisePaused}
+                      onDelegate={(userId) => {
+                        setComposeFor(userId);
+                        setPanel("delegations");
+                      }}
+                    />
+                  ) : panel === "channels" ? (
+                    <ChannelsPanel client={client} t={t} locale={locale} paused={enterprisePaused} />
+                  ) : panel === "templates" ? (
+                    <TemplateCenterPanel
+                      client={client}
+                      t={t}
+                      locale={locale}
+                      bots={bots}
+                      paused={enterprisePaused}
+                      onOpenBot={openBot}
+                      onChanged={changed}
+                    />
+                  ) : (
+                    <HandoverPanel
+                      client={client}
+                      t={t}
+                      locale={locale}
+                      paused={enterprisePaused}
+                      refreshSeq={refreshSeq}
+                      onOpenBot={openBot}
+                    />
+                  )}
+                </div>
+              </EnterpriseModalCloseContext.Provider>
             </div>
           </section>
         </DialogPrimitive.Content>

@@ -2578,12 +2578,12 @@ export function WorkspaceShell({
                       data-testid="account-menu-project-spaces"
                       onSelect={() => {
                         setEnterpriseCenterFocusProjectId(null);
-                        setEnterpriseCenterPanel("project-spaces");
+                        setEnterpriseCenterPanel("projects");
                         setEnterpriseCenterOpen(true);
                         closeSidebarOnMobile();
                       }}
                     >
-                      {entTranslate(locale, "navProjectSpaces")}
+                      {entTranslate(locale, "navProjects")}
                     </DropdownMenuItem>
                   )}
                   {isEnterprise && session?.mode === "demo" && (
@@ -2845,7 +2845,7 @@ export function WorkspaceShell({
                 onOpenInspector={() => setInspectorOpen(true)}
                 onOpenProjectSpaces={(pid) => {
                   setEnterpriseCenterFocusProjectId(pid);
-                  setEnterpriseCenterPanel("project-spaces");
+                  setEnterpriseCenterPanel("projects");
                   setEnterpriseCenterOpen(true);
                 }}
                 onDeliverySavedToKnowledge={() => {

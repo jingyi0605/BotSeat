@@ -33,6 +33,7 @@ use crate::sandbox::{
     AgentHomeStore, BillingGuardrailAction, SandboxDriverRegistry, SandboxExecutionDriver,
     SandboxInstanceHandle, build_driver_from_computer, evaluate_billing_guardrails,
 };
+use crate::spec005::relay::BotWakeQueueHandler;
 use crate::voice::{
     GroupVoiceSettlementNotifier, HttpGroupVoiceSettlementNotifier, HttpVoiceReplyReadyNotifier,
     VoiceReplyReadyNotifier,
@@ -822,11 +823,11 @@ impl JobHandler for AgentTurnJobHandler {
 /// Multiplexes `JobQueueName::BotWake` jobs cleanly across Spec 007 (`AgentTurnJobHandler`)
 /// and Spec 005 (`BotWakeQueueHandler`) without mutual overwrite or dead-lettering:
 /// - Payloads with `runId` + `botId` + `ownerUserId` route to Spec 007 `AgentTurnJobHandler`;
-/// - Payloads with Spec 005 `kind` (`channel_round` / `subagent_run` / `user_turn` /
-///   `question_answered` / `memory_curation` / `bot_greeting` / `bot_a2a_reply`) route to Spec 005
-///   `BotWakeQueueHandler`;
-/// - Other pure wake notifications (e.g. `shell_completion`, `panel_approval_rejected`) are
-///   acknowledged and complete cleanly with `Ok(())`.
+/// - Payloads whose `kind` matches `BotWakeQueueHandler::handles_kind` (including
+///   `enterprise_project_turn`, `project_mention`, `channel_round`, `user_turn`, etc.) route to
+///   Spec 005 `BotWakeQueueHandler`;
+/// - Other pure wake notifications (e.g. `panel_approval_rejected`) are acknowledged and complete
+///   cleanly with `Ok(())`.
 pub struct BotWakeMultiplexHandler {
     spec005_handler: Arc<dyn JobHandler>,
     spec007_handler: Arc<AgentTurnJobHandler>,
@@ -873,34 +874,114 @@ impl JobHandler for BotWakeMultiplexHandler {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if matches!(
-            kind,
-            "channel_round"
-                | "subagent_run"
-                | "subagent_completion"
-                | "agent_dm_message"
-                | "agent_dm_reply"
-                | "user_turn"
-                | "question_answered"
-                | "secret_submitted"
-                | "user_form_submitted"
-                | "approval_decided"
-                | "credential_approval_decided"
-                | "external_draft_decided"
-                | "external_inbound_wake"
-                | "imessage_send_settled"
-                | "shell_completion"
-                | "voice_digest_silent"
-                | "voice_background_task"
-                | "memory_curation"
-                | "bot_greeting"
-                | "bot_a2a_reply"
-                | "group_kickoff"
-        ) {
+        if BotWakeQueueHandler::handles_kind(kind) {
             return self.spec005_handler.handle(job).await;
         }
 
         // Pure wake notification without Spec 005/007 turn payload: acknowledge cleanly without dead-lettering.
         self.spec007_handler.handle(job).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use botseat_core::enums::{JobQueueName, JobStatus};
+    use chrono::Utc;
+    use sqlx::postgres::PgPoolOptions;
+
+    struct RecordingJobHandler {
+        seen_kinds: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl JobHandler for RecordingJobHandler {
+        async fn handle(&self, job: &JobRecord) -> Result<(), DbError> {
+            let kind = job
+                .payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            self.seen_kinds.lock().expect("seen mutex").push(kind);
+            Ok(())
+        }
+    }
+
+    fn make_bot_wake_job(payload: Value) -> JobRecord {
+        let now = Utc::now();
+        JobRecord {
+            id: new_uuid_v7(),
+            queue_name: JobQueueName::BotWake,
+            dedupe_key: None,
+            status: JobStatus::Running,
+            priority: 0,
+            payload,
+            run_at: now,
+            attempts: 1,
+            max_attempts: 3,
+            lease_token: None,
+            locked_by: None,
+            lease_expires_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn build_test_mux(seen_kinds: Arc<Mutex<Vec<String>>>) -> BotWakeMultiplexHandler {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/unused")
+            .expect("lazy pool");
+        let spec005 = Arc::new(RecordingJobHandler { seen_kinds });
+        let spec007 = Arc::new(AgentTurnJobHandler::new(
+            pool,
+            vec![0u8; 32],
+            SandboxProviderKind::None,
+            Arc::new(SandboxDriverRegistry::default()),
+            Arc::new(AgentHomeStore::local(std::env::temp_dir()).expect("temp home store")),
+            std::env::temp_dir(),
+            Arc::new(SandboxBillingWatchdog::new()),
+        ));
+        BotWakeMultiplexHandler::new(spec005, spec007)
+    }
+
+    #[tokio::test]
+    async fn multiplex_routes_enterprise_project_turn_and_project_mention_to_spec005() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mux = build_test_mux(Arc::clone(&seen));
+
+        let enterprise_turn = make_bot_wake_job(json!({
+            "kind": "enterprise_project_turn",
+            "botId": new_uuid_v7().to_string(),
+            "channelId": new_uuid_v7().to_string(),
+            "messageId": new_uuid_v7().to_string(),
+            "projectId": "proj-1",
+            "seatId": "seat-1",
+        }));
+        mux.handle(&enterprise_turn).await.unwrap();
+
+        let project_mention = make_bot_wake_job(json!({
+            "kind": "project_mention",
+            "botId": new_uuid_v7().to_string(),
+            "channelId": new_uuid_v7().to_string(),
+            "ownershipEpoch": 1,
+        }));
+        mux.handle(&project_mention).await.unwrap();
+
+        // Pure wake notification still falls through and completes without touching spec005.
+        let non_turn_wake = make_bot_wake_job(json!({
+            "kind": "panel_approval_rejected",
+            "botId": new_uuid_v7().to_string(),
+        }));
+        mux.handle(&non_turn_wake).await.unwrap();
+
+        assert_eq!(
+            *seen.lock().expect("seen mutex"),
+            vec![
+                "enterprise_project_turn".to_owned(),
+                "project_mention".to_owned(),
+            ]
+        );
     }
 }

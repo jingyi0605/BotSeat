@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronLeft, Hash, Send } from "lucide-react";
-import { Badge, Button, Card, IconButton, Input } from "../../components/ui";
+import { Hash, Send } from "lucide-react";
+import { Badge, Button, Card, Input } from "../../components/ui";
 import { generateUuidV4 } from "../../lib/uuid-polyfill";
 import type { Locale } from "../../lib/theme";
 import type { EnterpriseClient } from "./client";
@@ -89,12 +89,8 @@ function ChannelRoom({
         title={`# ${channel.name}`}
         loading={loading}
         onRefresh={() => void sync()}
+        onBack={onBack}
         t={t}
-        actions={
-          <IconButton label={t("back")} size="sm" onClick={onBack}>
-            <ChevronLeft strokeWidth={1.75} />
-          </IconButton>
-        }
       />
       <ErrorBar error={error} t={t} onRetry={() => void sync()} />
       <div className="mb-3 max-h-[360px] space-y-2 overflow-y-auto" aria-live="polite">

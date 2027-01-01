@@ -364,26 +364,56 @@ impl Spec011CollabRepo {
 
         let channel_id: Uuid = row.try_get("channel_id")?;
         if let Some(pbot_id) = primary_bot_id {
-            sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND bot_id <> $2")
+            let has_member: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = $1)",
+            )
+            .bind(channel_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !has_member {
+                sqlx::query(
+                    r#"
+                    INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+                    VALUES ($1, $2, 0, now())
+                    ON CONFLICT (channel_id, bot_id) DO NOTHING
+                    "#,
+                )
                 .bind(channel_id)
                 .bind(pbot_id)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
-                VALUES ($1, $2, 0, now())
-                ON CONFLICT (channel_id, bot_id) DO NOTHING
-                "#,
-            )
-            .bind(channel_id)
-            .bind(pbot_id)
-            .execute(&mut *tx)
-            .await?;
+            }
         }
 
         tx.commit().await?;
         row_to_channel_binding(&row)
+    }
+
+    /// Replace the sole participating bot on a local `enterprise_channel` project chat.
+    pub async fn set_project_channel_seat_bot(
+        &self,
+        channel_id: Uuid,
+        bot_id: Uuid,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND bot_id <> $2")
+            .bind(channel_id)
+            .bind(bot_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+            VALUES ($1, $2, 0, now())
+            ON CONFLICT (channel_id, bot_id) DO NOTHING
+            "#,
+        )
+        .bind(channel_id)
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn get_channel_metadata(&self, channel_id: Uuid) -> Result<Option<Value>, DbError> {

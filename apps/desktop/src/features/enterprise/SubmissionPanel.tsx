@@ -22,6 +22,7 @@ export interface SubmissionPanelProps {
   locale: Locale;
   bots: BotSummary[];
   paused: boolean;
+  onBack?: () => void;
 }
 
 type Sub = "submit" | "mine" | "knowledge";
@@ -371,11 +372,11 @@ function KnowledgeFiles({ client, t, paused }: Pick<SubmissionPanelProps, "clien
 }
 
 export function SubmissionPanel(props: SubmissionPanelProps) {
-  const { t } = props;
+  const { t, onBack } = props;
   const [sub, setSub] = useState<Sub>("submit");
   return (
     <div data-testid="enterprise-submissions">
-      <PanelHeader title={t("navSubmit")} intro={t("submitIntro")} t={t} />
+      <PanelHeader title={t("navSubmit")} intro={t("submitIntro")} onBack={onBack} t={t} />
       <SegmentedControl
         ariaLabel={t("navSubmit")}
         value={sub}

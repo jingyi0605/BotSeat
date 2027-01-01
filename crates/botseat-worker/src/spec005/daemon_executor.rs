@@ -501,13 +501,15 @@ impl DaemonBotRunExecutor {
 
     /// Loads the recent channel transcript as model messages, strictly capped at `max_sequence`
     /// when provided (`Spec 023` §2.3.1) and excluding hidden `task_anchor` system rows.
-    /// When `peer_view_bot_id` is set (agent-to-agent channels), messages authored by other bots
-    /// are presented as `user` turns prefixed with the sender name.
+    /// When `peer_view_bot_id` is set (agent-to-agent, group, or enterprise project channels),
+    /// messages authored by other bots are presented as `user` turns prefixed with the sender name,
+    /// and enterprise project messages include explicit human/bot sender attribution.
     async fn load_recent_channel_history(
         &self,
         channel_id: Uuid,
         limit: i64,
         peer_view_bot_id: Option<Uuid>,
+        owner_user_id: Option<&str>,
         max_sequence: Option<i64>,
     ) -> Result<(Vec<AgentTurnMessage>, String), DbError> {
         let rows = sqlx::query(
@@ -540,14 +542,29 @@ impl DaemonBotRunExecutor {
             let raw_content: String = row.try_get("content")?;
             let metadata: Value = row.try_get("metadata")?;
             let content = format_channel_message_content(raw_content, &metadata);
-            let is_peer = sender == "agent"
+            let is_project_msg = metadata
+                .get("channelKind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k == "project");
+            let is_local_peer = sender == "agent"
                 && peer_view_bot_id.is_some()
                 && sender_bot_id.is_some()
                 && sender_bot_id != peer_view_bot_id;
-            if is_peer {
-                let name: Option<String> = row.try_get("sender_name")?;
-                let name = name.unwrap_or_else(|| "Another agent".to_owned());
-                let formatted = format!("[{name}]: {content}");
+            let is_remote_project_peer = is_project_msg
+                && sender == "agent"
+                && peer_view_bot_id.is_some()
+                && sender_bot_id != peer_view_bot_id;
+            if is_local_peer || is_remote_project_peer {
+                let formatted = if is_project_msg
+                    && let Some(owner_id) = owner_user_id
+                    && let Some(prefix) = format_project_message_sender_prefix(&metadata, owner_id)
+                {
+                    format!("{prefix}: {content}")
+                } else {
+                    let name: Option<String> = row.try_get("sender_name")?;
+                    let name = name.unwrap_or_else(|| "Another agent".to_owned());
+                    format!("[{name}]: {content}")
+                };
                 if last_was_peer && let Some(prev) = msgs.last_mut() {
                     prev.content.push_str("\n\n");
                     prev.content.push_str(&formatted);
@@ -557,6 +574,15 @@ impl DaemonBotRunExecutor {
                 last_was_peer = true;
                 continue;
             }
+            let content = if is_project_msg
+                && sender == "user"
+                && let Some(owner_id) = owner_user_id
+                && let Some(prefix) = format_project_message_sender_prefix(&metadata, owner_id)
+            {
+                format!("{prefix}: {content}")
+            } else {
+                content
+            };
             let role = match sender.as_str() {
                 "agent" => "assistant",
                 "system" => "system",
@@ -3303,46 +3329,55 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         // Spec 023 §2.3.1: Anchor exact target `user_message_id` and compute upper sequence bound
         // BEFORE compaction and history loading so queued later messages are NEVER swallowed.
-        let (target_user_seq, exact_user_prompt): (Option<i64>, Option<String>) =
-            if let Some(umid) = req.user_message_id {
-                let msg_row = sqlx::query(
-                    r#"
+        let (target_user_seq, exact_user_prompt, target_user_metadata): (
+            Option<i64>,
+            Option<String>,
+            Option<Value>,
+        ) = if let Some(umid) = req.user_message_id {
+            let msg_row = sqlx::query(
+                r#"
                     SELECT sequence, content, metadata
                     FROM channel_messages
                     WHERE channel_id = $1 AND id = $2
                     "#,
-                )
-                .bind(req.channel_id)
-                .bind(umid)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| {
-                    DbError::Core(CoreError::not_found(
-                        "user_message_not_found",
-                        format!(
-                            "Target user_message_id '{umid}' was not found in channel '{}'",
-                            req.channel_id
-                        ),
-                    ))
-                })?;
-                let seq: i64 = msg_row.try_get("sequence")?;
-                let content: String = msg_row.try_get("content")?;
-                let metadata: Value = msg_row.try_get("metadata")?;
-                let mut formatted = format_channel_message_content(content, &metadata);
-                if is_enterprise
-                    && bot.is_primary
-                    && channel_kind == Some(ChannelKind::BotDm)
-                    && req.origin == "user"
-                {
-                    append_selected_colleague(&mut formatted, &metadata);
-                }
-                (Some(seq), Some(formatted))
-            } else {
-                // For non-user turns (e.g. background_revival / question_answered), cap upper_seq
-                // strictly below the earliest queued/running `user_turn` in this channel so we
-                // never advance `through_channel_seq` past unconsumed user input.
-                let earliest_pending_user_seq: Option<i64> = sqlx::query_scalar(
-                    r#"
+            )
+            .bind(req.channel_id)
+            .bind(umid)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                DbError::Core(CoreError::not_found(
+                    "user_message_not_found",
+                    format!(
+                        "Target user_message_id '{umid}' was not found in channel '{}'",
+                        req.channel_id
+                    ),
+                ))
+            })?;
+            let seq: i64 = msg_row.try_get("sequence")?;
+            let content: String = msg_row.try_get("content")?;
+            let metadata: Value = msg_row.try_get("metadata")?;
+            let mut formatted = format_channel_message_content(content, &metadata);
+            if channel_kind == Some(ChannelKind::EnterpriseChannel)
+                && let Some(prefix) =
+                    format_project_message_sender_prefix(&metadata, &bot.owner_user_id)
+            {
+                formatted = format!("{prefix}: {formatted}");
+            }
+            if is_enterprise
+                && bot.is_primary
+                && channel_kind == Some(ChannelKind::BotDm)
+                && req.origin == "user"
+            {
+                append_selected_colleague(&mut formatted, &metadata);
+            }
+            (Some(seq), Some(formatted), Some(metadata))
+        } else {
+            // For non-user turns (e.g. background_revival / question_answered), cap upper_seq
+            // strictly below the earliest queued/running `user_turn` in this channel so we
+            // never advance `through_channel_seq` past unconsumed user input.
+            let earliest_pending_user_seq: Option<i64> = sqlx::query_scalar(
+                r#"
                     SELECT MIN(m.sequence)
                     FROM job_queue jq
                     JOIN channel_messages m
@@ -3353,30 +3388,30 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                       AND jq.payload->>'kind' = 'user_turn'
                       AND jq.payload->>'channelId' = $2
                     "#,
-                )
-                .bind(req.channel_id)
-                .bind(req.channel_id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
-                let upper_seq: Option<i64> = sqlx::query_scalar(
-                    r#"
+            )
+            .bind(req.channel_id)
+            .bind(req.channel_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            let upper_seq: Option<i64> = sqlx::query_scalar(
+                r#"
                     SELECT MAX(sequence)
                     FROM channel_messages
                     WHERE channel_id = $1
                       AND COALESCE(metadata->>'kind', '') <> 'task_anchor'
                       AND ($2::bigint IS NULL OR sequence < $2)
                     "#,
-                )
-                .bind(req.channel_id)
-                .bind(earliest_pending_user_seq)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
-                (upper_seq, None)
-            };
+            )
+            .bind(req.channel_id)
+            .bind(earliest_pending_user_seq)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            (upper_seq, None, None)
+        };
 
         // Production compaction check & Epoch session loading (`Spec 004.2` §3.2.2 + Spec 023 §2.3.1)
         let context_session = match maybe_compact_channel_context_up_to(
@@ -3653,9 +3688,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 20,
                 matches!(
                     channel_kind,
-                    Some(ChannelKind::AgentDm | ChannelKind::Group)
+                    Some(
+                        ChannelKind::AgentDm | ChannelKind::Group | ChannelKind::EnterpriseChannel
+                    )
                 )
                 .then_some(req.bot_id),
+                Some(&bot.owner_user_id),
                 target_user_seq,
             )
             .await?;
@@ -3909,6 +3947,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     if content.trim().is_empty() {
                         continue;
                     }
+                    if sbot != Some(req.bot_id)
+                        && let Some(project_prefix) =
+                            format_project_message_sender_prefix(&meta, &bot.owner_user_id)
+                    {
+                        lines.push(format!("{project_prefix}: {content}"));
+                        continue;
+                    }
                     let label = if sk == "user" {
                         if is_voice_msg {
                             "User (voice)".to_owned()
@@ -3961,6 +4006,32 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 "<system_reminder>\nThis is a silent background voice memory digest. Do NOT address or message the user.\n</system_reminder>"
                     .to_owned(),
             );
+        }
+
+        if req.origin == "enterprise_project"
+            && let Some(ref project_id) = active_project_id
+        {
+            let project_name = channel_opt
+                .as_ref()
+                .and_then(|c| c.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let speaker_label = target_user_metadata
+                .as_ref()
+                .and_then(|meta| format_project_message_sender_prefix(meta, &bot.owner_user_id))
+                .or_else(|| {
+                    req.payload
+                        .get("senderDisplay")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("[{s}]"))
+                });
+            tail_reminders.push(render_enterprise_project_context_reminder(
+                project_name,
+                project_id,
+                speaker_label.as_deref(),
+            ));
         }
 
         // Hub Spec 014 §2.3.6: when an inbound project-chat message carries `pairRound.final == true`,
@@ -5458,6 +5529,84 @@ fn append_selected_colleague(content: &mut String, metadata: &Value) {
 /// Format a channel message together with its quoted reply, attachments, secret receipts,
 /// user forms, and card status annotations so exact `user_message_id` targeting produces
 /// the same rich prompt representation as `load_recent_channel_history`.
+fn format_project_message_sender_prefix(
+    metadata: &Value,
+    bot_owner_user_id: &str,
+) -> Option<String> {
+    if metadata.get("channelKind").and_then(Value::as_str) != Some("project") {
+        return None;
+    }
+    let pm = metadata.get("projectMessage")?.as_object()?;
+    let sender_kind = pm
+        .get("senderKind")
+        .and_then(Value::as_str)
+        .unwrap_or("HUMAN");
+    if sender_kind.eq_ignore_ascii_case("SYSTEM") {
+        return None;
+    }
+    let sender_display = pm
+        .get("senderDisplay")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if sender_kind.eq_ignore_ascii_case("PRIMARY_BOT") {
+        let bot_name = sender_display.unwrap_or("Colleague bot");
+        let owner_display = pm
+            .get("ownerDisplay")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some(match owner_display {
+            Some(owner) => format!("[{bot_name} (primary bot of {owner})]"),
+            None => format!("[{bot_name} (colleague primary bot)]"),
+        });
+    }
+    let sender_member_id = pm
+        .get("senderMemberId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_owner = sender_member_id.is_some_and(|mid| mid == bot_owner_user_id);
+    if is_owner {
+        Some(format!(
+            "[{} (your owner)]",
+            sender_display.unwrap_or("Owner")
+        ))
+    } else {
+        Some(format!(
+            "[{} (project colleague, NOT your owner)]",
+            sender_display.unwrap_or("Project colleague")
+        ))
+    }
+}
+
+fn render_enterprise_project_context_reminder(
+    project_name: Option<&str>,
+    project_id: &str,
+    speaker_label: Option<&str>,
+) -> String {
+    let project_label = match project_name {
+        Some(name) => format!("{name} (projectId={project_id})"),
+        None => format!("projectId={project_id}"),
+    };
+    let speaker_line = match speaker_label {
+        Some(label) => format!(
+            "- Current speaker: {label}. Address this speaker directly and do NOT call them by your owner's name unless they are marked `(your owner)`."
+        ),
+        None => "- Current speaker: a project group participant. Do NOT assume they are your owner unless clearly marked `(your owner)`.".to_owned(),
+    };
+    format!(
+        "<system_reminder>\n\
+[Enterprise Project Space Context]\n\
+- You are replying inside an enterprise project group chat: {project_label}.\n\
+{speaker_line}\n\
+- Visibility: Your final text reply will be posted publicly to this project group chat and read by all project participants.\n\
+- Information lookup: Before saying you have no record, check `RecallMemory`, workspace files, and relevant enterprise tools via `FindTools(namespace=\"enterprise\")` (such as `ProjectSpaceListKnowledge`, `ProjectSpaceReadKnowledge`, `ListEnterpriseDelegations`, `ProjectSpaceListSeats`) as well as authorized plugins or colleague bots in your instance if needed.\n\
+- Privacy boundary: When speaking to a project colleague (not your owner), share only authorized project progress, summaries, or approved deliverables appropriate for this project; never leak private personal details, credentials, or unrelated confidential data.\n\
+</system_reminder>"
+    )
+}
+
 fn format_channel_message_content(mut content: String, metadata: &Value) -> String {
     if let Some(preview) = metadata.get("replyPreview").and_then(Value::as_object)
         && let Some(quoted) = preview
@@ -6558,5 +6707,69 @@ mod delivery_tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn enterprise_project_sender_prefix_distinguishes_owner_colleague_and_peer_bot() {
+        let colleague_meta = json!({
+            "channelKind": "project",
+            "projectMessage": {
+                "senderKind": "HUMAN",
+                "senderMemberId": "member-jackson",
+                "senderDisplay": "Jackson Zhang"
+            }
+        });
+        assert_eq!(
+            format_project_message_sender_prefix(&colleague_meta, "member-zhang").as_deref(),
+            Some("[Jackson Zhang (project colleague, NOT your owner)]")
+        );
+
+        let owner_meta = json!({
+            "channelKind": "project",
+            "projectMessage": {
+                "senderKind": "HUMAN",
+                "senderMemberId": "member-zhang",
+                "senderDisplay": "张明远"
+            }
+        });
+        assert_eq!(
+            format_project_message_sender_prefix(&owner_meta, "member-zhang").as_deref(),
+            Some("[张明远 (your owner)]")
+        );
+
+        let peer_bot_meta = json!({
+            "channelKind": "project",
+            "projectMessage": {
+                "senderKind": "PRIMARY_BOT",
+                "senderDisplay": "知夏",
+                "ownerDisplay": "Jackson Zhang"
+            }
+        });
+        assert_eq!(
+            format_project_message_sender_prefix(&peer_bot_meta, "member-zhang").as_deref(),
+            Some("[知夏 (primary bot of Jackson Zhang)]")
+        );
+
+        let system_meta = json!({
+            "channelKind": "project",
+            "projectMessage": {
+                "senderKind": "SYSTEM",
+                "senderDisplay": "System"
+            }
+        });
+        assert_eq!(
+            format_project_message_sender_prefix(&system_meta, "member-zhang"),
+            None
+        );
+
+        let reminder = render_enterprise_project_context_reminder(
+            Some("客户交付"),
+            "proj-123",
+            Some("[Jackson Zhang (project colleague, NOT your owner)]"),
+        );
+        assert!(reminder.contains("客户交付 (projectId=proj-123)"));
+        assert!(reminder.contains("Jackson Zhang (project colleague, NOT your owner)"));
+        assert!(reminder.contains("ProjectSpaceListKnowledge"));
+        assert!(reminder.contains("ListEnterpriseDelegations"));
     }
 }

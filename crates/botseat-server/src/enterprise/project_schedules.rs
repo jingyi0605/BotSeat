@@ -297,6 +297,7 @@ async fn mark_routine_pending_delete(pool: &PgPool, routine_id: Uuid) -> ApiResu
 pub(crate) struct ResolvedInstanceSeat {
     pub seat_id: String,
     pub status: String,
+    pub bot_id: Option<String>,
 }
 
 /// Resolve this instance's non-REMOVED seat in `project_id` from Hub `GET /api/v1/projects/{id}/seats`.
@@ -394,9 +395,16 @@ pub(crate) async fn resolve_instance_seat_from_hub(
                     .merge_channel_metadata(binding.channel_id, &patch)
                     .await;
             }
+            let bot_id = seat
+                .get("primaryBotId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             return Ok(ResolvedInstanceSeat {
                 seat_id,
                 status: status.to_owned(),
+                bot_id,
             });
         }
     }
@@ -497,8 +505,61 @@ async fn resolve_routine_seat_id(
     Ok(seat.seat_id)
 }
 
-/// Move a project routine to the owner's current primary bot when its bound bot is no longer the
-/// primary one. A rebound routine is marked `hubSynced = false` so it gets re-registered.
+/// Pause and rebind all local project schedules for `project_id` owned by `owner_user_id`
+/// when the seat's participating bot is replaced (`enabled = false` so the owner must confirm
+/// resuming them under the new bot).
+pub(crate) async fn pause_and_rebind_project_schedules_for_bot(
+    state: &AppState,
+    owner_user_id: &str,
+    project_id: &str,
+    new_bot_id: Uuid,
+) -> ApiResult<usize> {
+    let routines = list_local_project_routines(&state.pool, project_id).await?;
+    let bot_repo = Spec005BotRepo::new(state.pool.clone());
+    let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+    let mut updated = 0usize;
+
+    for routine in routines {
+        let pending_delete = parse_project_routine_trigger_meta(&routine.trigger_config)
+            .is_some_and(|m| m.pending_delete);
+        if pending_delete {
+            continue;
+        }
+        if let Some(old_bid) = routine.bot_id.or(routine.executor_bot_id)
+            && let Ok(Some(old_bot)) = bot_repo.get_bot(old_bid).await
+            && old_bot.owner_user_id != owner_user_id
+        {
+            continue;
+        }
+        let slug = deduplicate_bot_routine_slug(&r_repo, Some(new_bot_id), &routine.slug).await?;
+        sqlx::query(
+            r#"
+            UPDATE routines
+            SET bot_id = $2,
+                executor_bot_id = $2,
+                slug = $3,
+                enabled = false,
+                trigger_config = COALESCE(trigger_config, '{}'::jsonb) || '{"hubSynced": true}'::jsonb,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(routine.id)
+        .bind(new_bot_id)
+        .bind(slug)
+        .execute(&state.pool)
+        .await?;
+        updated += 1;
+    }
+
+    if updated > 0 {
+        state.wakeup.notify();
+    }
+    Ok(updated)
+}
+
+/// Move a project routine to the seat's active bot (or primary bot fallback) ONLY when its bound
+/// bot is no longer active or no longer matches the project's bound seat bot.
 async fn rebind_project_routine_to_primary_bot(
     state: &AppState,
     routine: &Routine,
@@ -514,7 +575,30 @@ async fn rebind_project_routine_to_primary_bot(
     else {
         return Ok(routine.clone());
     };
-    if pending_delete || (old_bot.is_primary && old_bot.status == BotStatus::Active) {
+    if pending_delete {
+        return Ok(routine.clone());
+    }
+    // Check if the project channel explicitly binds a custom seat bot; if so, keep the routine
+    // bound to that active seat bot rather than forcing it back to the instance primary bot.
+    let bound_seat_bot_id: Option<Uuid> = if let Some(cid) = routine.channel_id {
+        Spec011CollabRepo::new(state.pool.clone())
+            .get_channel_metadata(cid)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|meta| {
+                meta.get("mySeatBotId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            })
+    } else {
+        None
+    };
+    if let Some(seat_bot_id) = bound_seat_bot_id {
+        if seat_bot_id == old_bot_id && old_bot.is_active() {
+            return Ok(routine.clone());
+        }
+    } else if old_bot.is_primary && old_bot.status == BotStatus::Active {
         return Ok(routine.clone());
     }
     let Some((new_bot_id, new_owner, _, _)) = Spec011CollabRepo::new(state.pool.clone())
@@ -1165,15 +1249,6 @@ pub async fn create_project_schedule(
     let _ = schedule_kind_to_hub(schedule_kind)?;
 
     let collab_repo = Spec011CollabRepo::new(state.pool.clone());
-    let (primary_bot_id, _, _, _) = collab_repo
-        .find_active_enterprise_primary_bot(Some(&auth.user_id))
-        .await?
-        .ok_or_else(|| {
-            ApiError::conflict(
-                ERR_PRIMARY_BOT_REQUIRED,
-                "No active enterprise primary bot is available on this instance",
-            )
-        })?;
     let binding = collab_repo
         .get_channel_binding_by_project_id(&ent_id, &project_id)
         .await?
@@ -1193,6 +1268,43 @@ pub async fn create_project_schedule(
         &project_id,
     )
     .await?;
+
+    let seat_bot_uuid = seat
+        .bot_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+    let primary_bot_id = if let Some(bid) = seat_bot_uuid {
+        let b = Spec005BotRepo::new(state.pool.clone())
+            .get_bot(bid)
+            .await?
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    ERR_PRIMARY_BOT_REQUIRED,
+                    "Bound project seat bot was not found on this instance",
+                )
+            })?;
+        if b.owner_user_id != auth.user_id
+            || b.space_type != botseat_core::enums::SpaceType::Enterprise
+            || !b.is_active()
+        {
+            return Err(ApiError::conflict(
+                ERR_PRIMARY_BOT_REQUIRED,
+                "Bound project seat bot is not an active enterprise bot owned by this user",
+            ));
+        }
+        b.id
+    } else {
+        collab_repo
+            .find_active_enterprise_primary_bot(Some(&auth.user_id))
+            .await?
+            .map(|(id, _, _, _)| id)
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    ERR_PRIMARY_BOT_REQUIRED,
+                    "No active enterprise bot is available on this instance",
+                )
+            })?
+    };
 
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
     let owner_tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;

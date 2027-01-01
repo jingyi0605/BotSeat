@@ -26,8 +26,10 @@ export interface AutoAcceptPanelProps {
   paused: boolean;
   /** Optional preloaded project list when embedded inside ProjectSpacesCenter. */
   projects?: ProjectSummaryView[];
-  /** Compact heading style when embedded inside the unified project spaces page. */
+  /** Compact heading style when embedded inside another panel. */
   embedded?: boolean;
+  /** Optional back callback when opened as a sub-view from Delegations. */
+  onBack?: () => void;
 }
 
 interface Draft {
@@ -70,6 +72,7 @@ export function AutoAcceptPanel({
   paused,
   projects: providedProjects,
   embedded = false,
+  onBack,
 }: AutoAcceptPanelProps) {
   const list = useLoad(() => client.listRules(), true, [client]);
   const loadedProjects = useLoad(() => client.listProjects(), providedProjects === undefined, [client]);
@@ -151,6 +154,8 @@ export function AutoAcceptPanel({
         intro={t("rulesIntro")}
         loading={list.loading}
         onRefresh={list.reload}
+        onBack={onBack}
+        showClose={!embedded}
         t={t}
         actions={
           <Button

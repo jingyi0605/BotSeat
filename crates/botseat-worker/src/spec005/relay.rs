@@ -611,10 +611,10 @@ impl BotWakeQueueHandler {
             return Ok(Uuid::nil());
         }
 
-        // Strict FIFO per-channel ordering + idempotent retry for `user_turn` (`Spec 023` §2.3.1)
-        if origin == "user"
-            && let Some(umid) = user_message_id
-        {
+        // Idempotent retry + stale failed-run detach for any turn bound to `user_message_id`
+        // (`runs.user_message_id` has a UNIQUE constraint across all origins, including
+        // `user` and `enterprise_project`).
+        if let Some(umid) = user_message_id {
             if let Some(existing_run) =
                 sqlx::query("SELECT id, status FROM runs WHERE user_message_id = $1 LIMIT 1")
                     .bind(umid)
@@ -639,7 +639,8 @@ impl BotWakeQueueHandler {
                     .await?;
             }
 
-            if self.has_earlier_pending_user_turn(channel_id, umid).await? {
+            // Strict FIFO per-channel ordering for `user_turn` (`Spec 023` §2.3.1)
+            if origin == "user" && self.has_earlier_pending_user_turn(channel_id, umid).await? {
                 return Err(DbError::Core(CoreError::unavailable(
                     "channel_turn_ordered_wait",
                     format!(
@@ -1641,6 +1642,38 @@ impl BotWakeQueueHandler {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Returns `true` when `kind` is a Spec 005 / enterprise project `BotWake` job handled by
+    /// `BotWakeQueueHandler::handle`. Shared by `BotWakeMultiplexHandler` as the single source of
+    /// truth so newly added wake kinds cannot silently fall through into `AgentTurnJobHandler`.
+    pub fn handles_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "channel_round"
+                | "subagent_run"
+                | "subagent_completion"
+                | "project_mention"
+                | "agent_dm_message"
+                | "agent_dm_reply"
+                | "user_turn"
+                | "question_answered"
+                | "secret_submitted"
+                | "user_form_submitted"
+                | "approval_decided"
+                | "credential_approval_decided"
+                | "external_draft_decided"
+                | "enterprise_project_turn"
+                | "external_inbound_wake"
+                | "imessage_send_settled"
+                | introduction::KIND_BOT_GREETING
+                | introduction::KIND_BOT_A2A_REPLY
+                | introduction::KIND_GROUP_KICKOFF
+                | "shell_completion"
+                | "voice_digest_silent"
+                | "voice_background_task"
+                | "memory_curation"
+        )
     }
 }
 

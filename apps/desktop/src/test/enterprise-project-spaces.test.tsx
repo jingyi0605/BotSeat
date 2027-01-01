@@ -961,8 +961,7 @@ describe("ProjectSpacesCenter & ProjectPicker", () => {
     expect(card).toHaveTextContent(T("projectRole_PROJECT_ADMIN"));
     expect(card).toHaveTextContent("Pending tasks: 4");
     expect(screen.queryByTestId("project-space-card-proj-guest")).toBeNull();
-    // Auto-accept rules panel is integrated onto the same unified page
-    expect(screen.getByTestId("enterprise-rules")).toBeVisible();
+    expect(screen.queryByTestId("enterprise-rules")).toBeNull();
 
     const seatRow = within(card).getByTestId("project-seat-row-seat-1");
     const toggle = within(seatRow).getByRole("switch");
@@ -986,6 +985,114 @@ describe("ProjectSpacesCenter & ProjectPicker", () => {
     expect(fake.find("POST", "/api/enterprise/projects/proj-1/seats/seat-1/authorization")[1].body).toEqual({
       action: "revoke",
     });
+  });
+
+  it("ProjectSpacesCenter lets user select a non-primary bot and switch bots on an authorized seat", async () => {
+    const baseSeat = makeProject().mySeats[0];
+    const project = makeProject({
+      projectId: "proj-custom",
+      name: "Custom Bot Project",
+      mySeats: [
+        {
+          ...baseSeat,
+          seatId: "seat-custom",
+          projectId: "proj-custom",
+          status: "PENDING_AUTHORIZATION",
+          primaryBotId: null,
+          botDisplayName: null,
+          mentionHandle: null,
+        },
+      ],
+    });
+    const fake = fakeEnterpriseApi({
+      "GET /api/enterprise/projects": { projects: [project] },
+      "GET /api/enterprise/collab/auto-accept-rules": { rules: [] },
+      "POST /api/enterprise/projects/proj-custom/seats/seat-custom/authorization": ({
+        body,
+      }: {
+        body: unknown;
+      }) => {
+        const b = (body ?? {}) as { action?: string; primaryBotId?: string };
+        const chosen = b.primaryBotId ?? "bot-primary";
+        const name = chosen === "bot-coder" ? "Coder" : "Primary";
+        return {
+          seat: {
+            ...baseSeat,
+            seatId: "seat-custom",
+            projectId: "proj-custom",
+            status: b.action === "revoke" ? "REVOKED" : "AUTHORIZED",
+            primaryBotId: chosen,
+            botDisplayName: name,
+            mentionHandle: `${name}-Alice`,
+          },
+        };
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+    const bots = [
+      {
+        id: "bot-primary",
+        name: "Primary",
+        isPrimary: true,
+        status: "active",
+        spaceType: "enterprise" as const,
+        enterpriseLifecycle: "active",
+        ownershipEpoch: 1,
+        notifyLevel: "all",
+        updatedAt: "2027-01-01T00:00:00Z",
+      },
+      {
+        id: "bot-coder",
+        name: "Coder",
+        isPrimary: false,
+        status: "active",
+        spaceType: "enterprise" as const,
+        enterpriseLifecycle: "active",
+        ownershipEpoch: 1,
+        notifyLevel: "all",
+        updatedAt: "2027-01-01T00:00:00Z",
+      },
+    ];
+
+    render(
+      <TooltipProvider>
+        <ProjectSpacesCenter
+          client={client}
+          t={t}
+          locale="en-US"
+          bots={bots}
+          paused={false}
+        />
+      </TooltipProvider>,
+    );
+
+    const select = (await screen.findByTestId("project-seat-bot-select-seat-custom")) as HTMLSelectElement;
+    // Defaults to primary bot before authorizing
+    expect(select.value).toBe("bot-primary");
+
+    // Pick a non-primary bot and authorize
+    fireEvent.change(select, { target: { value: "bot-coder" } });
+    const toggle = within(screen.getByTestId("project-seat-row-seat-custom")).getByRole("switch");
+    fireEvent.click(toggle);
+
+    await waitFor(() =>
+      expect(fake.find("POST", "/api/enterprise/projects/proj-custom/seats/seat-custom/authorization")).toHaveLength(1),
+    );
+    expect(
+      fake.find("POST", "/api/enterprise/projects/proj-custom/seats/seat-custom/authorization")[0].body,
+    ).toEqual({ action: "authorize", primaryBotId: "bot-coder" });
+
+    // Switch back to primary bot while authorized -> triggers Switch bot button
+    fireEvent.change(select, { target: { value: "bot-primary" } });
+    const switchBtn = await screen.findByTestId("project-seat-replace-btn-seat-custom");
+    fireEvent.click(switchBtn);
+
+    await waitFor(() =>
+      expect(fake.find("POST", "/api/enterprise/projects/proj-custom/seats/seat-custom/authorization")).toHaveLength(2),
+    );
+    expect(
+      fake.find("POST", "/api/enterprise/projects/proj-custom/seats/seat-custom/authorization")[1].body,
+    ).toEqual({ action: "authorize", primaryBotId: "bot-primary" });
   });
 
   it("ProjectPicker displays project names instead of UUID text inputs in single and multi modes", async () => {

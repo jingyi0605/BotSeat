@@ -152,15 +152,21 @@ fn build_local_message_metadata(
     })
 }
 
-/// Resolve and cache this instance's seat metadata (`mySeatId`, `mySeatStatus`, `myMentionHandle`)
-/// on the local project channel by querying Hub `GET /api/v1/projects/{id}/seats` if not cached yet.
+/// Resolve and cache this instance's seat metadata (`mySeatId`, `mySeatStatus`, `myMentionHandle`,
+/// `mySeatBotId`) on the local project channel by querying Hub `GET /api/v1/projects/{id}/seats`
+/// if not cached yet.
 async fn resolve_my_seat_for_project(
     state: &AppState,
     repo: &Spec011CollabRepo,
     channel_id: Uuid,
     project_id: &str,
     member_id: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let meta = repo
         .get_channel_metadata(channel_id)
         .await
@@ -185,8 +191,16 @@ async fn resolve_my_seat_for_project(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if cached_seat_id.is_some() {
-        return (cached_seat_id, cached_status, cached_handle);
+    let cached_bot_id = meta
+        .get("mySeatBotId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if cached_seat_id.is_some()
+        && (cached_bot_id.is_some() || cached_status.as_deref() != Some("AUTHORIZED"))
+    {
+        return (cached_seat_id, cached_status, cached_handle, cached_bot_id);
     }
 
     let Some(my_inst) = state
@@ -196,7 +210,7 @@ async fn resolve_my_seat_for_project(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return (None, None, None);
+        return (cached_seat_id, cached_status, cached_handle, cached_bot_id);
     };
 
     let path = hub_paths::project_seats(project_id);
@@ -206,7 +220,7 @@ async fn resolve_my_seat_for_project(
         .get_project_json(&state.config, member_id, None, &path)
         .await
     else {
-        return (None, None, None);
+        return (cached_seat_id, cached_status, cached_handle, cached_bot_id);
     };
 
     let seats = resp
@@ -232,6 +246,12 @@ async fn resolve_my_seat_for_project(
                 .get("mentionHandle")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let bot_id = seat
+                .get("primaryBotId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let status_opt = if status.is_empty() {
                 None
             } else {
@@ -247,16 +267,87 @@ async fn resolve_my_seat_for_project(
             if let Some(ref h) = handle {
                 patch.insert("myMentionHandle".to_owned(), Value::String(h.clone()));
             }
+            if let Some(ref bid) = bot_id {
+                patch.insert("mySeatBotId".to_owned(), Value::String(bid.clone()));
+            }
             if !patch.is_empty() {
                 let _ = repo
                     .merge_channel_metadata(channel_id, &Value::Object(patch))
                     .await;
             }
-            return (sid, status_opt, handle);
+            return (sid, status_opt, handle, bot_id);
         }
     }
 
-    (None, None, None)
+    (cached_seat_id, cached_status, cached_handle, cached_bot_id)
+}
+
+/// Verify that `bot` is an active enterprise bot authorized to act as this instance's seat bot in
+/// `project_id` (any active enterprise bot bound to the seat, or primary bot fallback when no
+/// custom binding is cached yet; Hub remains the final 4-element authority).
+pub(crate) async fn ensure_bot_authorized_for_project_seat(
+    state: &AppState,
+    bot: &Bot,
+    project_id: &str,
+) -> ApiResult<()> {
+    let ent_id = require_enterprise_projects(state)?;
+    if bot.space_type != SpaceType::Enterprise || !bot.is_active() {
+        return Err(ApiError::forbidden(
+            ERR_PRIMARY_BOT_REQUIRED,
+            "Project space actions require an active enterprise bot",
+        ));
+    }
+
+    let repo = Spec011CollabRepo::new(state.pool.clone());
+    if let Some(binding) = repo
+        .get_channel_binding_by_project_id(&ent_id, project_id)
+        .await?
+    {
+        let (_, _, _, seat_bot_id) = resolve_my_seat_for_project(
+            state,
+            &repo,
+            binding.channel_id,
+            project_id,
+            &bot.owner_user_id,
+        )
+        .await;
+        if let Some(bound_id) = seat_bot_id {
+            if bound_id == bot.id.to_string() {
+                return Ok(());
+            }
+            return Err(ApiError::forbidden(
+                ERR_PRIMARY_BOT_REQUIRED,
+                "Only the bot currently assigned to this project's seat may perform project actions",
+            ));
+        }
+    }
+
+    if let Ok(seat) = crate::enterprise::project_schedules::resolve_instance_seat_from_hub(
+        state,
+        &bot.owner_user_id,
+        None,
+        None,
+        project_id,
+    )
+    .await
+        && let Some(bound_id) = seat.bot_id
+    {
+        if bound_id == bot.id.to_string() {
+            return Ok(());
+        }
+        return Err(ApiError::forbidden(
+            ERR_PRIMARY_BOT_REQUIRED,
+            "Only the bot currently assigned to this project's seat may perform project actions",
+        ));
+    }
+
+    if !bot.is_primary {
+        return Err(ApiError::forbidden(
+            ERR_PRIMARY_BOT_REQUIRED,
+            "This bot is not assigned to the project seat",
+        ));
+    }
+    Ok(())
 }
 
 const MAX_BACKFILL_PAGES: usize = 10;
@@ -791,13 +882,36 @@ pub async fn handle_inbound_project_event(
                 }
             }
 
+            // Resolve this instance's seat & bound participating bot before persisting/waking.
+            let (my_seat_id, my_seat_status, _, my_seat_bot_id_str) = resolve_my_seat_for_project(
+                state,
+                &repo,
+                binding.channel_id,
+                &project_id,
+                primary_owner_id,
+            )
+            .await;
+
+            let effective_seat_bot_id: Option<Uuid> = match my_seat_bot_id_str
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            {
+                Some(bid) => {
+                    let bot_opt = Spec005BotRepo::new(state.pool.clone()).get_bot(bid).await?;
+                    bot_opt
+                        .filter(|b| b.space_type == SpaceType::Enterprise && b.is_active())
+                        .map(|b| b.id)
+                }
+                None => primary_bot_id,
+            };
+
             let my_inst = state.config.instance_id.as_deref();
             let (local_sk, local_bot) = local_sender_for_project_message(
                 sender_kind,
                 sender_instance_id,
                 sender_bot_id,
                 my_inst,
-                primary_bot_id,
+                effective_seat_bot_id,
             );
             let msg_meta = build_local_message_metadata(
                 &project_id,
@@ -834,16 +948,6 @@ pub async fn handle_inbound_project_event(
                     .await?;
             }
 
-            // Resolve this instance's seat & check mention-only trigger rule
-            let (my_seat_id, my_seat_status, _) = resolve_my_seat_for_project(
-                state,
-                &repo,
-                binding.channel_id,
-                &project_id,
-                primary_owner_id,
-            )
-            .await;
-
             let channel_meta = repo
                 .get_channel_metadata(binding.channel_id)
                 .await?
@@ -870,8 +974,8 @@ pub async fn handle_inbound_project_event(
                 && ((sender_instance_id.is_some()
                     && my_inst.is_some()
                     && sender_instance_id == my_inst)
-                    || primary_bot_id
-                        .is_some_and(|pbot| sender_bot_id == Some(pbot.to_string().as_str())));
+                    || effective_seat_bot_id
+                        .is_some_and(|sbot| sender_bot_id == Some(sbot.to_string().as_str())));
 
             let mut triggered_primary_bot = false;
             if was_inserted
@@ -880,11 +984,11 @@ pub async fn handle_inbound_project_event(
                 && !is_self_bot
                 && !project_archived
                 && !seat_blocked
-                && let Some(pbot_id) = primary_bot_id
+                && let Some(seat_bot_id) = effective_seat_bot_id
             {
                 let mut wake_payload = json!({
                     "kind": "enterprise_project_turn",
-                    "botId": pbot_id,
+                    "botId": seat_bot_id,
                     "channelId": binding.channel_id,
                     "messageId": local_msg_id,
                     "projectId": project_id,
@@ -1044,6 +1148,18 @@ pub async fn handle_inbound_project_event(
                 .get("mentionHandle")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let event_bot_id = item
+                .payload
+                .get("primaryBotId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let bot_replaced = item
+                .payload
+                .get("botReplaced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             let is_my_instance = state
                 .config
@@ -1060,7 +1176,19 @@ pub async fn handle_inbound_project_event(
                 if let Some(ref h) = mention_handle {
                     meta_patch.insert("myMentionHandle".to_owned(), Value::String(h.clone()));
                 }
+                if let Some(ref bid) = event_bot_id {
+                    meta_patch.insert("mySeatBotId".to_owned(), Value::String(bid.clone()));
+                }
             }
+
+            let target_bot_uuid = if is_my_instance {
+                event_bot_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .or(primary_bot_id)
+            } else {
+                primary_bot_id
+            };
 
             let meta_patch_val = (!meta_patch.is_empty()).then_some(Value::Object(meta_patch));
             let binding = repo
@@ -1071,20 +1199,40 @@ pub async fn handle_inbound_project_event(
                     "",
                     "member",
                     &json!({ "channelKind": "project" }),
-                    primary_bot_id,
+                    target_bot_uuid,
                     meta_patch_val.as_ref(),
                 )
                 .await?;
 
-            if is_my_instance
-                && matches!(
+            if is_my_instance {
+                if let Some(bid) = event_bot_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
+                    let _ = repo
+                        .set_project_channel_seat_bot(binding.channel_id, bid)
+                        .await;
+                    if bot_replaced {
+                        let _ = repo
+                            .cancel_active_project_runs(binding.channel_id, "seat_bot_replaced")
+                            .await?;
+                        let _ = crate::enterprise::project_schedules::pause_and_rebind_project_schedules_for_bot(
+                            state,
+                            primary_owner_id,
+                            &project_id,
+                            bid,
+                        )
+                        .await;
+                    }
+                }
+                if matches!(
                     status.trim().to_ascii_uppercase().as_str(),
                     "REVOKED" | "REMOVED"
-                )
-            {
-                let _ = repo
-                    .cancel_active_project_runs(binding.channel_id, "seat_revoked")
-                    .await?;
+                ) {
+                    let _ = repo
+                        .cancel_active_project_runs(binding.channel_id, "seat_revoked")
+                        .await?;
+                }
             }
 
             let _ = ev_repo
@@ -1098,6 +1246,8 @@ pub async fn handle_inbound_project_event(
                         "instanceId": event_instance_id,
                         "status": status,
                         "mentionHandle": mention_handle,
+                        "primaryBotId": event_bot_id,
+                        "botReplaced": bot_replaced,
                         "isMyInstance": is_my_instance,
                         "reason": item.payload.get("reason").cloned().unwrap_or(Value::Null),
                     }),
@@ -1360,7 +1510,7 @@ pub async fn list_enterprise_projects(
 #[serde(rename_all = "camelCase")]
 pub struct LocalSeatAuthorizationRequest {
     pub action: SeatAuthorizationAction,
-    #[serde(default)]
+    #[serde(default, alias = "botId")]
     pub primary_bot_id: Option<String>,
     #[serde(default)]
     pub ownership_epoch: Option<i32>,
@@ -1392,7 +1542,10 @@ fn build_primary_bot_avatar_ref(bot: &Bot) -> Option<String> {
 }
 
 /// `POST /api/enterprise/projects/{id}/seats/{seat_id}/authorization`
-/// Auto-fills this instance's primary bot id / ownership epoch / display name / avatar ref on `authorize`.
+/// Authorizes or revokes the employee's seat in a project space.
+/// On `authorize`, accepts any active enterprise bot owned by the caller (`primaryBotId` / `botId`),
+/// defaulting to the instance's primary bot when omitted. When switching to a different bot, cancels
+/// active runs, swaps local channel membership, and pauses/rebinds local project schedules.
 pub async fn authorize_project_seat(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1402,47 +1555,84 @@ pub async fn authorize_project_seat(
 ) -> ApiResult<Json<Value>> {
     let ent_id = require_enterprise_projects(&state)?;
     let repo = Spec011CollabRepo::new(state.pool.clone());
+    let bot_repo = Spec005BotRepo::new(state.pool.clone());
 
-    let (primary_bot_id, ownership_epoch, bot_display_name, bot_avatar_ref) = match req.action {
-        SeatAuthorizationAction::Authorize => {
-            let local_primary = repo
-                .find_active_enterprise_primary_bot(Some(&auth.user_id))
-                .await?;
-            let pbot_id = req
-                .primary_bot_id
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| local_primary.as_ref().map(|(id, _, _, _)| id.to_string()))
-                .ok_or_else(|| {
+    let (selected_bot, primary_bot_id, ownership_epoch, bot_display_name, bot_avatar_ref) =
+        match req.action {
+            SeatAuthorizationAction::Authorize => {
+                let explicit_bot_id = req
+                    .primary_bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let resolved_bot: Option<Bot> = if let Some(raw_bid) = explicit_bot_id {
+                    let bot_uuid = Uuid::parse_str(raw_bid).map_err(|_| {
+                        ApiError::bad_request(
+                            "invalid_bot_id",
+                            format!("Invalid botId '{raw_bid}'"),
+                        )
+                    })?;
+                    let bot = bot_repo.get_bot(bot_uuid).await?.ok_or_else(|| {
+                        ApiError::not_found(
+                            "bot_not_found",
+                            "Selected bot was not found on this instance",
+                        )
+                    })?;
+                    if bot.owner_user_id != auth.user_id {
+                        return Err(ApiError::forbidden(
+                            "bot_owner_mismatch",
+                            "Only a bot owned by you can be assigned to your project seat",
+                        ));
+                    }
+                    if bot.space_type != SpaceType::Enterprise || !bot.is_active() {
+                        return Err(ApiError::conflict(
+                            "bot_not_active",
+                            "Only an active enterprise bot can participate in a project space",
+                        ));
+                    }
+                    Some(bot)
+                } else if let Some((pbot_id, _, _, _)) = repo
+                    .find_active_enterprise_primary_bot(Some(&auth.user_id))
+                    .await?
+                {
+                    bot_repo.get_bot(pbot_id).await?
+                } else {
+                    None
+                };
+
+                let target_bot = resolved_bot.ok_or_else(|| {
                     ApiError::conflict(
                         ERR_PRIMARY_BOT_REQUIRED,
-                        "No active enterprise primary bot is available on this instance to authorize this seat",
+                        "No active enterprise bot is available on this instance to authorize this seat",
                     )
                 })?;
-            let epoch = req
-                .ownership_epoch
-                .or_else(|| local_primary.as_ref().map(|(_, _, _, ep)| *ep))
-                .unwrap_or(1);
-            let display_name = req
-                .bot_display_name
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| local_primary.as_ref().map(|(_, _, name, _)| name.clone()));
-            let avatar_ref = if let Ok(bot_uuid) = Uuid::parse_str(&pbot_id) {
-                Spec005BotRepo::new(state.pool.clone())
-                    .get_bot(bot_uuid)
-                    .await?
-                    .as_ref()
-                    .and_then(build_primary_bot_avatar_ref)
-            } else {
-                None
-            };
-            (Some(pbot_id), Some(epoch), display_name, avatar_ref)
-        }
-        SeatAuthorizationAction::Revoke => (None, None, None, None),
-    };
+
+                let epoch = req.ownership_epoch.unwrap_or(target_bot.ownership_epoch);
+                let display_name = req
+                    .bot_display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| target_bot.name.clone());
+                let avatar_ref =
+                    Some(build_primary_bot_avatar_ref(&target_bot).unwrap_or_default());
+                let bot_id_str = target_bot.id.to_string();
+                (
+                    Some(target_bot),
+                    Some(bot_id_str),
+                    Some(epoch),
+                    Some(display_name),
+                    avatar_ref,
+                )
+            }
+            SeatAuthorizationAction::Revoke => (None, None, None, None, None),
+        };
 
     let hub_req = SeatAuthorizationRequest {
         action: req.action,
-        primary_bot_id,
+        primary_bot_id: primary_bot_id.clone(),
         ownership_epoch,
         bot_display_name,
         bot_avatar_ref,
@@ -1464,10 +1654,24 @@ pub async fn authorize_project_seat(
         )
         .await?;
 
+    let mut bot_replaced = false;
     if let Some(binding) = repo
         .get_channel_binding_by_project_id(&ent_id, &project_id)
         .await?
     {
+        let prev_meta = repo
+            .get_channel_metadata(binding.channel_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}));
+        let prev_bot_id = prev_meta
+            .get("mySeatBotId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         let new_status = resp
             .get("seat")
             .and_then(|s| s.get("status"))
@@ -1480,6 +1684,13 @@ pub async fn authorize_project_seat(
             .get("seat")
             .and_then(|s| s.get("mentionHandle"))
             .and_then(Value::as_str);
+        let resp_bot_id = resp
+            .get("seat")
+            .and_then(|s| s.get("primaryBotId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(primary_bot_id.as_deref());
         let mut patch = json!({
             "mySeatId": seat_id,
             "mySeatStatus": new_status,
@@ -1489,18 +1700,47 @@ pub async fn authorize_project_seat(
         {
             obj.insert("myMentionHandle".to_owned(), Value::String(h.to_owned()));
         }
+        if let Some(bid) = resp_bot_id
+            && let Some(obj) = patch.as_object_mut()
+        {
+            obj.insert("mySeatBotId".to_owned(), Value::String(bid.to_owned()));
+        }
         let _ = repo
             .merge_channel_metadata(binding.channel_id, &patch)
             .await;
-        if req.action == SeatAuthorizationAction::Revoke {
+
+        if req.action == SeatAuthorizationAction::Authorize
+            && let Some(ref bot) = selected_bot
+        {
+            bot_replaced = prev_bot_id
+                .as_deref()
+                .is_some_and(|prev| prev != bot.id.to_string().as_str());
+            let _ = repo
+                .set_project_channel_seat_bot(binding.channel_id, bot.id)
+                .await;
+            if bot_replaced {
+                let _ = repo
+                    .cancel_active_project_runs(binding.channel_id, "seat_bot_replaced")
+                    .await;
+                let _ = crate::enterprise::project_schedules::pause_and_rebind_project_schedules_for_bot(
+                    &state,
+                    &auth.user_id,
+                    &project_id,
+                    bot.id,
+                )
+                .await;
+            }
+        } else if req.action == SeatAuthorizationAction::Revoke {
             let _ = repo
                 .cancel_active_project_runs(binding.channel_id, "seat_revoked")
                 .await;
         }
     }
 
-    // A re-authorized seat re-registers local schedules that Hub paused or dropped meanwhile.
+    // A re-authorized seat (same bot) re-registers local schedules that Hub paused or dropped meanwhile.
+    // When switching to a different bot, schedules are intentionally paused until owner confirmation.
     if req.action == SeatAuthorizationAction::Authorize
+        && !bot_replaced
         && let Err(err) = crate::enterprise::project_schedules::sync_project_schedules(
             &state,
             &auth.user_id,
@@ -2465,12 +2705,7 @@ pub async fn internal_relay_project_reply(
         .get_bot(req.bot_id)
         .await?
         .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
-    if bot.space_type != SpaceType::Enterprise || !bot.is_primary {
-        return Err(ApiError::forbidden(
-            ERR_PRIMARY_BOT_REQUIRED,
-            "Only the instance's enterprise primary bot may post to project spaces",
-        ));
-    }
+    ensure_bot_authorized_for_project_seat(&state, &bot, &project_id).await?;
 
     let client_request_id = req
         .client_request_id
