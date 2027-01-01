@@ -734,6 +734,7 @@ async fn enterprise_blocks_external_persistent_stdio_and_supervisor_json_has_zer
         file_transfers: Default::default(),
         secure_fill_leases: Default::default(),
         slack_chrome_selections: Default::default(),
+        dsh_pairing_active: Default::default(),
     });
     let ent_token = "ent-s106-tok-123456";
     let ent_hash = botseat_core::sha256_hex(ent_token.as_bytes());

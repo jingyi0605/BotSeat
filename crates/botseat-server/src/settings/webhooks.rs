@@ -59,6 +59,35 @@ pub async fn resolve_public_webhook_base_url(state: &AppState) -> ApiResult<Stri
     Ok(url)
 }
 
+/// Returns the persisted DB webhook base URL (`pluginWebhookBaseUrl` or `publicUrl`),
+/// ignoring environment/bind fallbacks so LAN pairing can still auto-detect a routable IP
+/// when `BOTSEAT_PUBLIC_URL` points to loopback.
+pub async fn resolve_saved_plugin_webhook_base_url(state: &AppState) -> ApiResult<Option<String>> {
+    let settings = load(state).await?;
+    Ok(settings["pluginWebhookBaseUrl"]
+        .as_str()
+        .and_then(address)
+        .or_else(|| configured(&settings))
+        .map(str::to_owned))
+}
+
+/// Returns the explicitly configured webhook base URL (from Server settings or `BOTSEAT_PUBLIC_URL`),
+/// or `None` when only the default local bind address is available.
+pub async fn resolve_configured_plugin_webhook_base_url(
+    state: &AppState,
+) -> ApiResult<Option<String>> {
+    let settings = load(state).await?;
+    if let Some(plugin) = settings["pluginWebhookBaseUrl"].as_str().and_then(address) {
+        return Ok(Some(plugin.to_owned()));
+    }
+    let (url, source) = effective(state, configured(&settings));
+    if source == "server" {
+        Ok(None)
+    } else {
+        Ok(Some(url))
+    }
+}
+
 fn view(state: &AppState, settings: &Value) -> Json<Value> {
     let public = configured(settings);
     let (url, source) = effective(state, public);

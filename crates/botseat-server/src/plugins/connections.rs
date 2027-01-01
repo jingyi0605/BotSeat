@@ -96,10 +96,28 @@ pub async fn batch_connection_status(
     }
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let conns = repo.list_connections_by_ids(&ids).await?;
+    let configured_webhook_base =
+        crate::settings::webhooks::resolve_configured_plugin_webhook_base_url(&state)
+            .await
+            .ok()
+            .flatten();
     let statuses: Vec<Value> = conns
         .into_iter()
         .filter(|c| connection_visible_to(c, &auth))
         .map(|c| {
+            let supports_work_webhook = c.plugin_key == "dsh-web";
+            let webhook_path =
+                supports_work_webhook.then(|| crate::plugins::dsh_pairing::work_webhook_path(c.id));
+            let webhook_url = webhook_path.as_ref().and_then(|path| {
+                configured_webhook_base
+                    .as_deref()
+                    .map(|base| format!("{}{}", base.trim_end_matches('/'), path))
+            });
+            let webhook_received_at = c
+                .config
+                .get("webhookReceivedAt")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             json!({
                 "id": c.id,
                 "pluginKey": c.plugin_key,
@@ -107,6 +125,10 @@ pub async fn batch_connection_status(
                 "status": c.status,
                 "lastError": c.last_error,
                 "deviceLinkState": c.device_link_state,
+                "supportsWorkWebhook": supports_work_webhook,
+                "webhookPath": webhook_path,
+                "webhookUrl": webhook_url,
+                "webhookReceivedAt": webhook_received_at,
             })
         })
         .collect();
@@ -161,6 +183,32 @@ pub async fn get_connection_configuration(
         .public_url
         .as_deref()
         .map(|u| format!("{}/api/v0/plugin-oauth/callback", u.trim_end_matches('/')));
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let supports_work_webhook = conn.plugin_key == "dsh-web"
+        || conn_def
+            .as_ref()
+            .and_then(|d| d.work_tracking.as_ref())
+            .is_some_and(|w| w.webhook_supported);
+    let webhook_path =
+        supports_work_webhook.then(|| crate::plugins::dsh_pairing::work_webhook_path(conn.id));
+    let configured_webhook_base = if supports_work_webhook {
+        crate::settings::webhooks::resolve_configured_plugin_webhook_base_url(&state)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let webhook_url = webhook_path.as_ref().and_then(|path| {
+        configured_webhook_base
+            .as_deref()
+            .map(|base| format!("{}{}", base.trim_end_matches('/'), path))
+    });
+    let webhook_received_at = conn
+        .config
+        .get("webhookReceivedAt")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     Ok(Json(json!({
         "connectionId": conn.id,
@@ -175,6 +223,10 @@ pub async fn get_connection_configuration(
         "oauthLoopbackPort": loopback_port,
         "manualCallbackUrl": crate::plugins::oauth_and_device::MANUAL_OAUTH_REDIRECT,
         "callbackUrl": server_callback_url,
+        "supportsWorkWebhook": supports_work_webhook,
+        "webhookPath": webhook_path,
+        "webhookUrl": webhook_url,
+        "webhookReceivedAt": webhook_received_at,
     })))
 }
 
@@ -2502,19 +2554,69 @@ pub async fn invoke_plugin_tool(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DshPairRequest {
-    pub mcp_url: String,
-    pub pairing_code: Option<String>,
-    pub api_token: Option<String>,
-    pub webhook_secret: Option<String>,
+    pub host_url: String,
+    pub username: String,
+    pub password: String,
 }
 
-/// `POST /api/plugin-connections/:id/dsh-pair` (DSH-WEB one-click LAN pairing)
+struct DshPairingGuard {
+    state: AppState,
+    connection_id: Uuid,
+}
+
+impl Drop for DshPairingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.state.plugins.dsh_pairing_active.lock() {
+            active.remove(&self.connection_id);
+        }
+    }
+}
+
+fn parse_webhook_receipt_millis(cfg: &Value) -> Option<i64> {
+    cfg.get("webhookReceivedAt")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// `POST /api/plugin-connections/:id/dsh-pair` (DSH-WEB one-time LAN login pairing)
 pub async fn post_dsh_pair(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<DshPairRequest>,
 ) -> ApiResult<Json<Value>> {
+    if req.host_url.trim().is_empty()
+        || req.username.trim().is_empty()
+        || req.password.is_empty()
+        || req.host_url.len() > 4096
+        || req.username.len() > 4096
+        || req.password.len() > 4096
+    {
+        return Err(ApiError::bad_request(
+            "invalid_dsh_login",
+            "Enter the LAN address, username, and password.",
+        ));
+    }
+
+    {
+        let mut active = state
+            .plugins
+            .dsh_pairing_active
+            .lock()
+            .expect("dsh_pairing_active");
+        if !active.insert(id) {
+            return Err(ApiError::conflict(
+                "pairing_active",
+                "Setup is already running for this account.",
+            ));
+        }
+    }
+    let _guard = DshPairingGuard {
+        state: state.clone(),
+        connection_id: id,
+    };
+
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let conn = repo.get_connection(id).await?.ok_or_else(|| {
         ApiError::not_found(
@@ -2535,29 +2637,111 @@ pub async fn post_dsh_pair(
         PluginPolicyAction::ConfigureConnection,
     )?;
 
-    let validated = validate_self_hosted_endpoint(&req.mcp_url, true)?;
-    let mut cfg = conn.config.clone();
-    cfg["values"] = json!({ "MCP_URL": validated.as_str() });
-    cfg["url"] = json!(validated.as_str());
+    let dsh_base = crate::plugins::dsh_pairing::dsh_host_base(&req.host_url)?;
+    let webhook_url =
+        crate::plugins::dsh_pairing::pairing_webhook_url(&state, id, &dsh_base).await?;
+    let previous_receipt = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
+    let previous_receipt_save = previous_receipt.clone();
 
-    let mut secrets = repo
-        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
-        .await
-        .unwrap_or_else(|_| json!({}));
-    if let Some(tok) = req.api_token.or(req.pairing_code) {
-        secrets["API_TOKEN"] = json!(tok);
-    }
-    if let Some(ws) = req.webhook_secret {
-        secrets["WEBHOOK_SECRET"] = json!(ws);
-    }
-    repo.set_connection_secrets(id, &state.config.auth_secret, &secrets)
-        .await?;
-    let updated = repo
-        .update_connection_state(id, PluginConnectionStatus::Ready, &cfg, None, None)
-        .await?
-        .unwrap_or(conn);
+    let state_for_save = state.clone();
+    let auth_for_save = auth.clone();
+    crate::plugins::dsh_pairing::pair_dsh_host(
+        &req.host_url,
+        req.username.trim(),
+        &req.password,
+        &webhook_url,
+        move |mcp_url, token, webhook_secret| {
+            let state = state_for_save.clone();
+            let auth = auth_for_save.clone();
+            let previous_receipt = previous_receipt_save.clone();
+            async move {
+                let repo = Spec010PluginRepo::new(state.pool.clone());
+                let current = repo.get_connection(id).await?.ok_or_else(|| {
+                    ApiError::not_found(
+                        "plugin_connection_unavailable",
+                        "Plugin connection not found",
+                    )
+                })?;
 
-    Ok(Json(json!({ "paired": true, "connection": updated })))
+                let mut cfg = current.config.clone();
+                if !cfg.is_object() {
+                    cfg = json!({});
+                }
+                let mut values = cfg
+                    .get("values")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                values.insert("MCP_URL".to_owned(), json!(&mcp_url));
+                values.remove("mcpUrl");
+                cfg["values"] = Value::Object(values);
+                cfg["url"] = json!(&mcp_url);
+                let next_gen = cfg
+                    .get("runtime_generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    + 1;
+                cfg["runtime_generation"] = json!(next_gen);
+
+                let mut secrets = repo
+                    .decrypt_connection_secrets(&current, &state.config.auth_secret)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                if !secrets.is_object() {
+                    secrets = json!({});
+                }
+                let sec_map = secrets.as_object_mut().unwrap();
+                sec_map.insert("API_TOKEN".to_owned(), json!(&token));
+                sec_map.insert("WEBHOOK_SECRET".to_owned(), json!(&webhook_secret));
+                sec_map.remove("token");
+                sec_map.remove("webhookSecret");
+
+                repo.set_connection_secrets(id, &state.config.auth_secret, &secrets)
+                    .await?;
+                repo.update_connection_state(
+                    id,
+                    PluginConnectionStatus::Disconnected,
+                    &cfg,
+                    None,
+                    None,
+                )
+                .await?;
+
+                // Connect and discover live HTTP MCP tools before DSH-WEB fires `webhook-test`.
+                let _ = connect_connection(State(state.clone()), Extension(auth), Path(id)).await?;
+                if let Some(after_connect) = repo.get_connection(id).await? {
+                    *previous_receipt.lock().expect("previous_receipt") =
+                        parse_webhook_receipt_millis(&after_connect.config);
+                }
+                Ok(())
+            }
+        },
+    )
+    .await?;
+
+    let updated = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    let prev_ts = *previous_receipt.lock().expect("previous_receipt");
+    let latest_ts = parse_webhook_receipt_millis(&updated.config);
+    if latest_ts.is_none_or(|ts| prev_ts.is_some_and(|prev| ts <= prev)) {
+        return Err(ApiError::custom(
+            StatusCode::BAD_GATEWAY,
+            "dsh_receipt_missing",
+            "MCP connected. Check the webhook receiving server URL and run setup again.",
+            false,
+        ));
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "paired": true,
+        "connection": updated,
+        "webhookUrl": webhook_url,
+    })))
 }
 
 // -----------------------------------------------------------------------------
