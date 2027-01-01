@@ -44,19 +44,21 @@ fn memory_key(text: &str) -> String {
     normalize_memory_fact_text(text).to_lowercase()
 }
 
-/// Run background per-turn memory extraction using the shared `RoutedModelRuntime` (`background` slot).
+/// Run background per-turn memory extraction using the shared `RoutedModelRuntime` (`background`
+/// slot, falling back to `chat` if `background` returns `capability_disabled` because an
+/// enterprise has not configured a dedicated `background` model route).
 pub async fn run_turn_memory_extraction(
     pool: PgPool,
     model_runtime: Arc<RoutedModelRuntime>,
     wakeup: Option<WakeupCallback>,
     req: TurnMemoryExtractionRequest,
 ) {
-    let provider = model_runtime.provider_for_turn(TurnModelContext {
+    let make_ctx = |capability: &str| TurnModelContext {
         owner_user_id: req.owner_user_id.clone(),
         bot_id: Some(req.bot_id),
         run_id: Some(req.run_id),
         subagent_id: None,
-        capability: "background".to_owned(),
+        capability: capability.to_owned(),
         run_origin: Some("memory_extract".to_owned()),
         has_routine_origin: false,
         provider_override: None,
@@ -72,14 +74,82 @@ pub async fn run_turn_memory_extraction(
             frozen_prefix_sha: None,
         }),
         project_id: None,
-    });
-    let _ = run_turn_memory_extraction_with_provider(pool, provider, wakeup, req).await;
+    };
+    let primary_provider = model_runtime.provider_for_turn(make_ctx("background"));
+    let fallback_provider = model_runtime.provider_for_turn(make_ctx("chat"));
+    let _ = run_turn_memory_extraction_with_fallback(
+        pool,
+        primary_provider,
+        Some(fallback_provider),
+        wakeup,
+        req,
+    )
+    .await;
 }
 
 /// Testable core extraction routine returning the number of persisted memory mutations.
 pub async fn run_turn_memory_extraction_with_provider(
     pool: PgPool,
     provider: Arc<dyn ModelTurnProvider>,
+    wakeup: Option<WakeupCallback>,
+    req: TurnMemoryExtractionRequest,
+) -> usize {
+    run_turn_memory_extraction_with_fallback(pool, provider, None, wakeup, req).await
+}
+
+async fn infer_extraction_with_fallback(
+    primary: &Arc<dyn ModelTurnProvider>,
+    fallback: Option<&Arc<dyn ModelTurnProvider>>,
+    model_input: &ModelTurnInput,
+    bot_id: Uuid,
+    run_id: Uuid,
+) -> Option<String> {
+    match tokio::time::timeout(EXTRACTION_TIMEOUT, primary.next_turn(model_input)).await {
+        Ok(Ok(out)) => Some(out.assistant_text.unwrap_or_default()),
+        Ok(Err(err)) if err.code() == "capability_disabled" && fallback.is_some() => {
+            let fb = fallback.expect("checked is_some");
+            debug!(
+                bot_id = %bot_id,
+                run_id = %run_id,
+                error = %err,
+                "Background memory extraction slot disabled; falling back to chat slot"
+            );
+            match tokio::time::timeout(EXTRACTION_TIMEOUT, fb.next_turn(model_input)).await {
+                Ok(Ok(out)) => Some(out.assistant_text.unwrap_or_default()),
+                Ok(Err(fb_err)) => {
+                    warn!(
+                        bot_id = %bot_id,
+                        run_id = %run_id,
+                        error = %fb_err,
+                        "Per-turn memory extraction fallback inference failed"
+                    );
+                    None
+                }
+                Err(_) => {
+                    warn!(
+                        bot_id = %bot_id,
+                        run_id = %run_id,
+                        "Per-turn memory extraction fallback timed out"
+                    );
+                    None
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            warn!(bot_id = %bot_id, run_id = %run_id, error = %err, "Per-turn memory extraction inference failed");
+            None
+        }
+        Err(_) => {
+            warn!(bot_id = %bot_id, run_id = %run_id, "Per-turn memory extraction timed out");
+            None
+        }
+    }
+}
+
+async fn run_turn_memory_extraction_with_fallback(
+    pool: PgPool,
+    provider: Arc<dyn ModelTurnProvider>,
+    fallback_provider: Option<Arc<dyn ModelTurnProvider>>,
     wakeup: Option<WakeupCallback>,
     req: TurnMemoryExtractionRequest,
 ) -> usize {
@@ -147,21 +217,16 @@ pub async fn run_turn_memory_extraction_with_provider(
         max_output_tokens: Some(EXTRACTION_MAX_OUTPUT_TOKENS),
     };
 
-    let raw_output = match tokio::time::timeout(
-        EXTRACTION_TIMEOUT,
-        provider.next_turn(&model_input),
+    let Some(raw_output) = infer_extraction_with_fallback(
+        &provider,
+        fallback_provider.as_ref(),
+        &model_input,
+        req.bot_id,
+        req.run_id,
     )
     .await
-    {
-        Ok(Ok(out)) => out.assistant_text.unwrap_or_default(),
-        Ok(Err(err)) => {
-            warn!(bot_id = %req.bot_id, run_id = %req.run_id, error = %err, "Per-turn memory extraction inference failed");
-            return 0;
-        }
-        Err(_) => {
-            warn!(bot_id = %req.bot_id, run_id = %req.run_id, "Per-turn memory extraction timed out");
-            return 0;
-        }
+    else {
+        return 0;
     };
 
     let extracted = parse_extracted_memories(&raw_output, &existing);
@@ -511,5 +576,77 @@ mod tests {
             .unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].fact, "主人现在改养春兰");
+    }
+
+    struct FailingProvider {
+        code: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelTurnProvider for FailingProvider {
+        async fn next_turn(
+            &self,
+            _input: &ModelTurnInput,
+        ) -> Result<ModelTurnOutput, botseat_core::CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(botseat_core::CoreError::unavailable(
+                self.code,
+                "slot disabled",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn extraction_falls_back_to_chat_only_on_capability_disabled() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let primary: Arc<dyn ModelTurnProvider> = Arc::new(FailingProvider {
+            code: "capability_disabled",
+            calls: Arc::clone(&primary_calls),
+        });
+        let fallback: Arc<dyn ModelTurnProvider> = Arc::new(StaticExtractorProvider {
+            reply: "add: 元素硅中试进度65%".to_owned(),
+            calls: Arc::clone(&fallback_calls),
+        });
+        let input = ModelTurnInput {
+            messages: vec![AgentTurnMessage::new("user", "test")],
+            available_tools: Vec::new(),
+            max_output_tokens: Some(128),
+        };
+        let out = infer_extraction_with_fallback(
+            &primary,
+            Some(&fallback),
+            &input,
+            new_uuid_v7(),
+            new_uuid_v7(),
+        )
+        .await;
+        assert_eq!(out.as_deref(), Some("add: 元素硅中试进度65%"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+
+        // Non-capability_disabled errors must NOT silently fall back.
+        let other_err_calls = Arc::new(AtomicUsize::new(0));
+        let other_fb_calls = Arc::new(AtomicUsize::new(0));
+        let budget_primary: Arc<dyn ModelTurnProvider> = Arc::new(FailingProvider {
+            code: "budget_exhausted",
+            calls: Arc::clone(&other_err_calls),
+        });
+        let other_fb: Arc<dyn ModelTurnProvider> = Arc::new(StaticExtractorProvider {
+            reply: "should not run".to_owned(),
+            calls: Arc::clone(&other_fb_calls),
+        });
+        let out2 = infer_extraction_with_fallback(
+            &budget_primary,
+            Some(&other_fb),
+            &input,
+            new_uuid_v7(),
+            new_uuid_v7(),
+        )
+        .await;
+        assert_eq!(out2, None);
+        assert_eq!(other_err_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other_fb_calls.load(Ordering::SeqCst), 0);
     }
 }
