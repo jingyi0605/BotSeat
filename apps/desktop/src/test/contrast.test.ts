@@ -116,6 +116,12 @@ describe("WCAG contrast across all 8 theme combinations", () => {
         const transcriptColor = (name: string) => parseColor(resolve(transcriptVars, name));
         const userBubbleBg = over(transcriptColor("--message-user"), color("--bg-canvas"));
         check("--message-user-foreground on --message-user", transcriptColor("--message-user-foreground"), userBubbleBg);
+        const userMentionBg = over(transcriptColor("--message-user-mention-bg"), userBubbleBg);
+        check(
+          "--message-user-mention-fg on --message-user-mention-bg",
+          transcriptColor("--message-user-mention-fg"),
+          userMentionBg,
+        );
         check(
           "--message-user-selection-fg on --message-user-selection-bg",
           transcriptColor("--message-user-selection-fg"),

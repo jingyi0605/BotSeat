@@ -12,6 +12,8 @@
 [data-theme="light"] {
   --message-user: #1c1c1c;
   --message-user-foreground: #ffffff;
+  --message-user-mention-bg: rgb(255 255 255 / 18%);
+  --message-user-mention-fg: var(--message-user-foreground);
   --message-user-selection-bg: #ffffff;
   --message-user-selection-fg: #14161b;
   --message-assistant: rgb(28 28 28 / 6%);
@@ -34,6 +36,8 @@
 [data-theme="dark"] {
   --message-user: rgb(245 245 245 / 18%);
   --message-user-foreground: #f5f5f5;
+  --message-user-mention-bg: rgb(255 255 255 / 14%);
+  --message-user-mention-fg: var(--message-user-foreground);
   --message-user-selection-bg: #f5f5f7;
   --message-user-selection-fg: #111318;
   --message-assistant: rgb(245 245 245 / 4%);
@@ -59,6 +63,8 @@
 [data-theme="light"][data-accent="green"] {
   --message-user: var(--accent);
   --message-user-foreground: var(--accent-fg);
+  --message-user-mention-bg: rgb(0 0 0 / 18%);
+  --message-user-mention-fg: var(--message-user-foreground);
   --message-user-selection-bg: #ffffff;
   --message-user-selection-fg: var(--accent-text);
   --message-user-specular: rgb(255 255 255 / 12%);
@@ -69,6 +75,8 @@
 [data-theme="dark"][data-accent="blue"] {
   --message-user: #1d64d4;
   --message-user-foreground: #ffffff;
+  --message-user-mention-bg: rgb(0 0 0 / 22%);
+  --message-user-mention-fg: var(--message-user-foreground);
   --message-user-selection-bg: #ffffff;
   --message-user-selection-fg: #145bc2;
   --message-user-specular: rgb(255 255 255 / 8%);
@@ -79,6 +87,8 @@
 [data-theme="dark"][data-accent="purple"] {
   --message-user: #6d44c2;
   --message-user-foreground: #ffffff;
+  --message-user-mention-bg: rgb(0 0 0 / 22%);
+  --message-user-mention-fg: var(--message-user-foreground);
   --message-user-selection-bg: #ffffff;
   --message-user-selection-fg: #5b34ad;
   --message-user-specular: rgb(255 255 255 / 8%);
@@ -89,6 +99,8 @@
 [data-theme="dark"][data-accent="green"] {
   --message-user: #18754d;
   --message-user-foreground: #ffffff;
+  --message-user-mention-bg: rgb(0 0 0 / 22%);
+  --message-user-mention-fg: var(--message-user-foreground);
   --message-user-selection-bg: #ffffff;
   --message-user-selection-fg: #146340;
   --message-user-specular: rgb(255 255 255 / 8%);
@@ -225,6 +237,20 @@
     background-color: var(--message-user);
     background-image: linear-gradient(to bottom, var(--message-user-specular), transparent);
     color: var(--message-user-foreground);
+  }
+  .bs-message-mention {
+    display: inline;
+    border-radius: 5px;
+    padding: 1px 5px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 500;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+  .bs-message-bubble[data-role="user"] .bs-message-mention {
+    background: var(--message-user-mention-bg);
+    color: var(--message-user-mention-fg);
   }
   .bs-message-bubble[data-role="user"] .bs-inline-tag {
     display: inline-flex;
@@ -1225,7 +1251,7 @@
 }
 
 /* Unlayered so it outranks Tailwind text-colour utilities emitted by the Markdown renderer. */
-.bs-message-bubble[data-role="user"] *:not(code):not(pre):not(pre *):not(.bs-inline-tag, .bs-inline-tag *) {
+.bs-message-bubble[data-role="user"] *:not(code):not(pre):not(pre *):not(.bs-inline-tag, .bs-inline-tag *, .bs-message-mention) {
   color: inherit;
 }
 

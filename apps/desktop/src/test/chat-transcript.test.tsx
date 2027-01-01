@@ -94,6 +94,9 @@ it("renders a persistent bottom action + timestamp bar under each consecutive as
   const css = readFileSync(resolve(__dirname, "../styles/chat-transcript.css"), "utf8");
   expect(css).toContain('.bs-message-row[data-role="assistant"] + .bs-message-row[data-role="assistant"]:not([data-group-start="true"])');
   expect(css).toContain('.bs-message-actions[data-role="assistant"]');
+  expect(css).toContain('.bs-message-bubble[data-role="user"] .bs-message-mention');
+  expect(css).toContain("var(--message-user-mention-bg)");
+  expect(css).toContain("var(--message-user-mention-fg)");
 });
 
 it("opens A2AExchangeSheet scrolled to the latest message and respects manual scroll-up", () => {
