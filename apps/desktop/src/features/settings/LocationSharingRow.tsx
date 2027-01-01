@@ -145,7 +145,9 @@ export function LocationSharingRow({
     }
   };
 
-  if (!api?.getLocationState) return null;
+  if (!api?.getLocationState || serverDisabled || (loading && !state && !errorMessage)) {
+    return null;
+  }
 
   const formatLastFix = () => {
     const loc = state?.location;
@@ -171,98 +173,84 @@ export function LocationSharingRow({
     <>
       <SectionLabel>{t("settingsSectionPrivacy")}</SectionLabel>
       <SettingsGroup>
-        {serverDisabled ? (
+        <SettingsRow
+          title={t("settingsLocationTitle")}
+          description={
+            policyBlocksLocation
+              ? t("policyLocationBlockedDesc")
+              : t("settingsLocationDesc")
+          }
+          control={
+            <Switch
+              checked={state?.sharing.enabled === true}
+              disabled={
+                loading ||
+                busy ||
+                !state ||
+                (policyBlocksLocation && state?.sharing.enabled !== true)
+              }
+              ariaLabel={t("settingsLocationTitle")}
+              onCheckedChange={(checked) => void handleToggle(checked)}
+            />
+          }
+        />
+        {state?.sharing.enabled ? (
           <SettingsRow
-            title={t("settingsLocationTitle")}
-            description={t("settingsLocationServerDisabledDesc")}
+            stackControl
+            title={t("settingsLocationLastFixTitle")}
+            description={formatLastFix()}
             control={
-              <span className="text-[12px] text-[var(--text-tertiary)]">
-                {t("settingsUnavailable")}
-              </span>
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={busy || policyBlocksLocation}
+                  leftIcon={<RefreshCw className="size-3.5" strokeWidth={1.75} />}
+                  onClick={() => void handleUpdateNow()}
+                >
+                  {t("settingsLocationUpdateNow")}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy || !state.location}
+                  leftIcon={<Trash2 className="size-3.5" strokeWidth={1.75} />}
+                  onClick={() => void handleClear()}
+                >
+                  {t("settingsLocationClear")}
+                </Button>
+                {permissionDenied && !isHostedWeb && bridge.openSystemSettings ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    leftIcon={<MapPin className="size-3.5" strokeWidth={1.75} />}
+                    onClick={() =>
+                      void bridge.openSystemSettings?.("location").catch(() => undefined)
+                    }
+                  >
+                    {t("settingsLocationOpenSystemSettings")}
+                  </Button>
+                ) : null}
+              </div>
             }
           />
-        ) : (
-          <>
-            <SettingsRow
-              title={t("settingsLocationTitle")}
-              description={
-                policyBlocksLocation
-                  ? t("policyLocationBlockedDesc")
-                  : t("settingsLocationDesc")
-              }
-              control={
-                <Switch
-                  checked={state?.sharing.enabled === true}
-                  disabled={
-                    loading ||
-                    busy ||
-                    !state ||
-                    (policyBlocksLocation && state?.sharing.enabled !== true)
-                  }
-                  ariaLabel={t("settingsLocationTitle")}
-                  onCheckedChange={(checked) => void handleToggle(checked)}
-                />
-              }
-            />
-            {state?.sharing.enabled ? (
-              <SettingsRow
-                stackControl
-                title={t("settingsLocationLastFixTitle")}
-                description={formatLastFix()}
-                control={
-                  <div className="flex flex-wrap items-center justify-end gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      disabled={busy || policyBlocksLocation}
-                      leftIcon={<RefreshCw className="size-3.5" strokeWidth={1.75} />}
-                      onClick={() => void handleUpdateNow()}
-                    >
-                      {t("settingsLocationUpdateNow")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      disabled={busy || !state.location}
-                      leftIcon={<Trash2 className="size-3.5" strokeWidth={1.75} />}
-                      onClick={() => void handleClear()}
-                    >
-                      {t("settingsLocationClear")}
-                    </Button>
-                    {permissionDenied && !isHostedWeb && bridge.openSystemSettings ? (
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        leftIcon={<MapPin className="size-3.5" strokeWidth={1.75} />}
-                        onClick={() =>
-                          void bridge.openSystemSettings?.("location").catch(() => undefined)
-                        }
-                      >
-                        {t("settingsLocationOpenSystemSettings")}
-                      </Button>
-                    ) : null}
-                  </div>
-                }
-              />
-            ) : null}
-            {statusMessage ? (
-              <p
-                className="px-4 py-2 text-[12px] text-[var(--text-secondary)] border-t border-[var(--border-hairline)]"
-                role="status"
-              >
-                {statusMessage}
-              </p>
-            ) : null}
-            {errorMessage ? (
-              <p
-                className="px-4 py-2 text-[12px] text-[var(--danger)] border-t border-[var(--border-hairline)]"
-                role="alert"
-              >
-                {errorMessage}
-              </p>
-            ) : null}
-          </>
-        )}
+        ) : null}
+        {statusMessage ? (
+          <p
+            className="px-4 py-2 text-[12px] text-[var(--text-secondary)] border-t border-[var(--border-hairline)]"
+            role="status"
+          >
+            {statusMessage}
+          </p>
+        ) : null}
+        {errorMessage ? (
+          <p
+            className="px-4 py-2 text-[12px] text-[var(--danger)] border-t border-[var(--border-hairline)]"
+            role="alert"
+          >
+            {errorMessage}
+          </p>
+        ) : null}
       </SettingsGroup>
     </>
   );

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { GAPS_EN_US, GAPS_ZH_CN } from "../i18n/desktop-gaps";
 import { createDictateGesture } from "../lib/dictate-gesture";
 import {
@@ -393,18 +393,18 @@ describe("Spec 012.1 — ServerActivityRow", () => {
 });
 
 describe("Spec 012.1 — LocationSharingRow", () => {
-  it("shows disabled notice when server returns 404 location_disabled", async () => {
+  it("hides section when server returns 404 location_disabled", async () => {
+    let rejectRequest!: (err: unknown) => void;
     const api = {
-      getLocationState: vi.fn().mockRejectedValue(
-        new BotSeatApiError({
-          code: "location_disabled",
-          message: "disabled",
-          status: 404,
-        }),
+      getLocationState: vi.fn().mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectRequest = reject;
+          }),
       ),
     } as unknown as WorkspaceApi;
 
-    render(
+    const { container } = render(
       <LocationSharingRow
         api={api}
         bridge={makeMockBridge()}
@@ -413,7 +413,27 @@ describe("Spec 012.1 — LocationSharingRow", () => {
       />,
     );
 
-    await screen.findByText(GAPS_ZH_CN.settingsLocationServerDisabledDesc);
+    expect(container.firstChild).toBeNull();
+
+    await waitFor(() => {
+      expect(api.getLocationState).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      rejectRequest(
+        new BotSeatApiError({
+          code: "location_disabled",
+          message: "disabled",
+          status: 404,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText(GAPS_ZH_CN.settingsSectionPrivacy)).toBeNull();
+    expect(screen.queryByText(GAPS_ZH_CN.settingsLocationTitle)).toBeNull();
+    expect(screen.queryByText(GAPS_ZH_CN.settingsLocationServerDisabledDesc)).toBeNull();
+    expect(container.firstChild).toBeNull();
   });
 
   it("opens Windows location privacy settings after a denial", async () => {
