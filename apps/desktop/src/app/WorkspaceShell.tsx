@@ -76,7 +76,7 @@ import {
 } from "../components/ui";
 import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
-import type { DeepLinkRouteEvent } from "../lib/host-bridge";
+import type { DeepLinkRouteEvent, SavedSpace } from "../lib/host-bridge";
 import { useAccountMenuUpdate } from "../features/updates/desktopUpdate";
 import {
   DesktopUpdateBadge,
@@ -84,6 +84,7 @@ import {
   DesktopUpdateDialog,
 } from "../features/updates/DesktopUpdateNotice";
 import { readPersonalSpaceName, usePersonalSpaceName } from "../lib/space-names";
+import { cn } from "../lib/cn";
 import { BrandingWatermark } from "../components/brand/BrandingWatermark";
 import { QuickCapture } from "../features/outcomes/QuickCapture";
 import { useGoalBadge } from "../features/outcomes/useGoalBadge";
@@ -891,7 +892,18 @@ function DesktopOverlayBridge({
   return null;
 }
 
-function AccountSpaceList({ locale }: { locale: Locale }) {
+interface SpaceRemovalTarget {
+  space: SavedSpace;
+  name: string;
+}
+
+function AccountSpaceList({
+  locale,
+  onRequestRemove,
+}: {
+  locale: Locale;
+  onRequestRemove: (target: SpaceRemovalTarget) => void;
+}) {
   const { session, isHostedWeb, savedSpaces, switchSpace, enterDemoMode, busy } = useAuth();
   const [error, setError] = useState<AppMessageKey | null>(null);
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -904,6 +916,7 @@ function AccountSpaceList({ locale }: { locale: Locale }) {
         name: t(spaceKind === "personal" ? "personalSpace" : "enterpriseSpace"),
         address: "",
         select: () => enterDemoMode(spaceKind),
+        space: null,
       }))
     : savedSpaces.map((space) => ({
         spaceKind: space.spaceKind,
@@ -913,6 +926,7 @@ function AccountSpaceList({ locale }: { locale: Locale }) {
           : readPersonalSpaceName(space.serverUrl, space.userId) || t("personalSpace"),
         address: space.serverUrl,
         select: () => switchSpace(space),
+        space,
       }));
 
   return (
@@ -921,8 +935,9 @@ function AccountSpaceList({ locale }: { locale: Locale }) {
       <DropdownMenuLabel aria-live="polite">
         {busy ? t("loading") : t("switchSpace")}
       </DropdownMenuLabel>
-      {spaces.map(({ spaceKind, current, name, address, select }) => {
+      {spaces.map(({ spaceKind, current, name, address, select, space }) => {
         const Icon = spaceKind === "enterprise" ? Building2 : UserRound;
+        const removable = !current && space !== null;
         return (
           <DropdownMenuItem
             key={address || spaceKind}
@@ -930,7 +945,12 @@ function AccountSpaceList({ locale }: { locale: Locale }) {
             aria-current={current || undefined}
             disabled={busy}
             title={address || name}
-            className={address ? "min-h-11" : undefined}
+            className={cn("group/space", address && "min-h-11")}
+            onKeyDown={(event) => {
+              if (!removable || (event.key !== "Delete" && event.key !== "Backspace")) return;
+              event.preventDefault();
+              onRequestRemove({ space, name });
+            }}
             onSelect={(event) => {
               if (current) return;
               event.preventDefault();
@@ -948,6 +968,24 @@ function AccountSpaceList({ locale }: { locale: Locale }) {
                 )}
               </span>
               {current && <Check className="size-4 shrink-0 text-accent-text" aria-hidden="true" />}
+              {removable && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={`${t("removeSpace")}: ${name}`}
+                  title={t("removeSpace")}
+                  data-testid="account-space-remove"
+                  className="grid size-6 shrink-0 place-items-center rounded-md text-[var(--text-tertiary)] opacity-0 transition-opacity hover:bg-surface-active hover:text-[var(--text-primary)] group-hover/space:opacity-100 group-data-[highlighted]/space:opacity-100 [@media(hover:none)]:opacity-100"
+                  onClick={(event) => {
+                    // Keep the row's own select handler from switching to this space.
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onRequestRemove({ space, name });
+                  }}
+                >
+                  <X className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
             </span>
           </DropdownMenuItem>
         );
@@ -971,7 +1009,7 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
   const {
     api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, switchServer, isHostedWeb,
-    busy, updateSessionUser,
+    busy, updateSessionUser, removeSpace,
   } = useAuth();
   const {
     snapshot,
@@ -1255,6 +1293,7 @@ export function WorkspaceShell({
   const [clearingBot, setClearingBot] = useState(false);
   const [clearBotError, setClearBotError] = useState<string | null>(null);
   const [deleteBotTarget, setDeleteBotTarget] = useState<BotSummary | null>(null);
+  const [removeSpaceTarget, setRemoveSpaceTarget] = useState<SpaceRemovalTarget | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
   const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
   const [disbandGroupTarget, setDisbandGroupTarget] = useState<{ id: string; name: string } | null>(
@@ -2596,7 +2635,13 @@ export function WorkspaceShell({
                         : t("enterpriseSimulateDisconnect")}
                     </DropdownMenuItem>
                   )}
-                  <AccountSpaceList locale={locale} />
+                  <AccountSpaceList
+                    locale={locale}
+                    onRequestRemove={(target) => {
+                      desktopUpdate.onOpenChange(false);
+                      setRemoveSpaceTarget(target);
+                    }}
+                  />
                   {!isHostedWeb && session?.mode === "live" && (
                     <DropdownMenuItem
                       icon={<Server strokeWidth={1.75} />}
@@ -3828,6 +3873,44 @@ export function WorkspaceShell({
           <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
             {clearBotError}
           </p>
+        )}
+      </Modal>
+
+      {/* Remove Saved Space Confirmation Modal */}
+      <Modal
+        open={Boolean(removeSpaceTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRemoveSpaceTarget(null);
+        }}
+        size="sm"
+        icon={<AlertTriangle strokeWidth={1.75} />}
+        title={t("removeSpaceModalTitle")}
+        description={t("removeSpaceModalDesc")}
+        closeLabel={t("close")}
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setRemoveSpaceTarget(null)}>
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger-solid"
+              size="sm"
+              data-testid="account-space-remove-confirm"
+              onClick={() => {
+                if (removeSpaceTarget) void removeSpace(removeSpaceTarget.space);
+                setRemoveSpaceTarget(null);
+              }}
+            >
+              {t("removeSpaceConfirmBtn")}
+            </Button>
+          </>
+        }
+      >
+        {removeSpaceTarget && (
+          <div className="rounded-lg bg-surface-subtle px-3 py-2">
+            <p className="truncate text-[13px] font-medium text-[var(--text-primary)]">{removeSpaceTarget.name}</p>
+            <p className="truncate text-caption text-[var(--text-tertiary)]">{removeSpaceTarget.space.serverUrl}</p>
+          </div>
         )}
       </Modal>
 
