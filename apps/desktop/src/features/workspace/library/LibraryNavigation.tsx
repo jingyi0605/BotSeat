@@ -24,7 +24,6 @@ interface LibraryNavigationProps {
 
 const scopes: readonly [LibraryScope, AppMessageKey, keyof LibraryScopeCounts][] = [
   ["all", "libraryScopeAll", "all"],
-  ["notes", "libraryScopeNotes", "notes"],
   ["user_sent", "libraryScopeUserSent", "userSent"],
   ["bot_sent", "libraryScopeBotSent", "botSent"],
   ["archived", "libraryScopeArchived", "archived"],

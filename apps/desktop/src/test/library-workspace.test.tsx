@@ -175,9 +175,8 @@ describe("LibraryWorkspace", () => {
     fireEvent.click(within(noteDialog).getByRole("button", { name: "创建笔记" }));
     await within(main).findByText("架构评审备忘");
 
-    fireEvent.click(within(nav).getByRole("button", { name: /^笔记/ }));
-    await within(main).findByText("架构评审备忘");
-    fireEvent.click(within(nav).getByRole("button", { name: /全部/ }));
+    // Duplicate "笔记" scope tab is omitted from Library sub-navigation
+    expect(within(nav).queryByRole("button", { name: /^笔记/ })).toBeNull();
 
     // 2. Edit custom tags on an item
     const docxRow = (await within(main).findByText("2027-供应商框架协议模板.docx")).closest(

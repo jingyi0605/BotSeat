@@ -107,10 +107,10 @@ describe("Spec 019.1: Library Markdown Notes & Goals Entry Consolidation", () =>
     expect(within(subnav).getByRole("button", { name: /待我处理/ })).toBeInTheDocument();
     expect(within(subnav).queryByRole("button", { name: "笔记" })).toBeNull();
 
-    // Switch to Library tab -> Notes scope is available there
+    // Switch to Library tab -> duplicate "笔记" scope is removed (Notes has its own top-level tab)
     fireEvent.click(screen.getByRole("button", { name: "资料库" }));
     const libCategories = await screen.findByRole("navigation", { name: "资料分类" });
-    expect(within(libCategories).getByRole("button", { name: /^笔记/ })).toBeInTheDocument();
+    expect(within(libCategories).queryByRole("button", { name: /^笔记/ })).toBeNull();
   });
 
   it("renders Notes as a top-level tab with collapsible left list and inline right editor", async () => {
