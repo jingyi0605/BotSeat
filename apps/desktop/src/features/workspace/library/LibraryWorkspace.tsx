@@ -117,6 +117,8 @@ export function LibraryWorkspace({
     null,
   );
   const [pendingDeleteEntry, setPendingDeleteEntry] = useState<LibraryEntryView | null>(null);
+  const [emptyTrashConfirmOpen, setEmptyTrashConfirmOpen] = useState(false);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [tagModalEntry, setTagModalEntry] = useState<LibraryEntryView | null>(null);
@@ -558,6 +560,34 @@ export function LibraryWorkspace({
   };
 
   const hasFilters = Boolean(searchInput || activeTags.length > 0 || activeBotId);
+  const trashCount = counts?.trash ?? 0;
+  const canEmptyTrash = Boolean(
+    api?.emptyLibraryTrash &&
+      (trashCount > 0 || (scope === "trash" && (listing?.items.length ?? 0) > 0)),
+  );
+  const emptyTrashDescription =
+    !hasFilters && trashCount > 0
+      ? `${t("libraryEmptyTrashConfirmPrefix")}${trashCount}${t("libraryEmptyTrashConfirmSuffix")}`
+      : t("libraryEmptyTrashConfirmGeneric");
+
+  const handleEmptyTrashConfirm = async () => {
+    if (!api?.emptyLibraryTrash || emptyingTrash) return;
+    setEmptyingTrash(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await api.emptyLibraryTrash();
+      setEmptyTrashConfirmOpen(false);
+      setActionNotice(t("libraryEmptyTrashSuccess"));
+      reloadAllRef.current();
+    } catch (err) {
+      setEmptyTrashConfirmOpen(false);
+      setActionError(err instanceof Error ? err.message : t("libraryUpdateFailed"));
+    } finally {
+      setEmptyingTrash(false);
+    }
+  };
+
   const canForward = Boolean(api?.forwardLibraryItem && forwardableBots.length > 0);
   const entryViewProps = {
     api,
@@ -583,6 +613,9 @@ export function LibraryWorkspace({
         scopeCounts={counts}
         recentItems={recentlyOpened}
         disabled={enterprisePaused}
+        canEmptyTrash={canEmptyTrash}
+        emptyingTrash={emptyingTrash}
+        onEmptyTrash={api?.emptyLibraryTrash ? () => setEmptyTrashConfirmOpen(true) : undefined}
         onNewNote={() => setNewNoteOpen(true)}
         onScopeChange={switchScope}
         onOpenRecent={openEntry}
@@ -837,6 +870,38 @@ export function LibraryWorkspace({
           </p>
         )}
       </Modal>
+
+      <Modal
+        open={emptyTrashConfirmOpen}
+        onOpenChange={(isOpen) => {
+          if (!isOpen && !emptyingTrash) setEmptyTrashConfirmOpen(false);
+        }}
+        size="sm"
+        title={t("libraryEmptyTrashTitle")}
+        description={emptyTrashDescription}
+        closeLabel={t("close")}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={emptyingTrash}
+              onClick={() => setEmptyTrashConfirmOpen(false)}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger-solid"
+              size="sm"
+              loading={emptyingTrash}
+              disabled={emptyingTrash || enterprisePaused}
+              onClick={() => void handleEmptyTrashConfirm()}
+            >
+              {t("libraryEmptyTrashBtn")}
+            </Button>
+          </>
+        }
+      />
 
       <Modal
         open={Boolean(forwardTarget)}

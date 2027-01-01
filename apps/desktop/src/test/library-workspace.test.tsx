@@ -325,4 +325,75 @@ describe("LibraryWorkspace", () => {
       }),
     );
   });
+
+  it("shows Empty Recycle Bin button in trash scope and clears all trashed items after confirmation", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const bootstrap = await api.getClientBootstrap();
+
+    render(
+      <TooltipProvider>
+        <LibraryView
+          api={api}
+          bots={bootstrap.bots}
+          accountName="jackson"
+          enterprisePaused={false}
+        />
+      </TooltipProvider>,
+    );
+
+    const nav = screen.getByLabelText("资料库导航");
+    const main = screen.getByRole("main");
+
+    // Not shown in "全部" scope
+    await within(main).findByText("Q4-交付验收报告.pdf");
+    expect(within(nav).queryByRole("button", { name: "清空回收站" })).toBeNull();
+
+    // Trash a non-direct-upload deliverable as well so trash has multiple source kinds
+    const reportRow = within(main).getByText("Q4-交付验收报告.pdf").closest(".library-list-row") as HTMLElement;
+    const reportMore = within(reportRow).getByRole("button", { name: "更多操作" });
+    fireEvent.pointerDown(reportMore, { button: 0, ctrlKey: false });
+    fireEvent.keyDown(reportMore, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "移入回收站" }));
+    await waitFor(() => {
+      expect(within(main).queryByText("Q4-交付验收报告.pdf")).toBeNull();
+    });
+
+    // Switch to Trash scope: Empty Recycle Bin button is shown & enabled
+    fireEvent.click(within(nav).getByRole("button", { name: /回收站/ }));
+    await within(main).findByText("Q4-交付验收报告.pdf");
+    await within(main).findByText("W48-旧版草稿备份.pdf");
+
+    // Non-direct-upload trashed file ALSO exposes single-entry "永久删除" action
+    const trashedReportRow = within(main)
+      .getByText("Q4-交付验收报告.pdf")
+      .closest(".library-list-row") as HTMLElement;
+    const trashedReportMore = within(trashedReportRow).getByRole("button", { name: "更多操作" });
+    fireEvent.pointerDown(trashedReportMore, { button: 0, ctrlKey: false });
+    fireEvent.keyDown(trashedReportMore, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "永久删除" }));
+    const singleDeleteDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(singleDeleteDialog).getByRole("button", { name: "永久删除" }));
+    await waitFor(() => {
+      expect(within(main).queryByText("Q4-交付验收报告.pdf")).toBeNull();
+    });
+    expect(within(main).getByText("W48-旧版草稿备份.pdf")).toBeInTheDocument();
+
+    const emptyBtn = within(nav).getByRole("button", { name: "清空回收站" });
+    expect(emptyBtn).toBeEnabled();
+
+    // Open confirmation modal and confirm
+    fireEvent.click(emptyBtn);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/确定要清空回收站中的全部 1 项资料吗/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "清空回收站" }));
+
+    // Trash becomes empty, notice shown, button disabled
+    await within(main).findByText("回收站为空。");
+    expect(within(main).getByText("回收站已清空。")).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "清空回收站" })).toBeDisabled();
+
+    // Active files remain untouched
+    fireEvent.click(within(nav).getByRole("button", { name: /全部/ }));
+    await within(main).findByText("营收汇总与预算核算.xlsx");
+  });
 });
