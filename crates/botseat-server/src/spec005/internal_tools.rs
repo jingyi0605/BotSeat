@@ -9369,12 +9369,6 @@ pub async fn post_internal_tool_call(
                     "Enterprise project collaboration tools are only available in enterprise spaces",
                 ));
             }
-            if !bot.is_primary {
-                return Err(ApiError::forbidden(
-                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
-                    "Only the instance's primary bot may invoke ProjectSpaceListSeats",
-                ));
-            }
             let arg_pid = req
                 .arguments
                 .get("projectId")
@@ -9396,6 +9390,12 @@ pub async fn post_internal_tool_call(
                     )
                 })?,
             };
+            crate::enterprise::project_routes::ensure_bot_authorized_for_project_seat(
+                &state,
+                &bot,
+                &project_id,
+            )
+            .await?;
             let path = botseat_hub_protocol::paths::hub::project_seats(&project_id);
             let resp = state
                 .enterprise
@@ -9422,12 +9422,6 @@ pub async fn post_internal_tool_call(
                     "Enterprise project collaboration tools are only available in enterprise spaces",
                 ));
             }
-            if !bot.is_primary {
-                return Err(ApiError::forbidden(
-                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
-                    "Only the instance's primary bot may invoke ProjectSpaceAssignTask",
-                ));
-            }
             let arg_pid = req
                 .arguments
                 .get("projectId")
@@ -9449,6 +9443,12 @@ pub async fn post_internal_tool_call(
                     )
                 })?,
             };
+            crate::enterprise::project_routes::ensure_bot_authorized_for_project_seat(
+                &state,
+                &bot,
+                &project_id,
+            )
+            .await?;
             let title = req
                 .arguments
                 .get("title")
@@ -9564,12 +9564,6 @@ pub async fn post_internal_tool_call(
                     "Enterprise project collaboration tools are only available in enterprise spaces",
                 ));
             }
-            if !bot.is_primary {
-                return Err(ApiError::forbidden(
-                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
-                    "Only the instance's primary bot may invoke ProjectSpaceSubmitDeliverable",
-                ));
-            }
             let arg_pid = req
                 .arguments
                 .get("projectId")
@@ -9591,6 +9585,12 @@ pub async fn post_internal_tool_call(
                     )
                 })?,
             };
+            crate::enterprise::project_routes::ensure_bot_authorized_for_project_seat(
+                &state,
+                &bot,
+                &project_id,
+            )
+            .await?;
             let delegation_id = req
                 .arguments
                 .get("delegationId")
@@ -9678,12 +9678,6 @@ pub async fn post_internal_tool_call(
                     "Enterprise project collaboration tools are only available in enterprise spaces",
                 ));
             }
-            if !bot.is_primary {
-                return Err(ApiError::forbidden(
-                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
-                    "Only the instance's primary bot may invoke ProjectSpaceReviewDeliverable",
-                ));
-            }
             let arg_pid = req
                 .arguments
                 .get("projectId")
@@ -9705,6 +9699,12 @@ pub async fn post_internal_tool_call(
                     )
                 })?,
             };
+            crate::enterprise::project_routes::ensure_bot_authorized_for_project_seat(
+                &state,
+                &bot,
+                &project_id,
+            )
+            .await?;
             let delivery_id = req
                 .arguments
                 .get("deliveryId")
@@ -9784,12 +9784,6 @@ pub async fn post_internal_tool_call(
                     "Enterprise project collaboration tools are only available in enterprise spaces",
                 ));
             }
-            if !bot.is_primary {
-                return Err(ApiError::forbidden(
-                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
-                    "Only the instance's primary bot may invoke ProjectSpaceListKnowledge",
-                ));
-            }
             let arg_pid = req
                 .arguments
                 .get("projectId")
@@ -9814,6 +9808,12 @@ pub async fn post_internal_tool_call(
                     validate_hub_uuid_arg(&inferred, "projectId")?
                 }
             };
+            crate::enterprise::project_routes::ensure_bot_authorized_for_project_seat(
+                &state,
+                &bot,
+                &project_id,
+            )
+            .await?;
             // Verify authorized seat BEFORE calling Hub knowledge endpoints
             ensure_authorized_project_seat(&state, &bot, &project_id).await?;
 
@@ -9866,12 +9866,6 @@ pub async fn post_internal_tool_call(
                     "Enterprise project collaboration tools are only available in enterprise spaces",
                 ));
             }
-            if !bot.is_primary {
-                return Err(ApiError::forbidden(
-                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
-                    "Only the instance's primary bot may invoke ProjectSpaceReadKnowledge",
-                ));
-            }
             let arg_pid = req
                 .arguments
                 .get("projectId")
@@ -9896,6 +9890,12 @@ pub async fn post_internal_tool_call(
                     validate_hub_uuid_arg(&inferred, "projectId")?
                 }
             };
+            crate::enterprise::project_routes::ensure_bot_authorized_for_project_seat(
+                &state,
+                &bot,
+                &project_id,
+            )
+            .await?;
             let raw_item_id = req
                 .arguments
                 .get("itemId")

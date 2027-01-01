@@ -385,11 +385,7 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
                 tools: cred_tools,
             });
         }
-        if ctx.run_origin == "routine"
-            && ctx.is_enterprise
-            && ctx.is_primary_bot
-            && ctx.project_id.is_some()
-        {
+        if ctx.run_origin == "routine" && ctx.is_enterprise && ctx.project_id.is_some() {
             let mut ent_tools = vec![
                 contract_tool("ProjectSpaceListSeats", "enterprise", false, false),
                 contract_tool("ProjectSpaceListKnowledge", "enterprise", false, false),
@@ -670,7 +666,13 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
             },
             tools: ent_tools,
         });
-        if is_primary && let Some(cat) = lazy_categories.last_mut() {
+        let is_project_space_turn = !ctx.is_subagent
+            && (ctx.channel_kind == Some(ChannelKind::EnterpriseChannel)
+                || ctx.run_origin == "enterprise_project"
+                || ctx.project_id.is_some());
+        if (is_primary || is_project_space_turn)
+            && let Some(cat) = lazy_categories.last_mut()
+        {
             cat.tools.extend([
                 contract_tool("ProjectSpaceListSeats", "enterprise", false, false),
                 contract_tool("ProjectSpaceListKnowledge", "enterprise", false, false),
@@ -679,6 +681,19 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
                 contract_tool("ProjectSpaceSubmitDeliverable", "enterprise", false, false),
                 contract_tool("ProjectSpaceReviewDeliverable", "enterprise", false, false),
             ]);
+            if is_project_space_turn
+                && !cat
+                    .tools
+                    .iter()
+                    .any(|t| t.name == "ListEnterpriseDelegations")
+            {
+                cat.tools.push(contract_tool(
+                    "ListEnterpriseDelegations",
+                    "enterprise",
+                    false,
+                    true,
+                ));
+            }
             cat.tools.sort_by(|a, b| a.name.cmp(&b.name));
         }
     }
