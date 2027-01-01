@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use botseat_computer::browser_tunnel::{BrowserTunnelConfig, start_configured_browser_tunnel};
+use botseat_computer::browser_tunnel::{
+    BrowserTunnelConfig, start_configured_browser_tunnel, start_configured_egress_socks5_bridge,
+};
+use botseat_computer::network::browser_tunnel::DEFAULT_SOCKS5_PORT;
 use botseat_computer::network::{DohProxyConfig, build_marked_tcp_socket, spawn_doh_udp_proxy};
 use botseat_computer::{
     ComputerAppState, build_computer_router, routes::spawn_shell_revival_forwarder,
@@ -82,9 +85,12 @@ async fn main() {
         spawn_doh_udp_proxy(DohProxyConfig::default(), bg_cancel.clone());
     }
 
-    // Auto-start real `BrowserTunnelClient` + local SOCKS5 (`:18791`) when server WS URL is configured.
+    // Auto-start real `BrowserTunnelClient` + local SOCKS5 (`:18791`) when server WS URL is configured,
+    // or standalone local SOCKS5 bridge forwarding to Hub Gateway (`BOTSEAT_EGRESS_SOCKS5_URL`) when
+    // only Gateway egress proxy is configured (`Spec 020`).
     // Under default fail-closed policy (`P1-1`), startup failure MUST exit instead of running fail-open!
     let mut tunnel_handle = None;
+    let mut egress_bridge_handle = None;
     if let Some(tunnel_cfg) =
         BrowserTunnelConfig::from_env(&control_token, Some(Arc::clone(&state.network_reconciler)))
     {
@@ -99,6 +105,46 @@ async fn main() {
             }
             Err(e) => {
                 error!(error = %e, "Fatal: BrowserTunnelClient startup failed under fail-closed policy; aborting startup");
+                std::process::exit(1);
+            }
+        }
+    } else if let Some(egress_socks5_url) = std::env::var("BOTSEAT_EGRESS_SOCKS5_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let socks5_bind_addr = std::env::var("BOTSEAT_BROWSER_SOCKS5_ADDR")
+            .ok()
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], DEFAULT_SOCKS5_PORT)));
+        let fail_closed = std::env::var("BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
+            .unwrap_or(true);
+        match start_configured_egress_socks5_bridge(
+            &egress_socks5_url,
+            socks5_bind_addr,
+            fail_closed,
+            &state,
+            bg_cancel.clone(),
+        )
+        .await
+        {
+            Ok(Some(handle)) => {
+                egress_bridge_handle = Some(handle);
+            }
+            Ok(None) => {
+                warn!(
+                    "Standalone Hub Gateway SOCKS5 bridge failed to start with fail_closed disabled; continuing without bridge"
+                );
+            }
+            Err(e) => {
+                error!(error = %e, "Fatal: Standalone Hub Gateway SOCKS5 bridge startup failed under fail-closed policy; aborting startup");
                 std::process::exit(1);
             }
         }
@@ -131,6 +177,9 @@ async fn main() {
             info!("SIGTERM/SIGINT received; running bounded graceful shutdown");
             bg_cancel.cancel();
             if let Some(handle) = tunnel_handle.take() {
+                handle.shutdown().await;
+            }
+            if let Some(handle) = egress_bridge_handle.take() {
                 handle.shutdown().await;
             }
             shutdown_state.browser_runtime.stop_all().await;
