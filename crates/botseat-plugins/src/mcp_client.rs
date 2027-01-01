@@ -133,19 +133,49 @@ enum HttpPostOutcome {
     FallbackLegacySse(String),
 }
 
+fn is_local_or_private_http_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".local") {
+        return true;
+    }
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
 impl HttpMcpClient {
     pub fn new(
         endpoint: impl Into<String>,
         headers: BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Self, McpClientError> {
-        let client = reqwest::Client::builder()
+        let endpoint = endpoint.into();
+        let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if is_local_or_private_http_endpoint(&endpoint) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| McpClientError::Transport(format!("Failed building HTTP client: {e}")))?;
         Ok(Self {
-            endpoint: endpoint.into(),
+            endpoint,
             headers,
             timeout,
             client,

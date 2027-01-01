@@ -1,34 +1,35 @@
 {
   "setup": {
+    "instructions": "Use one-time LAN setup below with your DSH-WEB address, username, and password to configure MCP and webhooks automatically, or fill MCP URL and API token manually.",
     "fields": {
       "MCP_URL": {
-        "placeholder": "http://192.168.1.10:3000/mcp",
-        "description": "MCP service URL exposed by DSH-WEB."
+        "placeholder": "http://192.168.1.10:13080/mcp",
+        "description": "Full MCP service URL exposed by DSH-WEB (including /mcp)."
       },
       "API_TOKEN": {
-        "description": "Token required to access DSH-WEB."
+        "description": "API key required to access DSH-WEB (sent as a Bearer token)."
       },
       "WEBHOOK_SECRET": {
-        "description": "Used to verify signatures of DSH-WEB callback events."
+        "description": "Used to verify signatures of DSH-WEB callback events. Leave empty for polling only."
       },
       "EXCLUDED_WORKSPACES": {
-        "placeholder": "workspace-a,workspace-b",
-        "description": "Workspaces that must not be tracked; separate multiple entries with commas."
+        "placeholder": "ws-1, ws-2",
+        "description": "Workspace IDs that must not be tracked; separate multiple entries with commas. Hidden workspaces are excluded automatically."
       }
     }
   },
   "tools": {
-    "list_sessions": {
-      "title": "List sessions",
-      "description": "List coding sessions."
-    },
-    "list_workspaces": {
+    "workspace_list": {
       "title": "List workspaces",
-      "description": "List DSH-WEB workspaces."
+      "description": "List managed DSH-WEB workspaces."
     },
-    "start_session": {
-      "title": "Start session",
-      "description": "Start a coding session."
+    "session_list": {
+      "title": "List sessions",
+      "description": "List coding sessions in managed workspaces."
+    },
+    "session_create": {
+      "title": "Create session",
+      "description": "Create a coding session in a workspace."
     }
   }
 }
