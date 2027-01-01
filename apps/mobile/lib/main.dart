@@ -70,13 +70,10 @@ class _RouteTrackingObserver extends NavigatorObserver {
 }
 
 class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBindingObserver {
-  late final AppController _controller = widget.controller ??
+  late final AppController _controller =
+      widget.controller ??
       (widget.enableBackgroundCoreBoot
-          ? AppController(
-              seed: AppSeed.empty(),
-              signedIn: false,
-              connectionMode: ConnectionMode.liveBackend,
-            )
+          ? AppController(seed: AppSeed.empty(), signedIn: false, connectionMode: ConnectionMode.liveBackend)
           : AppController());
   late final bool _ownsController = widget.controller == null;
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
@@ -113,10 +110,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     if (live == null || !_controller.isLive) return;
     final scope = _controller.activeSpace?.id ?? '';
     if (scope.length == 64 && live.installationId.isNotEmpty) {
-      unawaited(live.pushAndShare.syncNativePushToken(
-        installationId: live.installationId,
-        notificationScope: scope,
-      ));
+      unawaited(live.pushAndShare.syncNativePushToken(installationId: live.installationId, notificationScope: scope));
     }
   }
 
@@ -167,22 +161,26 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       _pendingInitialResolution = resolution;
       return;
     }
+    // Never stack a duplicate /directory root route on warm deep links (e.g. enterprise/open).
+    if (resolution.routeName == AppRoutes.directory) {
+      final nav = _navigatorKey.currentState;
+      if (nav == null) return;
+      if (_routeObserver.currentRouteName == AppRoutes.directory && !nav.canPop()) {
+        return;
+      }
+      nav.pushNamedAndRemoveUntil(AppRoutes.directory, (_) => false, arguments: resolution);
+      return;
+    }
     // Never push a duplicate ShareTargetScreen when /share is already on top of the stack.
     if (resolution.routeName == AppRoutes.share && _routeObserver.currentRouteName == AppRoutes.share) {
       return;
     }
     // Replace existing /login route when a fresh enterprise invite deep link arrives.
     if (resolution.routeName == AppRoutes.login && _routeObserver.currentRouteName == AppRoutes.login) {
-      _navigatorKey.currentState?.pushReplacementNamed(
-        resolution.routeName,
-        arguments: resolution,
-      );
+      _navigatorKey.currentState?.pushReplacementNamed(resolution.routeName, arguments: resolution);
       return;
     }
-    _navigatorKey.currentState?.pushNamed(
-      resolution.routeName,
-      arguments: resolution,
-    );
+    _navigatorKey.currentState?.pushNamed(resolution.routeName, arguments: resolution);
   }
 
   Future<void> _notifyEgressSafe(bool isForeground) async {
@@ -265,11 +263,31 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
         settings.name == _pendingInitialResolution!.routeName) {
       final args = _pendingInitialResolution;
       _pendingInitialResolution = null;
-      return AppRouter.onGenerateRoute(
-        RouteSettings(name: settings.name, arguments: args),
-      );
+      return AppRouter.onGenerateRoute(RouteSettings(name: settings.name, arguments: args));
     }
     return AppRouter.onGenerateRoute(settings);
+  }
+
+  /// Builds the initial route stack explicitly instead of relying on
+  /// [Navigator.defaultGenerateInitialRoutes], which splits `'/directory'` into
+  /// `['/', '/directory']` and stacks two `DirectoryScreen` routes (forcing
+  /// Android users to press Back twice to exit the app).
+  List<Route<dynamic>> _onGenerateInitialRoutes(String initialRoute) {
+    final normalized = initialRoute.trim();
+    if (normalized.isEmpty || normalized == Navigator.defaultRouteName) {
+      return <Route<dynamic>>[_onGenerateRoute(const RouteSettings(name: AppRoutes.directory))];
+    }
+    final match = AppRoutes.match(normalized);
+    if (match == null) {
+      return <Route<dynamic>>[_onGenerateRoute(const RouteSettings(name: AppRoutes.directory))];
+    }
+    if (match.pattern == AppRoutes.directory || match.pattern == AppRoutes.login) {
+      return <Route<dynamic>>[_onGenerateRoute(RouteSettings(name: normalized))];
+    }
+    return <Route<dynamic>>[
+      _onGenerateRoute(const RouteSettings(name: AppRoutes.directory)),
+      _onGenerateRoute(RouteSettings(name: normalized)),
+    ];
   }
 
   @override
@@ -279,10 +297,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
         controller: _controller,
         child: Directionality(
           textDirection: TextDirection.ltr,
-          child: AppDesignHost(
-            controller: _controller,
-            child: const BotSeatLaunchSplash(),
-          ),
+          child: AppDesignHost(controller: _controller, child: const BotSeatLaunchSplash()),
         ),
       );
     }
@@ -296,6 +311,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
         debugShowCheckedModeBanner: false,
         color: const Color(0xFF1C1C1C),
         initialRoute: _resolvedInitialRoute,
+        onGenerateInitialRoutes: _onGenerateInitialRoutes,
         onGenerateRoute: _onGenerateRoute,
         builder: (context, child) => AppDesignHost(
           controller: _controller,

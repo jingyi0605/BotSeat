@@ -1,7 +1,11 @@
+import 'package:botseat_mobile/features/auth/sign_in_screen.dart';
+import 'package:botseat_mobile/features/chat/chat_screen.dart';
 import 'package:botseat_mobile/features/directory/directory_screen.dart';
 import 'package:botseat_mobile/features/settings/model_settings_screen.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/main.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -55,9 +59,7 @@ const List<String> kSmokePaths = <String>[
 
 void main() {
   test('smoke list covers every AppRoutes pattern', () {
-    final covered = <String>{
-      for (final path in kSmokePaths) AppRoutes.match(path)!.pattern,
-    };
+    final covered = <String>{for (final path in kSmokePaths) AppRoutes.match(path)!.pattern};
     expect(covered, containsAll(AppRoutes.all));
     expect(AppRoutes.all.length, greaterThanOrEqualTo(30));
   });
@@ -80,11 +82,101 @@ void main() {
     await tester.pumpWidget(const BotSeatMobileApp(enableBackgroundCoreBoot: false));
     await pumpFrames(tester);
     expect(find.byType(DirectoryScreen), findsOneWidget);
+    expect(find.byType(DirectoryScreen, skipOffstage: false), findsOneWidget);
+    expect(Navigator.of(tester.element(find.byType(DirectoryScreen))).canPop(), isFalse);
     expect(byKey('directory-list'), findsOneWidget);
     expect(tester.takeException(), isNull);
     expectGlassBudget(tester);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('Android system back on /directory exits app on the first press', (tester) async {
+    useViewport(tester);
+    var systemPopCount = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') systemPopCount += 1;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final controller = makeController();
+    await pumpRoute(tester, controller, AppRoutes.directory);
+    expect(find.byType(DirectoryScreen, skipOffstage: false), findsOneWidget);
+    expect(Navigator.of(tester.element(find.byType(DirectoryScreen))).canPop(), isFalse);
+
+    await tester.binding.handlePopRoute();
+    await pumpFrames(tester, frames: 4);
+    expect(systemPopCount, 1);
+    await disposeApp(tester, controller);
+  });
+
+  testWidgets('Cold start on /login does not stack DirectoryScreen underneath', (tester) async {
+    useViewport(tester);
+    var systemPopCount = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') systemPopCount += 1;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final controller = makeController();
+    await pumpRoute(tester, controller, AppRoutes.login);
+    expect(find.byType(SignInScreen), findsOneWidget);
+    expect(find.byType(DirectoryScreen, skipOffstage: false), findsNothing);
+    expect(Navigator.of(tester.element(find.byType(SignInScreen))).canPop(), isFalse);
+
+    await tester.binding.handlePopRoute();
+    await pumpFrames(tester, frames: 4);
+    expect(systemPopCount, 1);
+    await disposeApp(tester, controller);
+  });
+
+  testWidgets('Cold-start deep link into chat backs to single /directory then exits', (tester) async {
+    useViewport(tester);
+    var systemPopCount = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') systemPopCount += 1;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final controller = makeController();
+    await pumpRoute(tester, controller, '/chat/conv-researcher');
+    expect(find.byType(ChatScreen), findsOneWidget);
+    expect(find.byType(DirectoryScreen, skipOffstage: false), findsOneWidget);
+
+    // First back pops /chat to /directory (does not exit yet).
+    await tester.binding.handlePopRoute();
+    await pumpFrames(tester, frames: 8);
+    expect(systemPopCount, 0);
+    expect(find.byType(DirectoryScreen), findsOneWidget);
+    expect(Navigator.of(tester.element(find.byType(DirectoryScreen))).canPop(), isFalse);
+
+    // Second back on /directory exits the app immediately.
+    await tester.binding.handlePopRoute();
+    await pumpFrames(tester, frames: 4);
+    expect(systemPopCount, 1);
+    await disposeApp(tester, controller);
+  });
+
+  testWidgets('Warm enterprise/open deep link does not stack duplicate /directory route', (tester) async {
+    useViewport(tester);
+    final controller = makeController();
+    final live = LiveBackendService(controller: controller);
+    LiveBackendService.attach(controller, live);
+    addTearDown(live.dispose);
+
+    await pumpRoute(tester, controller, AppRoutes.directory);
+    final codec = const StandardMethodCodec();
+    final msg = codec.encodeMethodCall(
+      const MethodCall('onDeepLink', 'botseat://app/v1/enterprise/open?hub=https://hub.acme.io'),
+    );
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage('com.botseat.mobile/push_and_share', msg, (_) {});
+    await pumpFrames(tester, frames: 6);
+    expect(find.byType(DirectoryScreen, skipOffstage: false), findsOneWidget);
+    expect(Navigator.of(tester.element(find.byType(DirectoryScreen))).canPop(), isFalse);
+    await disposeApp(tester, controller);
   });
 
   const viewports = <String, Size>{'412x915': kPixel9ProXl, '440x956': kIphoneProMax};
