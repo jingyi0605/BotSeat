@@ -268,6 +268,20 @@ function UseTemplateForm({
         </>
       )}
 
+      {(item.knowledgeFiles?.length ?? 0) > 0 ? (
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-hover)] p-2.5 text-[12px]">
+          <div className="font-medium text-[var(--text-primary)]">{t("bundledKnowledgeFiles")}</div>
+          <p className="mt-0.5 text-[var(--text-secondary)]">{t("bundledKnowledgeAutoMount")}</p>
+          <ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">
+            {item.knowledgeFiles!.map((kf) => (
+              <li key={kf.fileId}>
+                {kf.normalizedFilename} ({kf.normalizedFormat})
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       <div>
         <FieldLabel>{t("knowledgeMounts")}</FieldLabel>
         {mounts.map((m, idx) => (
@@ -361,11 +375,17 @@ export function TemplateCenterPanel({
   const [query, setQuery] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [using, setUsing] = useState<TemplateCatalogItem | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [reauthError, setReauthError] = useState<unknown>(null);
   const [reauthTarget, setReauthTarget] = useState<AssetView | null>(null);
   const [reauthConfirmed, setReauthConfirmed] = useState(false);
+  const [submittedBanner, setSubmittedBanner] = useState<{ id: string; digest: string } | null>(null);
   // Missing permission data means "allowed"; only an explicit refusal locks the use buttons.
   const canUse = permissions.data ? permissions.data.canInstantiate : true;
+  const pausedProvenanceCount = useMemo(
+    () => (provenance.data ?? []).filter((p) => p.policyStatus !== "active").length,
+    [provenance.data],
+  );
 
   const items = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -395,6 +415,11 @@ export function TemplateCenterPanel({
         bots={bots}
         paused={paused}
         onBack={() => setSubmitting(false)}
+        onSubmitted={(res) => {
+          setSubmittedBanner(res);
+          setSubmitting(false);
+          catalog.reload();
+        }}
       />
     );
   }
@@ -415,7 +440,10 @@ export function TemplateCenterPanel({
             size="sm"
             variant="primary"
             leftIcon={<FileUp className="size-3.5" strokeWidth={1.75} />}
-            onClick={() => setSubmitting(true)}
+            onClick={() => {
+              setSubmittedBanner(null);
+              setSubmitting(true);
+            }}
             data-testid="open-template-submit-btn"
           >
             {t("navSubmit")}
@@ -443,6 +471,16 @@ export function TemplateCenterPanel({
         />
       </div>
       <ErrorBar error={catalog.error} t={t} onRetry={catalog.reload} />
+      {submittedBanner ? (
+        <Banner tone="success" role="status" className="mb-3" data-testid="template-submitted-banner">
+          {t("submitted")}: {submittedBanner.id || "—"} · {t("digest")}: {submittedBanner.digest.slice(0, 12)}
+        </Banner>
+      ) : null}
+      {pausedProvenanceCount > 0 ? (
+        <Banner tone="warning" className="mb-3" data-testid="templates-policy-paused-banner">
+          {t("pausedProvenanceBanner", { count: pausedProvenanceCount })}
+        </Banner>
+      ) : null}
       {!canUse ? (
         <Banner tone="warning" className="mb-3" data-testid="templates-use-denied">
           {t("useNotPermitted")}
@@ -450,34 +488,136 @@ export function TemplateCenterPanel({
       ) : null}
       {catalog.data && items.length === 0 ? <EmptyState>{t("emptyTemplates")}</EmptyState> : null}
       <div className="space-y-2">
-        {items.map((i) => (
-          <Card key={i.id} padded data-testid={`template-${i.id}`}>
-            <div className="flex items-start gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">{i.name}</span>
-                  <Badge tone={i.kind === "outcome_workflow" ? "accent" : "info"} size="sm">
-                    {i.kind === "outcome_workflow" ? t("kindWorkflow") : t("kindRole")}
-                  </Badge>
-                  <Badge tone="neutral" size="sm">
-                    v{i.version}
-                  </Badge>
+        {items.map((i) => {
+          const revoked = i.status?.toUpperCase() === "REVOKED";
+          const showDetail = expandedId === i.id;
+          const hasDetailContent = Boolean(
+            i.instructions ||
+              (i.skills?.length ?? 0) > 0 ||
+              (i.workflowNodes?.length ?? 0) > 0 ||
+              (i.knowledgeFiles?.length ?? 0) > 0,
+          );
+          return (
+            <Card key={i.id} padded data-testid={`template-${i.id}`}>
+              <div className="flex items-start gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">{i.name}</span>
+                    <Badge tone={i.kind === "outcome_workflow" ? "accent" : "info"} size="sm">
+                      {i.kind === "outcome_workflow" ? t("kindWorkflow") : t("kindRole")}
+                    </Badge>
+                    <Badge tone="neutral" size="sm">
+                      v{i.version}
+                    </Badge>
+                  </div>
+                  {i.description ? (
+                    <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">{i.description}</p>
+                  ) : null}
+                  {i.requiredPlugins.length > 0 ? (
+                    <p className="mt-1 text-[12px] text-[var(--text-tertiary)]">
+                      {t("requiredPlugins")}: {i.requiredPlugins.join(", ")}
+                    </p>
+                  ) : null}
+                  {(i.capabilityHints?.length ?? 0) > 0 ? (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {i.capabilityHints!.map((hint) => (
+                        <Badge key={hint} tone="neutral" size="sm">
+                          {hint}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
-                {i.description ? (
-                  <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">{i.description}</p>
-                ) : null}
-                {i.requiredPlugins.length > 0 ? (
-                  <p className="mt-1 text-[12px] text-[var(--text-tertiary)]">
-                    {t("requiredPlugins")}: {i.requiredPlugins.join(", ")}
-                  </p>
-                ) : null}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {hasDetailContent ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setExpandedId(showDetail ? null : i.id)}
+                    >
+                      {showDetail ? t("hideDetails") : t("templateDetails")}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={paused || !canUse || revoked}
+                    onClick={() => setUsing(i)}
+                  >
+                    {t("useTemplate")}
+                  </Button>
+                </div>
               </div>
-              <Button size="sm" variant="primary" disabled={paused || !canUse} onClick={() => setUsing(i)}>
-                {t("useTemplate")}
-              </Button>
-            </div>
-          </Card>
-        ))}
+              {revoked ? (
+                <Banner tone="danger" className="mt-2">
+                  {t("templateRevokedBanner")}
+                  {i.revokedReason ? ` (${i.revokedReason})` : ""}
+                </Banner>
+              ) : null}
+              {!revoked && i.hasNewerVersion ? (
+                <Banner tone="info" className="mt-2">
+                  {t("templateUpdateBanner")}
+                </Banner>
+              ) : null}
+              {showDetail ? (
+                <div className="mt-3 space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-hover)] p-3 text-[12px]">
+                  {i.instructions ? (
+                    <div>
+                      <div className="font-medium text-[var(--text-primary)]">{t("roleInstructions")}</div>
+                      <pre className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap text-[var(--text-secondary)]">
+                        {i.instructions}
+                      </pre>
+                    </div>
+                  ) : null}
+                  {(i.skills?.length ?? 0) > 0 ? (
+                    <div>
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {t("embeddedSkills")} ({i.skills!.length})
+                      </div>
+                      <ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">
+                        {i.skills!.map((sk, idx) => (
+                          <li key={`${sk.name}-${idx}`}>
+                            {sk.name}
+                            {sk.description ? ` — ${sk.description}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {(i.workflowNodes?.length ?? 0) > 0 ? (
+                    <div>
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {t("workflowSteps")} ({i.workflowNodes!.length})
+                      </div>
+                      <ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">
+                        {i.workflowNodes!.map((n) => (
+                          <li key={n.id}>
+                            {n.title} ({n.id})
+                            {n.dependsOn?.length ? ` ← ${n.dependsOn.join(", ")}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {(i.knowledgeFiles?.length ?? 0) > 0 ? (
+                    <div>
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {t("bundledKnowledgeFiles")} ({i.knowledgeFiles!.length})
+                      </div>
+                      <ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">
+                        {i.knowledgeFiles!.map((kf) => (
+                          <li key={kf.fileId}>
+                            {kf.normalizedFilename} ({kf.normalizedFormat})
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </Card>
+          );
+        })}
       </div>
 
       <h3 className="mb-2 mt-6 px-1 text-[12px] font-medium text-[var(--text-tertiary)]">

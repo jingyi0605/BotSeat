@@ -6,7 +6,7 @@ import {
   resolveDesktopOrWebClientType,
   type WorkspaceApi,
 } from "../../lib/api-client";
-import type { RoutineExecutionView } from "../../lib/types";
+import type { PluginSkillSummary, RoutineExecutionView } from "../../lib/types";
 import type {
   AssetView,
   AutoAcceptRuleView,
@@ -19,6 +19,7 @@ import type {
   DeliveryInput,
   DeliveryView,
   DirectoryMember,
+  EnterpriseAssetCatalogItem,
   EvidenceRefView,
   ExportPreview,
   ForwardInput,
@@ -282,8 +283,55 @@ function versionName(v: unknown): string {
 export function normalizeCatalogItem(raw: unknown): TemplateCatalogItem {
   const o = rec(raw);
   const payload = rec(o.payload);
+  const layer = rec(o.professionalCapabilityLayer);
   const versions = arr(o.versions).map(versionName).filter(Boolean);
   const version = str(pick(o, "version", "latestVersion", "currentVersion"), versions[versions.length - 1] ?? "1.0.0");
+  const rawSkills = arr(layer.skills ?? payload.skills ?? o.skills);
+  const skills = rawSkills
+    .map((s) => {
+      const r = rec(s);
+      const name = str(r.name);
+      if (!name) return null;
+      return {
+        slug: optStr(r.slug) ?? undefined,
+        name,
+        description: optStr(r.description) ?? undefined,
+        body: optStr(r.body ?? r.content) ?? undefined,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+  const rawNodes = arr(layer.workflowNodes ?? payload.workflowNodes ?? payload.tasks ?? o.workflowNodes);
+  const workflowNodes = rawNodes
+    .map((n, idx) => {
+      const r = rec(n);
+      const id = str(pick(r, "id", "planKey"), `step-${idx + 1}`);
+      const title = str(pick(r, "title", "name"), id);
+      return {
+        id,
+        title,
+        roleRef: optStr(pick(r, "roleRef", "roleSlot")),
+        dependsOn: strList(r.dependsOn),
+        requiresApproval: bool(r.requiresApproval, false),
+      };
+    });
+  const knowledgeFiles = arr(o.knowledgeFiles)
+    .map((f) => {
+      const r = rec(f);
+      const fileId = str(pick(r, "fileId", "id"));
+      if (!fileId) return null;
+      const orig = str(pick(r, "originalFilename", "fileName"), fileId);
+      return {
+        fileId,
+        originalFilename: orig,
+        normalizedFilename: str(pick(r, "normalizedFilename", "fileName"), orig),
+        normalizedFormat: str(pick(r, "normalizedFormat"), "md"),
+        sizeBytes: typeof r.sizeBytes === "number" ? r.sizeBytes : undefined,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+  const instructions = str(
+    o.instructions ?? layer.systemInstructions ?? layer.instructions ?? payload.systemInstructions ?? payload.instructions,
+  );
   return {
     id: str(pick(o, "id", "templateId")),
     name: str(pick(o, "name", "title"), str(pick(o, "id", "templateId"))),
@@ -291,8 +339,15 @@ export function normalizeCatalogItem(raw: unknown): TemplateCatalogItem {
     version,
     versions: versions.length ? versions : [version],
     description: str(pick(o, "description", "summary")),
-    instructions: str(o.instructions ?? payload.instructions),
+    instructions,
     requiredPlugins: strList(o.requiredPlugins ?? payload.requiredPlugins),
+    status: optStr(o.status) ?? undefined,
+    revokedReason: optStr(pick(o, "revokedReason", "revoked_reason")),
+    hasNewerVersion: bool(pick(o, "hasNewerVersion", "has_newer_version"), false),
+    capabilityHints: strList(o.capabilityHints ?? payload.capabilityHints),
+    skills,
+    workflowNodes,
+    knowledgeFiles,
   };
 }
 
@@ -885,9 +940,44 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
     async templatePermissions(): Promise<TemplatePermissions> {
       const o = rec(await get<unknown>(`${BASE}/templates/permissions`));
       return {
-        canSubmit: pick(o, "canSubmit", "canSubmitTemplates") !== false,
-        canInstantiate: pick(o, "canInstantiate", "canUseTemplates") !== false,
+        canSubmit: pick(o, "canSubmit", "canSubmitTemplate", "canSubmitTemplates") !== false,
+        canInstantiate: pick(o, "canInstantiate", "canUseTemplates", "canImport") !== false,
+        reason: optStr(o.reason),
       };
+    },
+    async templateAssets(): Promise<EnterpriseAssetCatalogItem[]> {
+      const raw = await get<unknown>(`${BASE}/templates/assets`);
+      return listFrom(raw, "items", "assets").map((item) => {
+        const o = rec(item);
+        return {
+          assetId: str(pick(o, "assetId", "id")),
+          assetKey: str(pick(o, "assetKey", "slug", "id")),
+          kind: str(o.kind, "plugin"),
+          name: str(pick(o, "name", "title"), str(pick(o, "assetKey", "id"))),
+          description: str(pick(o, "description", "summary")),
+          version: str(o.version, "1.0.0"),
+        };
+      });
+    },
+    async listSavedSkills(botId?: string): Promise<PluginSkillSummary[]> {
+      if (typeof api?.listPluginSkills === "function") {
+        return api.listPluginSkills(botId);
+      }
+      const query = botId ? `?botId=${enc(botId)}` : "";
+      const raw = await get<unknown>(`/api/v0/plugin-skills${query}`);
+      return listFrom(raw, "skills", "items").map((item) => {
+        const o = rec(item);
+        return {
+          id: str(o.id),
+          botId: optStr(pick(o, "botId", "bot_id")),
+          slug: str(o.slug),
+          name: str(o.name, str(o.slug)),
+          description: optStr(o.description),
+          sourcePluginId: optStr(pick(o, "sourcePluginId", "source_plugin_id")),
+          body: typeof o.body === "string" ? o.body : undefined,
+          updatedAt: optStr(pick(o, "updatedAt", "updated_at")) ?? undefined,
+        };
+      });
     },
     async catalog(): Promise<TemplateCatalogItem[]> {
       const raw = await get<unknown>(`${BASE}/templates/catalog`);
@@ -943,22 +1033,42 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
       payload: unknown,
       title?: string,
       summary?: string,
-    ): Promise<ExportPreview> {
-      const o = rec(
-        await send<unknown>("POST", `${BASE}/templates/export-preview`, { kind, payload, title, summary }),
-      );
+      extra?: { sourceType?: string; sourceId?: string },
+    ): Promise<ExportPreview & { title?: string; summary?: string }> {
+      const body: Record<string, unknown> = { kind, payload, title, summary };
+      if (extra?.sourceType) body.sourceType = extra.sourceType;
+      if (extra?.sourceId) body.sourceId = extra.sourceId;
+      const o = rec(await send<unknown>("POST", `${BASE}/templates/export-preview`, body));
       return {
         clean: bool(o.clean),
         strippedFields: strList(pick(o, "strippedFields", "stripped_fields")),
         blockers: arr(o.blockers).map(normalizeBlocker),
         digest: str(o.digest),
-        sanitizedPayload: pick(o, "sanitizedPayload", "sanitized_payload"),
+        sanitizedPayload: pick(o, "sanitizedPayload", "sanitized_payload", "draft"),
+        title: optStr(o.title) ?? undefined,
+        summary: optStr(o.summary) ?? undefined,
       };
     },
-    async submitTemplate(kind: string, payload: unknown, title?: string, summary?: string) {
-      const o = rec(
-        await send<unknown>("POST", `${BASE}/templates/submissions`, { kind, payload, title, summary }),
-      );
+    async submitTemplate(
+      kind: string,
+      payload: unknown,
+      title?: string,
+      summary?: string,
+      extra?: {
+        knowledgeFileIds?: string[];
+        requiredPlugins?: unknown[];
+        knowledgeRefs?: unknown[];
+        audienceScopeType?: string;
+        changeSummary?: string;
+      },
+    ) {
+      const body: Record<string, unknown> = { kind, payload, title, summary };
+      if (extra?.knowledgeFileIds?.length) body.knowledgeFileIds = extra.knowledgeFileIds;
+      if (extra?.requiredPlugins?.length) body.requiredPlugins = extra.requiredPlugins;
+      if (extra?.knowledgeRefs?.length) body.knowledgeRefs = extra.knowledgeRefs;
+      if (extra?.audienceScopeType) body.audienceScopeType = extra.audienceScopeType;
+      if (extra?.changeSummary) body.changeSummary = extra.changeSummary;
+      const o = rec(await send<unknown>("POST", `${BASE}/templates/submissions`, body));
       const submission = rec(o.submission);
       return {
         submissionId: str(pick(submission, "submissionId", "id")),
