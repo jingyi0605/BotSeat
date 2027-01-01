@@ -2249,7 +2249,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       outcomeRevision: kind === "note" ? (meta?.outcomeRevision ?? 1) : null,
       outcomeStatus: kind === "note" ? (item.trashed ? "archived" : "active") : null,
       canRestore: Boolean(item.trashed && !item.archived),
-      canDeletePermanently: Boolean(item.trashed && !item.archived && sourceKind === "direct_upload"),
+      canDeletePermanently: Boolean(item.trashed && !item.archived),
       channelId: meta?.channelId ?? null,
       channelMessageId: null,
       channelAvailable: Boolean(meta?.channelId),
@@ -2466,6 +2466,20 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     this.library = this.library.filter((i) => i.id !== entryId);
     this.libraryEntryMeta.delete(entryId);
     return { deleted: true };
+  }
+
+  async emptyLibraryTrash(): Promise<{ deletedEntries: number }> {
+    const removedIds = this.library
+      .filter((i) => Boolean(i.trashed && !i.archived))
+      .map((i) => i.id);
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      this.library = this.library.filter((i) => !removedSet.has(i.id));
+      for (const id of removedIds) {
+        this.libraryEntryMeta.delete(id);
+      }
+    }
+    return { deletedEntries: removedIds.length };
   }
 
   async addLibraryEntryLink(entryId: string, outcomeId: string): Promise<LibraryEntryView> {

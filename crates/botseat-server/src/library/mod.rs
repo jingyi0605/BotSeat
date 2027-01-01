@@ -30,6 +30,10 @@ pub fn mount_library_routes(router: Router<AppState>) -> Router<AppState> {
             post(routes::upload_library_files_handler),
         )
         .route(
+            "/api/library/trash",
+            delete(routes::empty_library_trash_handler),
+        )
+        .route(
             "/api/library/entries/{eid}",
             get(notes::get_library_entry_handler)
                 .patch(routes::patch_library_entry_handler)

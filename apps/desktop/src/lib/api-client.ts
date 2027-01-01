@@ -1174,6 +1174,7 @@ export interface WorkspaceApi {
   trashLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
   restoreLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
   deleteLibraryEntryPermanently?(entryId: string): Promise<{ deleted: true }>;
+  emptyLibraryTrash?(): Promise<{ deletedEntries: number }>;
   addLibraryEntryLink?(entryId: string, outcomeId: string): Promise<LibraryEntryView>;
   removeLibraryEntryLink?(
     entryId: string,
@@ -3337,6 +3338,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       { method: "DELETE" },
     );
     return { deleted: true };
+  }
+
+  async emptyLibraryTrash(): Promise<{ deletedEntries: number }> {
+    const res = await this.request<{ ok?: boolean; deletedEntries?: number }>(
+      `/api/v0/library/trash`,
+      { method: "DELETE" },
+    );
+    return { deletedEntries: typeof res.deletedEntries === "number" ? res.deletedEntries : 0 };
   }
 
   async addLibraryEntryLink(entryId: string, outcomeId: string): Promise<LibraryEntryView> {
@@ -7618,7 +7627,7 @@ function normalizeServerLibraryEntryView(raw: ServerLibraryEntryRaw): LibraryEnt
     canDeletePermanently:
       typeof raw.canDeletePermanently === "boolean"
         ? raw.canDeletePermanently
-        : Boolean(trashedAt && !archivedAt && raw.sourceKind === "direct_upload"),
+        : Boolean(trashedAt && !archivedAt),
     channelId: raw.channelId ?? null,
     channelMessageId: raw.channelMessageId ?? null,
     channelAvailable: Boolean(raw.channelAvailable && raw.channelId),

@@ -1,5 +1,6 @@
-import { ChevronDown, History, Plus } from "lucide-react";
+import { ChevronDown, History, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { Button } from "../../../components/ui";
 import type { AppMessageKey } from "../../../i18n";
 import type { WorkspaceApi } from "../../../lib/api-client";
 import type { LibraryEntryView, LibraryScope, LibraryScopeCounts } from "../../../lib/types";
@@ -13,6 +14,9 @@ interface LibraryNavigationProps {
   scopeCounts: LibraryScopeCounts | null;
   recentItems: readonly LibraryEntryView[];
   disabled: boolean;
+  canEmptyTrash?: boolean;
+  emptyingTrash?: boolean;
+  onEmptyTrash?: () => void;
   onNewNote: () => void;
   onScopeChange: (scope: LibraryScope) => void;
   onOpenRecent: (entry: LibraryEntryView) => void;
@@ -20,7 +24,6 @@ interface LibraryNavigationProps {
 
 const scopes: readonly [LibraryScope, AppMessageKey, keyof LibraryScopeCounts][] = [
   ["all", "libraryScopeAll", "all"],
-  ["notes", "libraryScopeNotes", "notes"],
   ["user_sent", "libraryScopeUserSent", "userSent"],
   ["bot_sent", "libraryScopeBotSent", "botSent"],
   ["archived", "libraryScopeArchived", "archived"],
@@ -37,6 +40,9 @@ export function LibraryNavigation({
   scopeCounts,
   recentItems,
   disabled,
+  canEmptyTrash = false,
+  emptyingTrash = false,
+  onEmptyTrash,
   onNewNote,
   onScopeChange,
   onOpenRecent,
@@ -68,6 +74,18 @@ export function LibraryNavigation({
           })}
         </nav>
         <div className="library-actions">
+          {scope === "trash" && onEmptyTrash && (
+            <Button
+              variant="danger"
+              size="sm"
+              leftIcon={<Trash2 size={14} aria-hidden />}
+              loading={emptyingTrash}
+              disabled={disabled || !canEmptyTrash}
+              onClick={onEmptyTrash}
+            >
+              {t("libraryEmptyTrashBtn")}
+            </Button>
+          )}
           <button
             type="button"
             className="go-link"

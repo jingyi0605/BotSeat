@@ -979,9 +979,40 @@ impl LibraryRepo {
         .fetch_all(&mut *tx)
         .await?;
 
+        let report = Self::reclaim_assets_after_delete_in_tx(&mut tx, deleted_rows).await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Permanently delete all trashed (non-archived) library entries owned by `owner_id`,
+    /// decrementing `assets.ref_count` and removing any resulting unreferenced `assets` rows
+    /// while preserving assets still referenced by messages, outcomes, receipts, or avatars.
+    pub async fn empty_trash(&self, owner_id: &str) -> Result<PurgeTrashedLibraryReport, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let deleted_rows = sqlx::query(
+            r#"
+            DELETE FROM library_entries
+            WHERE owner_id = $1
+              AND trashed_at IS NOT NULL
+              AND archived_at IS NULL
+            RETURNING asset_sha256
+            "#,
+        )
+        .bind(owner_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let report = Self::reclaim_assets_after_delete_in_tx(&mut tx, deleted_rows).await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    async fn reclaim_assets_after_delete_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        deleted_rows: Vec<sqlx::postgres::PgRow>,
+    ) -> Result<PurgeTrashedLibraryReport, DbError> {
         let deleted_entries = deleted_rows.len() as u64;
         if deleted_entries == 0 {
-            tx.commit().await?;
             return Ok(PurgeTrashedLibraryReport::default());
         }
 
@@ -999,7 +1030,7 @@ impl LibraryRepo {
             )
             .bind(&sha)
             .bind(dec)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
             if let Some(storage_path) = sqlx::query_scalar::<_, String>(
@@ -1008,12 +1039,24 @@ impl LibraryRepo {
                 WHERE a.sha256 = $1
                   AND NOT EXISTS (SELECT 1 FROM library_entries le WHERE le.asset_sha256 = a.sha256)
                   AND NOT EXISTS (SELECT 1 FROM outcome_outputs oo WHERE oo.asset_sha256 = a.sha256)
+                  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_sha256 = a.sha256)
                   AND NOT EXISTS (SELECT 1 FROM channels ch WHERE ch.avatar_path = a.sha256)
                   AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.preferences->>'avatarAssetSha256' = a.sha256)
                   AND NOT EXISTS (
                       SELECT 1
+                      FROM outcome_human_receipts ohr
+                      WHERE jsonb_typeof(ohr.asset_refs) = 'array'
+                        AND EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements_text(ohr.asset_refs) elem
+                            WHERE elem = a.sha256
+                               OR elem = ('asset:' || a.sha256)
+                        )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
                       FROM channel_messages cm
-                      WHERE cm.metadata ? 'attachments'
+                      WHERE jsonb_typeof(cm.metadata->'attachments') = 'array'
                         AND EXISTS (
                             SELECT 1
                             FROM jsonb_array_elements(cm.metadata->'attachments') att
@@ -1025,26 +1068,27 @@ impl LibraryRepo {
                 "#,
             )
             .bind(&sha)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             {
                 deleted_asset_paths.push(storage_path);
             }
         }
 
-        tx.commit().await?;
         Ok(PurgeTrashedLibraryReport {
             deleted_entries,
             deleted_asset_paths,
         })
     }
 
-    /// Permanently delete ONLY a trashed `direct_upload` entry (`FP-045` Req 8.5).
-    pub async fn hard_delete_trashed_direct_upload(
+    /// Permanently delete a trashed (non-archived) library entry owned by `owner_id`,
+    /// decrementing `assets.ref_count` and reclaiming any resulting unreferenced `assets` rows
+    /// while preserving assets still referenced by messages, outcomes, receipts, or avatars.
+    pub async fn hard_delete_trashed_entry(
         &self,
         owner_id: &str,
         entry_id: Uuid,
-    ) -> Result<(), DbError> {
+    ) -> Result<PurgeTrashedLibraryReport, DbError> {
         let entry = self
             .get_entry(entry_id)
             .await?
@@ -1055,24 +1099,27 @@ impl LibraryRepo {
         if entry.archived_at.is_some() {
             return Err(DbError::Core(OutcomeErrors::library_entry_archived()));
         }
-        if entry.source_kind != "direct_upload" || entry.trashed_at.is_none() {
+        if entry.trashed_at.is_none() {
             return Err(DbError::Core(OutcomeErrors::library_delete_not_allowed()));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM library_entries WHERE id = $1")
-            .bind(entry_id)
-            .execute(&mut *tx)
-            .await?;
-        if let Some(sha) = entry.asset_sha256 {
-            sqlx::query(
-                "UPDATE assets SET ref_count = GREATEST(ref_count - 1, 0) WHERE sha256 = $1",
-            )
-            .bind(&sha)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let deleted_rows = sqlx::query(
+            r#"
+            DELETE FROM library_entries
+            WHERE id = $1
+              AND owner_id = $2
+              AND trashed_at IS NOT NULL
+              AND archived_at IS NULL
+            RETURNING asset_sha256
+            "#,
+        )
+        .bind(entry_id)
+        .bind(owner_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let report = Self::reclaim_assets_after_delete_in_tx(&mut tx, deleted_rows).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(report)
     }
 
     pub async fn add_manual_link(

@@ -816,7 +816,16 @@ export const EN_US: Record<AppMessageKey, string> = {
   libraryEditTags: "Edit tags",
   libraryRestore: "Restore",
   libraryDeletePermanently: "Delete permanently",
-  libraryDeletePermanentlyConfirm: "Delete this uploaded material permanently?",
+  libraryDeletePermanentlyConfirm:
+    "Permanently delete this material? This cannot be undone; original records in chats and outcomes are preserved.",
+  libraryEmptyTrashBtn: "Empty recycle bin",
+  libraryEmptyTrashTitle: "Empty recycle bin",
+  libraryEmptyTrashConfirmPrefix: "Permanently clear all ",
+  libraryEmptyTrashConfirmSuffix:
+    " items in the recycle bin? This cannot be undone; original records in chats and outcomes are preserved.",
+  libraryEmptyTrashConfirmGeneric:
+    "Permanently clear all items in the recycle bin? This cannot be undone; original records in chats and outcomes are preserved.",
+  libraryEmptyTrashSuccess: "Recycle bin emptied.",
   libraryOriginalPreserved: "The original record is preserved.",
   librarySystemTagsAuto: "System tags are managed automatically.",
   libraryTagsAria: "Tags",
