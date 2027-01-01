@@ -1004,6 +1004,38 @@ jobs:
           echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
           echo "BOTSEAT_ANDROID_RELEASE_SIGNED=1" >> "$GITHUB_ENV"
 
+      - name: Restore Android Firebase google-services.json
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              echo "::error::Missing ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret for tag release"
+              exit 1
+            fi
+            echo "::warning::Missing ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret; building without FCM for non-tag dry run."
+            echo "BOTSEAT_ANDROID_FCM_CONFIGURED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          umask 077
+          gs_path="apps/mobile/android/app/google-services.json"
+          printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 --decode > "$gs_path"
+          test -s "$gs_path" || { echo "::error::Decoded google-services.json is empty" >&2; exit 1; }
+          python3 - "$gs_path" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          pkgs = {
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in data.get("client", [])
+          }
+          if "com.botseat.android" not in pkgs:
+              raise SystemExit(f"google-services.json missing com.botseat.android client (found: {sorted(p for p in pkgs if p)})")
+          print("Validated google-services.json for packages:", sorted(p for p in pkgs if p))
+          PY
+          echo "BOTSEAT_ANDROID_FCM_CONFIGURED=1" >> "$GITHUB_ENV"
+
       - name: Build Android Release APK
         working-directory: apps/mobile
         env:
@@ -1016,7 +1048,7 @@ jobs:
           flutter pub get
           flutter build apk --release
 
-      - name: Verify Android APK signature
+      - name: Verify Android APK signature and FCM resources
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEY_ALIAS: ${{ env.BOTSEAT_ANDROID_RELEASE_SIGNED == '1' && secrets.ANDROID_KEY_ALIAS || '' }}
@@ -1026,6 +1058,7 @@ jobs:
           test -s "$APK" || { echo "Missing Android APK at $APK" >&2; exit 1; }
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          AAPT2="$SDK_ROOT/build-tools/35.0.0/aapt2"
           verify_out="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
           echo "$verify_out"
           if [ "${BOTSEAT_ANDROID_RELEASE_SIGNED:-0}" = "1" ]; then
@@ -1046,10 +1079,22 @@ jobs:
             fi
             echo "Verified APK signing certificate SHA-256 matches release keystore: $actual_sha256"
           fi
+          if [ "${BOTSEAT_ANDROID_FCM_CONFIGURED:-0}" = "1" ]; then
+            res_dump_file="$RUNNER_TEMP/apk-resources.txt"
+            "$AAPT2" dump resources "$APK" > "$res_dump_file"
+            for res_name in string/google_app_id string/gcm_defaultSenderId string/google_api_key string/project_id; do
+              if ! grep -Fq "$res_name" "$res_dump_file"; then
+                echo "::error::Release APK is missing Firebase resource $res_name (google-services plugin or resource shrinking stripped it)"
+                exit 1
+              fi
+            done
+            rm -f "$res_dump_file"
+            echo "Verified Firebase resources (google_app_id, gcm_defaultSenderId, google_api_key, project_id) are bundled in APK."
+          fi
 
-      - name: Clean up temporary Android keystore
+      - name: Clean up temporary Android secrets
         if: always()
-        run: rm -f "$RUNNER_TEMP/botseat-release.keystore"
+        run: rm -f "$RUNNER_TEMP/botseat-release.keystore" apps/mobile/android/app/google-services.json
 
       - name: Stage Android APK artifact
         env:
