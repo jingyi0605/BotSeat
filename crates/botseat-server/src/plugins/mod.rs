@@ -185,7 +185,6 @@ impl std::fmt::Debug for ResolvedSecureFill {
 pub struct PluginServerState {
     pub policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     pub oauth_states: Mutex<HashMap<String, PendingOAuthState>>,
-    pub oauth_refresh_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     pub file_transfers: Mutex<HashMap<String, PreparedFileTransfer>>,
     pub secure_fill_leases: Mutex<HashMap<String, SecureFillLease>>,
     pub slack_chrome_selections:
@@ -204,7 +203,6 @@ impl PluginServerState {
         Self {
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
             oauth_states: Mutex::new(HashMap::new()),
-            oauth_refresh_locks: Mutex::new(HashMap::new()),
             file_transfers: Mutex::new(HashMap::new()),
             secure_fill_leases: Mutex::new(HashMap::new()),
             slack_chrome_selections: Mutex::new(HashMap::new()),
@@ -306,18 +304,6 @@ impl PluginServerState {
             policy_hook,
             ..Self::new()
         }
-    }
-
-    /// Return a per-connection async mutex to serialize concurrent OAuth token refreshes.
-    pub fn oauth_refresh_lock(&self, connection_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self
-            .oauth_refresh_locks
-            .lock()
-            .expect("oauth_refresh_locks");
-        Arc::clone(
-            map.entry(connection_id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
     }
 
     /// Evaluate the unified enterprise plugin policy hook across all management/runtime entrypoints.

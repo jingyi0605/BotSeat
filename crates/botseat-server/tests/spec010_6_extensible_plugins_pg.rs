@@ -730,7 +730,6 @@ async fn enterprise_blocks_external_persistent_stdio_and_supervisor_json_has_zer
                 .with_allowed_plugins(["ext-persistent-stdio"]),
         ),
         oauth_states: Default::default(),
-        oauth_refresh_locks: Default::default(),
         file_transfers: Default::default(),
         secure_fill_leases: Default::default(),
         slack_chrome_selections: Default::default(),

@@ -11,6 +11,7 @@ use botseat_core::PluginPolicyAction;
 use botseat_core::enums::PluginConnectionStatus;
 use botseat_core::event_topics;
 use botseat_core::models::NewEvent;
+use botseat_db::repos::LockedConnectionWrite;
 use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::find_builtin_manifest;
 use botseat_plugins::host_gate::filter_bot_visible_tools;
@@ -21,6 +22,9 @@ use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, parse_mcp_call_json_content,
 };
 use botseat_plugins::mcp_oauth::{CachedDynamicClient, discover_and_register_mcp_oauth};
+use botseat_plugins::oauth_refresh::{
+    self, OAuthRefreshError, OAuthRefreshMode, OAuthRefreshOutcome, extract_refresh_token,
+};
 use botseat_plugins::redactor::redact_text;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
@@ -1734,52 +1738,6 @@ async fn complete_oauth_exchange_with_pending(
     ))
 }
 
-fn extract_access_token(secrets: &Value) -> Option<String> {
-    let oauth = secrets.get("oauth");
-    let oauth_tokens = oauth.and_then(|o| o.get("tokens"));
-    [
-        oauth.and_then(|o| o.get("accessToken")),
-        oauth.and_then(|o| o.get("access_token")),
-        oauth_tokens.and_then(|t| t.get("access_token")),
-        oauth_tokens.and_then(|t| t.get("accessToken")),
-        secrets.get("access_token"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find(|s| !s.is_empty())
-    .map(str::to_owned)
-}
-
-fn extract_refresh_token(secrets: &Value) -> Option<String> {
-    let oauth = secrets.get("oauth");
-    let oauth_tokens = oauth.and_then(|o| o.get("tokens"));
-    [
-        oauth.and_then(|o| o.get("refreshToken")),
-        oauth.and_then(|o| o.get("refresh_token")),
-        oauth_tokens.and_then(|t| t.get("refresh_token")),
-        oauth_tokens.and_then(|t| t.get("refreshToken")),
-        secrets.get("refresh_token"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find(|s| !s.is_empty())
-    .map(str::to_owned)
-}
-
-fn extract_expires_at(secrets: &Value) -> Option<DateTime<Utc>> {
-    secrets
-        .get("oauth")
-        .and_then(|o| o.get("expiresAt").or_else(|| o.get("expires_at")))
-        .or_else(|| secrets.get("expires_at"))
-        .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
 fn extract_oauth_subject(token_payload: &Value) -> Option<String> {
     if let Some(s) = token_payload
         .get("subject")
@@ -1809,255 +1767,99 @@ fn extract_oauth_subject(token_payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn is_terminal_oauth_refresh_error(status: StatusCode, body_json: Option<&Value>) -> bool {
-    let err_code = body_json
-        .and_then(|v| v.get("error"))
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase());
-    if matches!(
-        err_code.as_deref(),
-        Some("invalid_grant" | "unauthorized_client" | "invalid_client" | "access_denied")
-    ) {
-        return true;
-    }
-    // Plain HTTP 401 from token endpoint is terminal; 429/5xx are transient
-    status == StatusCode::UNAUTHORIZED
-}
-
-/// Obtain a fresh OAuth 2.1 access token for `connection_id`, serializing concurrent refreshes
-/// under a per-connection `tokio::sync::Mutex` so token-rotating providers (OneDrive / Google Drive)
-/// never suffer double-refresh races.
-/// - Returns HTTP `424 Failed Dependency` (`storage_auth_expired`) and transitions the connection
-///   to `NeedsAuth` ONLY on terminal refresh errors (`invalid_grant`, missing refresh token).
-/// - Transient network/429/5xx failures preserve `Ready` and return HTTP `503`.
+/// Obtain a fresh OAuth 2.1 access token for `connection_id`, refreshing it when it expires
+/// within the skew window. See [`refresh_oauth_access_token`].
 pub async fn ensure_fresh_oauth_access_token(
     state: &AppState,
     connection_id: Uuid,
 ) -> ApiResult<String> {
-    const SKEW_SECS: i64 = 60;
+    refresh_oauth_access_token(state, connection_id, OAuthRefreshMode::IfExpiring).await
+}
+
+/// Obtain a usable OAuth access token for `connection_id` through the shared refresh path the
+/// worker also uses. Refreshes run under the connection row lock, so server and worker
+/// processes never race on token-rotating providers (Notion, OneDrive, Google Drive).
+/// - Returns HTTP `424 Failed Dependency` (`storage_auth_expired`) and transitions the connection
+///   to `NeedsAuth` ONLY on terminal refresh errors (`invalid_grant`, missing refresh token).
+/// - Transient network/429/5xx failures preserve the current status and return HTTP `503`.
+pub async fn refresh_oauth_access_token(
+    state: &AppState,
+    connection_id: Uuid,
+    mode: OAuthRefreshMode,
+) -> ApiResult<String> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
-
-    let load_valid = |secrets: &Value| -> Option<String> {
-        let token = extract_access_token(secrets)?;
-        match extract_expires_at(secrets) {
-            Some(exp) if exp <= Utc::now() + Duration::seconds(SKEW_SECS) => None,
-            _ => Some(token),
-        }
-    };
-
-    // Fast path without taking the per-connection refresh lock
-    let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
+    let not_found = || {
         ApiError::not_found(
             "plugin_connection_unavailable",
             "Plugin connection not found",
         )
-    })?;
-    let secrets = repo
-        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+    };
+
+    // Fast path without taking the row lock.
+    if mode == OAuthRefreshMode::IfExpiring {
+        let conn = repo
+            .get_connection(connection_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        if let Some(tok) = oauth_refresh::usable_access_token(&secrets, Utc::now()) {
+            return Ok(tok);
+        }
+    }
+
+    // Status changes are applied inside the row lock, so a concurrent re-authorization is
+    // never overwritten by this (possibly stale) refresh result. The refresh runs in its own
+    // task: once the provider has rotated the refresh token, the new one must be committed even
+    // if this request is dropped.
+    let auth_secret = state.config.auth_secret.clone();
+    let task = tokio::spawn(async move {
+        repo.with_connection_locked(connection_id, &auth_secret, |conn, secrets| async move {
+            let outcome = oauth_refresh::refresh_oauth_secrets(&conn.config, &secrets, &mode).await;
+            let write = match &outcome {
+                Ok(o) => LockedConnectionWrite {
+                    secrets: o.updated_secrets.clone(),
+                    status: (o.updated_secrets.is_some()
+                        && conn.status != PluginConnectionStatus::Ready)
+                        .then_some((PluginConnectionStatus::Ready, None)),
+                    event: None,
+                },
+                Err(OAuthRefreshError::ReauthorizationRequired(reason)) => LockedConnectionWrite {
+                    status: Some((PluginConnectionStatus::NeedsAuth, Some(reason.clone()))),
+                    ..Default::default()
+                },
+                // Transient 429/5xx/network: keep the connection status as-is.
+                Err(OAuthRefreshError::Temporary(_)) => LockedConnectionWrite::default(),
+            };
+            (write, outcome)
+        })
         .await
-        .unwrap_or_else(|_| json!({}));
-    if let Some(tok) = load_valid(&secrets) {
-        return Ok(tok);
-    }
-
-    // Slow path: acquire per-connection async mutex & double-check
-    let lock = state.plugins.oauth_refresh_lock(connection_id);
-    let _guard = lock.lock().await;
-
-    let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
-        ApiError::not_found(
-            "plugin_connection_unavailable",
-            "Plugin connection not found",
-        )
-    })?;
-    let mut secrets = repo
-        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+    });
+    let outcome = task
         .await
-        .unwrap_or_else(|_| json!({}));
-    if let Some(tok) = load_valid(&secrets) {
-        return Ok(tok);
-    }
-
-    let refresh_token = extract_refresh_token(&secrets);
-    let meta = conn.config.get("oauthMeta");
-    let token_endpoint = meta
-        .and_then(|m| m.get("tokenEndpoint"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let client_id = meta
-        .and_then(|m| m.get("clientId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let (Some(rt), Some(endpoint)) = (refresh_token, token_endpoint) else {
-        let _ = repo
-            .update_connection_state(
-                connection_id,
-                PluginConnectionStatus::NeedsAuth,
-                &conn.config,
-                None,
-                Some("OAuth access token expired and cannot be refreshed automatically"),
-            )
-            .await;
-        return Err(ApiError::custom(
-            StatusCode::FAILED_DEPENDENCY,
-            "storage_auth_expired",
-            "OAuth authorization expired; please re-authorize this storage connection",
-            false,
-        ));
-    };
-
-    let auth_method = meta
-        .and_then(|m| m.get("tokenEndpointAuthMethod"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let resource = meta
-        .and_then(|m| m.get("resource"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let client_secret = if auth_method == Some("none") {
-        None
-    } else {
-        secrets
-            .get("OAUTH_DYNAMIC_CLIENT_SECRET")
-            .or_else(|| secrets.get("OAUTH_CLIENT_SECRET"))
-            .or_else(|| secrets.get("GOOGLE_CLIENT_SECRET"))
-            .or_else(|| secrets.get("ONEDRIVE_CLIENT_SECRET"))
-            .or_else(|| secrets.get("clientSecret"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-
-    let mut form: Vec<(&str, String)> = vec![
-        ("grant_type", "refresh_token".to_owned()),
-        ("refresh_token", rt.clone()),
-    ];
-    if let Some(ref res) = resource {
-        form.push(("resource", res.clone()));
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| ApiError::unavailable("storage_upstream_unavailable", e.to_string()))?;
-
-    let mut req_builder = client.post(&endpoint);
-    if auth_method == Some("client_secret_basic")
-        && let (Some(cid), Some(cs)) = (client_id.as_deref(), client_secret.as_deref())
-    {
-        req_builder = req_builder.basic_auth(cid, Some(cs));
-    } else {
-        if let Some(ref cid) = client_id {
-            form.push(("client_id", cid.clone()));
-        }
-        if let Some(ref cs) = client_secret {
-            form.push(("client_secret", cs.clone()));
-        }
-    }
-
-    let resp = match req_builder.form(&form).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let mut redact_items: Vec<&str> = vec![&rt];
-            if let Some(ref cs) = client_secret {
-                redact_items.push(cs.as_str());
-            }
-            let safe = redact_text(&e.to_string(), &redact_items);
-            // Transient network error: preserve current connection status (do NOT flip to NeedsAuth)
-            return Err(ApiError::unavailable("storage_upstream_unavailable", safe));
-        }
-    };
-
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
-    let body_json: Option<Value> = serde_json::from_str(&body_text).ok();
-
-    if !status.is_success() {
-        if is_terminal_oauth_refresh_error(status, body_json.as_ref()) {
-            let _ = repo
-                .update_connection_state(
-                    connection_id,
-                    PluginConnectionStatus::NeedsAuth,
-                    &conn.config,
-                    None,
-                    Some("OAuth refresh token rejected by provider; re-authorization required"),
-                )
-                .await;
-            return Err(ApiError::custom(
-                StatusCode::FAILED_DEPENDENCY,
-                "storage_auth_expired",
-                "Upstream storage authorization expired; please re-authorize",
-                false,
-            ));
-        }
-        // Transient 429/5xx: keep connection status as-is
-        return Err(ApiError::unavailable(
-            "storage_upstream_unavailable",
-            format!("Upstream OAuth refresh temporarily failed with HTTP {status}"),
-        ));
-    }
-
-    let payload = body_json.unwrap_or_else(|| json!({}));
-    let new_access = payload
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
+        .map_err(|e| {
             ApiError::unavailable(
                 "storage_upstream_unavailable",
-                "OAuth refresh response omitted access_token",
+                format!("OAuth token refresh task failed: {e}"),
             )
-        })?;
-    let rotated_rt = payload
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or(rt);
-    let expires_in = payload
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .filter(|&s| s > 0)
-        .unwrap_or(3600);
-    let expires_at = (Utc::now() + Duration::seconds(expires_in)).to_rfc3339();
+        })??
+        .ok_or_else(not_found)?;
 
-    secrets["access_token"] = json!(&new_access);
-    secrets["refresh_token"] = json!(&rotated_rt);
-    let mut oauth_obj = secrets
-        .get("oauth")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    oauth_obj.insert("accessToken".to_owned(), json!(&new_access));
-    oauth_obj.insert("refreshToken".to_owned(), json!(&rotated_rt));
-    oauth_obj.insert("expiresAt".to_owned(), json!(&expires_at));
-    secrets["oauth"] = Value::Object(oauth_obj);
-
-    repo.set_connection_secrets(connection_id, &state.config.auth_secret, &secrets)
-        .await?;
-    let _ = repo
-        .update_connection_state(
-            connection_id,
-            PluginConnectionStatus::Ready,
-            &conn.config,
-            None,
-            None,
-        )
-        .await;
-
-    Ok(new_access)
+    match outcome {
+        Ok(OAuthRefreshOutcome { access_token, .. }) => Ok(access_token),
+        Err(OAuthRefreshError::ReauthorizationRequired(_)) => Err(ApiError::custom(
+            StatusCode::FAILED_DEPENDENCY,
+            "storage_auth_expired",
+            "OAuth authorization expired; please re-authorize this connection",
+            false,
+        )),
+        Err(OAuthRefreshError::Temporary(reason)) => Err(ApiError::unavailable(
+            "storage_upstream_unavailable",
+            reason,
+        )),
+    }
 }
 
 // -----------------------------------------------------------------------------
