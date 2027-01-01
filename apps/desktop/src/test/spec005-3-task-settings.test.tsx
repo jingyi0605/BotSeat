@@ -585,16 +585,50 @@ describe("Spec 005.4 — smart mode (personal spaces)", () => {
 });
 
 describe("Spec 005.4 — settings navigation", () => {
-  it("drops the Tasks tab, merges Tool Management and redirects tasks/providers deep links", async () => {
+  it("drops the Tasks tab, merges Tool Management in personal space, and hides tools/server/cloud-computers in enterprise space", async () => {
     expect(resolveDeepLinkTab("tasks")).toBe("tools");
     expect(resolveDeepLinkTab("providers")).toBe("tools");
     expect(resolveDeepLinkPanel("tasks")).toBe("permissions");
     expect(resolveDeepLinkPanel("providers")).toBe("providers");
-    const api = new DemoWorkspaceApi("enterprise");
+
+    const personalApi = new DemoWorkspaceApi("personal");
+    const { unmount } = render(
+      <TooltipProvider>
+        <SettingsView
+          api={personalApi}
+          locale="zh-CN"
+          appearance="system"
+          accent="blue"
+          glassDisabled={false}
+          glassBackend="css-fallback"
+          isEnterprise={false}
+          isHostedWeb={false}
+          enterprisePaused={false}
+          serverUrl="http://127.0.0.1:8787"
+          onChangeLocale={() => {}}
+          onChangeAppearance={() => {}}
+          onChangeAccent={() => {}}
+          onToggleGlassDisabled={() => {}}
+        />
+      </TooltipProvider>,
+    );
+    const toolsTab = await screen.findByTestId("settings-tab-tools");
+    expect(toolsTab).toHaveTextContent("工具管理");
+    expect(screen.queryByTestId("settings-tab-tasks")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-providers")).not.toBeInTheDocument();
+    fireEvent.click(toolsTab);
+    const subTabs = await screen.findByTestId("settings-tools-tabs");
+    await screen.findByTestId("settings-providers-panel");
+    fireEvent.click(within(subTabs).getByRole("radio", { name: "工具与权限" }));
+    await screen.findByTestId("settings-tools-panel");
+    expect(screen.queryByTestId("helper-models-section")).not.toBeInTheDocument();
+    unmount();
+
+    const enterpriseApi = new DemoWorkspaceApi("enterprise");
     render(
       <TooltipProvider>
         <SettingsView
-          api={api}
+          api={enterpriseApi}
           locale="zh-CN"
           appearance="system"
           accent="blue"
@@ -611,13 +645,11 @@ describe("Spec 005.4 — settings navigation", () => {
         />
       </TooltipProvider>,
     );
-    const toolsTab = await screen.findByTestId("settings-tab-tools");
-    expect(toolsTab).toHaveTextContent("工具管理");
+    await screen.findByTestId("settings-tab-usage");
+    expect(screen.queryByTestId("settings-tab-tools")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-server")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-cloud-computers")).not.toBeInTheDocument();
     expect(screen.queryByTestId("settings-tab-tasks")).not.toBeInTheDocument();
     expect(screen.queryByTestId("settings-tab-providers")).not.toBeInTheDocument();
-    fireEvent.click(toolsTab);
-    await screen.findByTestId("settings-tools-panel");
-    expect(screen.queryByTestId("settings-tools-tabs")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("helper-models-section")).not.toBeInTheDocument();
   });
 });

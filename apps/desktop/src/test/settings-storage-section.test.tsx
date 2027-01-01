@@ -192,15 +192,20 @@ function makeMockBridge(isDesktop = true) {
 }
 
 describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
-  it("places storage tab immediately after tools across all space/runtime combinations", () => {
-    for (const isEnterprise of [false, true]) {
-      for (const isHostedWeb of [false, true]) {
-        const tabs = getVisibleSettingsTabs({ isEnterprise, isHostedWeb });
-        const toolsIdx = tabs.indexOf("tools");
-        const storageIdx = tabs.indexOf("storage");
-        expect(toolsIdx).toBeGreaterThanOrEqual(0);
-        expect(storageIdx).toBe(toolsIdx + 1);
-      }
+  it("places storage tab after tools in personal space and after goals in enterprise space", () => {
+    for (const isHostedWeb of [false, true]) {
+      const personalTabs = getVisibleSettingsTabs({ isEnterprise: false, isHostedWeb });
+      const personalToolsIdx = personalTabs.indexOf("tools");
+      const personalStorageIdx = personalTabs.indexOf("storage");
+      expect(personalToolsIdx).toBeGreaterThanOrEqual(0);
+      expect(personalStorageIdx).toBe(personalToolsIdx + 1);
+
+      const enterpriseTabs = getVisibleSettingsTabs({ isEnterprise: true, isHostedWeb });
+      expect(enterpriseTabs.indexOf("tools")).toBe(-1);
+      const enterpriseGoalsIdx = enterpriseTabs.indexOf("goals");
+      const enterpriseStorageIdx = enterpriseTabs.indexOf("storage");
+      expect(enterpriseGoalsIdx).toBeGreaterThanOrEqual(0);
+      expect(enterpriseStorageIdx).toBe(enterpriseGoalsIdx + 1);
     }
   });
 

@@ -141,11 +141,8 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       "general",
       "usage",
       "voice",
-      "cloud-computers",
       "keyboard",
-      "server",
       "goals",
-      "tools",
       "storage",
       "updates",
     ]);
@@ -168,10 +165,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       "general",
       "usage",
       "voice",
-      "cloud-computers",
-      "server",
       "goals",
-      "tools",
       "storage",
       "updates",
     ]);
@@ -207,24 +201,26 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     );
 
     await screen.findByTestId("settings-floating-modal");
-    await screen.findByTestId("enterprise-readonly-usage");
     expect(screen.queryByTestId("settings-tab-model")).not.toBeInTheDocument();
     expect(screen.queryByTestId("settings-tab-providers")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-tools")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-server")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-cloud-computers")).not.toBeInTheDocument();
     expect(screen.queryByTestId("personal-model-editor")).not.toBeInTheDocument();
 
     // Test 5s notification throttling via General > Notifications test button
-    const testBtn = await screen.findByRole("button", { name: /发送测试通知/ });
+    const notificationsPanel = await screen.findByTestId("settings-notifications-panel");
+    const testBtn = within(notificationsPanel).getByRole("button", {
+      name: APP_MESSAGES["zh-CN"].settingsNotificationsTestBtn,
+    });
     fireEvent.click(testBtn);
     await screen.findByText(/系统通知已下发/);
     fireEvent.click(testBtn);
     await screen.findByText(/已触发每会话 5 秒防打扰节流/);
 
-    // Verify Enterprise Tool Management tab renders only read-only Tools & Permissions (no Providers tab)
-    fireEvent.click(screen.getByTestId("settings-tab-tools"));
-    await screen.findByTestId("settings-tools-panel");
-    expect(screen.queryByTestId("settings-tools-tabs")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("settings-providers-panel")).not.toBeInTheDocument();
-    expect(screen.queryByRole("radio", { name: "Allow" })).not.toBeInTheDocument();
+    // Verify Enterprise read-only Token Usage tab
+    fireEvent.click(screen.getByTestId("settings-tab-usage"));
+    await screen.findByTestId("enterprise-readonly-usage");
     unmount();
 
     // Personal space includes local computer controls.

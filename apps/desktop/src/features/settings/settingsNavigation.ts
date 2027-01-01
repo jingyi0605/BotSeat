@@ -48,22 +48,27 @@ const ALL_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
 
 /**
  * Computes visible settings sections according to the Spec 012 space visibility matrix:
- * - Enterprise space NEVER mounts `model` or tool providers (shows read-only `usage` instead of `model`,
- *   and `tools` renders only Tools & Permissions without Tool Providers).
- * - Personal space shows `model` (which embeds Personal Token Usage card + details) and both sub-tabs under `tools`.
+ * - Enterprise space NEVER mounts `model`, `cloud-computers`, `server`, or `tools` (shows read-only
+ *   `usage` instead of `model`, and keeps `general`, `usage`, `voice`, `keyboard` on desktop,
+ *   `goals`, `storage`, `updates`).
+ * - Personal space shows `model` (which embeds Personal Token Usage card + details),
+ *   `cloud-computers`, `server`, and `tools` (both Tool Providers and Tools & Permissions sub-tabs).
  * - Hosted Web NEVER mounts `keyboard` (desktop host global/in-app shortcuts).
  */
 export function getVisibleSettingsTabs(params: {
   isEnterprise: boolean;
   isHostedWeb: boolean;
 }): SettingsTabId[] {
-  const tabs: SettingsTabId[] = ["general"];
   if (params.isEnterprise) {
-    tabs.push("usage");
-  } else {
-    tabs.push("model");
+    const tabs: SettingsTabId[] = ["general", "usage", "voice"];
+    if (!params.isHostedWeb) {
+      tabs.push("keyboard");
+    }
+    tabs.push("goals", "storage", "updates");
+    return tabs;
   }
-  tabs.push("voice", "cloud-computers");
+
+  const tabs: SettingsTabId[] = ["general", "model", "voice", "cloud-computers"];
   if (!params.isHostedWeb) {
     tabs.push("keyboard");
   }

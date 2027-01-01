@@ -307,7 +307,7 @@ export function SettingsView({
                 <VoiceSection api={api} bridge={bridge} locale={locale} isEnterprise={isEnterprise} />
               ) : null}
 
-              {activeTab === "cloud-computers" ? (
+              {activeTab === "cloud-computers" && !isEnterprise ? (
                 <CloudComputersSection
                   api={api}
                   locale={locale}
@@ -326,7 +326,7 @@ export function SettingsView({
                 />
               ) : null}
 
-              {activeTab === "server" ? (
+              {activeTab === "server" && !isEnterprise ? (
                 <ServerSection
                   api={api}
                   bridge={bridge}
@@ -354,7 +354,7 @@ export function SettingsView({
                 />
               ) : null}
 
-              {activeTab === "tools" ? (
+              {activeTab === "tools" && !isEnterprise ? (
                 <ToolManagementSection
                   api={api}
                   locale={locale}

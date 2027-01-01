@@ -115,7 +115,6 @@ export function GeneralSection({
   accountName,
   accountDetail,
   enterpriseName,
-  policyState,
   onChangeLocale,
   onChangeAppearance,
   onChangeAccent,
@@ -701,72 +700,57 @@ export function GeneralSection({
         />
       </SettingsGroup>
 
-      {/* Enterprise Read-Only Usage Quick Summary (preserves Spec 012 test contract) */}
-      {isEnterprise ? (
-        <SettingsGroup className="mt-3" testId="enterprise-readonly-usage">
+      {/* Enterprise Branding & IT Support */}
+      {isEnterprise &&
+      activeBranding &&
+      (activeBranding.workspace.supportContact ||
+        safeHttpUrl(activeBranding.workspace.helpCenterUrl) ||
+        safeHttpUrl(activeBranding.workspace.privacyPolicyUrl) ||
+        safeHttpUrl(activeBranding.workspace.termsOfServiceUrl) ||
+        activeBranding.identity.copyrightText) ? (
+        <SettingsGroup className="mt-3">
           <SettingsRow
-            title={t("settingsEnterpriseUsageTitle")}
-            description={t("settingsEnterpriseUsageDesc")}
+            title={locale === "zh-CN" ? "企业品牌与 IT 支持" : "Enterprise Branding & IT Support"}
+            description={
+              activeBranding.workspace.supportContact ||
+              activeBranding.identity.copyrightText ||
+              undefined
+            }
             control={
-              <div className="flex items-center gap-2">
-                <Badge tone="enterprise" size="sm">
-                  {policyState || "active"}
-                </Badge>
-                <Button variant="secondary" size="xs" onClick={() => onNavigateTab("usage")}>
-                  {t("settingsUsageViewDetailsBtn")}
-                </Button>
+              <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                {safeHttpUrl(activeBranding.workspace.helpCenterUrl) ? (
+                  <a
+                    href={safeHttpUrl(activeBranding.workspace.helpCenterUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {locale === "zh-CN" ? "帮助中心" : "Help"}
+                  </a>
+                ) : null}
+                {safeHttpUrl(activeBranding.workspace.privacyPolicyUrl) ? (
+                  <a
+                    href={safeHttpUrl(activeBranding.workspace.privacyPolicyUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {locale === "zh-CN" ? "隐私政策" : "Privacy"}
+                  </a>
+                ) : null}
+                {safeHttpUrl(activeBranding.workspace.termsOfServiceUrl) ? (
+                  <a
+                    href={safeHttpUrl(activeBranding.workspace.termsOfServiceUrl)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--accent-text)] hover:underline"
+                  >
+                    {locale === "zh-CN" ? "服务条款" : "Terms"}
+                  </a>
+                ) : null}
               </div>
             }
           />
-          {activeBranding &&
-            (activeBranding.workspace.supportContact ||
-              safeHttpUrl(activeBranding.workspace.helpCenterUrl) ||
-              safeHttpUrl(activeBranding.workspace.privacyPolicyUrl) ||
-              safeHttpUrl(activeBranding.workspace.termsOfServiceUrl) ||
-              activeBranding.identity.copyrightText) ? (
-            <SettingsRow
-              title={locale === "zh-CN" ? "企业品牌与 IT 支持" : "Enterprise Branding & IT Support"}
-              description={
-                activeBranding.workspace.supportContact ||
-                activeBranding.identity.copyrightText ||
-                undefined
-              }
-              control={
-                <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                  {safeHttpUrl(activeBranding.workspace.helpCenterUrl) ? (
-                    <a
-                      href={safeHttpUrl(activeBranding.workspace.helpCenterUrl)!}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[var(--accent-text)] hover:underline"
-                    >
-                      {locale === "zh-CN" ? "帮助中心" : "Help"}
-                    </a>
-                  ) : null}
-                  {safeHttpUrl(activeBranding.workspace.privacyPolicyUrl) ? (
-                    <a
-                      href={safeHttpUrl(activeBranding.workspace.privacyPolicyUrl)!}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[var(--accent-text)] hover:underline"
-                    >
-                      {locale === "zh-CN" ? "隐私政策" : "Privacy"}
-                    </a>
-                  ) : null}
-                  {safeHttpUrl(activeBranding.workspace.termsOfServiceUrl) ? (
-                    <a
-                      href={safeHttpUrl(activeBranding.workspace.termsOfServiceUrl)!}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[var(--accent-text)] hover:underline"
-                    >
-                      {locale === "zh-CN" ? "服务条款" : "Terms"}
-                    </a>
-                  ) : null}
-                </div>
-              }
-            />
-          ) : null}
         </SettingsGroup>
       ) : null}
 
@@ -889,82 +873,6 @@ export function GeneralSection({
         />
       </SettingsGroup>
 
-      {/* Features */}
-      <SectionLabel>{t("settingsSectionFeatures")}</SectionLabel>
-      <SettingsGroup>
-        <SettingsRow
-          title={t("settingsFeatureGoalsTitle")}
-          description={t("settingsFeatureGoalsDesc")}
-          control={
-            <Button
-              variant="secondary"
-              size="xs"
-              rightIcon={<ChevronRight strokeWidth={1.75} />}
-              onClick={() => onNavigateTab("goals")}
-            >
-              {t("settingsOpenBtn")}
-            </Button>
-          }
-        />
-        <SettingsRow
-          title={t("settingsFeatureStreamTitle")}
-          description={t("settingsFeatureStreamDesc")}
-          control={
-            <Switch
-              checked={account?.streamBotReplies ?? features?.streamBotReplies ?? true}
-              disabled={featureSaving || (!features && account?.streamBotReplies === undefined)}
-              ariaLabel={t("settingsFeatureStreamTitle")}
-              onCheckedChange={(checked) => void handleToggleStreamReplies(checked)}
-            />
-          }
-        />
-        {!isHostedWeb ? (
-          <>
-            <SettingsRow
-              title={t("settingsBotDockToggle")}
-              description={t("settingsBotDockHint")}
-              control={
-                <Switch
-                  checked={botDockEnabled}
-                  ariaLabel={t("settingsBotDockToggle")}
-                  onCheckedChange={handleToggleBotDock}
-                />
-              }
-            />
-            {isMacHost && axStatus?.required ? (
-              <SettingsRow
-                title={t("settingsBotDockAccessibilityTitle")}
-                description={t("settingsBotDockAccessibilityDesc")}
-                control={
-                  <div className="flex items-center gap-2" data-testid="botdock-accessibility">
-                    <Badge tone={axStatus.trusted ? "success" : "neutral"} size="sm" dot>
-                      {axStatus.trusted ? t("settingsAxGranted") : t("settingsAxNotGranted")}
-                    </Badge>
-                    {!axStatus.trusted ? (
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        loading={axRequesting}
-                        onClick={() => {
-                          setAxRequesting(true);
-                          void bridge
-                            .requestAccessibility?.()
-                            .then((next) => setAxStatus(next))
-                            .catch(() => undefined)
-                            .finally(() => setAxRequesting(false));
-                        }}
-                      >
-                        {t("settingsEnableBtn")}
-                      </Button>
-                    ) : null}
-                  </div>
-                }
-              />
-            ) : null}
-          </>
-        ) : null}
-      </SettingsGroup>
-
       {/* Appearance */}
       <SectionLabel>{t("settingsSectionAppearance")}</SectionLabel>
       <SettingsGroup>
@@ -1048,6 +956,84 @@ export function GeneralSection({
               />
             }
           />
+        ) : null}
+      </SettingsGroup>
+
+      {/* Features */}
+      <SectionLabel>{t("settingsSectionFeatures")}</SectionLabel>
+      <SettingsGroup>
+        {!isEnterprise ? (
+          <SettingsRow
+            title={t("settingsFeatureGoalsTitle")}
+            description={t("settingsFeatureGoalsDesc")}
+            control={
+              <Button
+                variant="secondary"
+                size="xs"
+                rightIcon={<ChevronRight strokeWidth={1.75} />}
+                onClick={() => onNavigateTab("goals")}
+              >
+                {t("settingsOpenBtn")}
+              </Button>
+            }
+          />
+        ) : null}
+        <SettingsRow
+          title={t("settingsFeatureStreamTitle")}
+          description={t("settingsFeatureStreamDesc")}
+          control={
+            <Switch
+              checked={account?.streamBotReplies ?? features?.streamBotReplies ?? true}
+              disabled={featureSaving || (!features && account?.streamBotReplies === undefined)}
+              ariaLabel={t("settingsFeatureStreamTitle")}
+              onCheckedChange={(checked) => void handleToggleStreamReplies(checked)}
+            />
+          }
+        />
+        {!isHostedWeb ? (
+          <>
+            <SettingsRow
+              title={t("settingsBotDockToggle")}
+              description={t("settingsBotDockHint")}
+              control={
+                <Switch
+                  checked={botDockEnabled}
+                  ariaLabel={t("settingsBotDockToggle")}
+                  onCheckedChange={handleToggleBotDock}
+                />
+              }
+            />
+            {isMacHost && axStatus?.required ? (
+              <SettingsRow
+                title={t("settingsBotDockAccessibilityTitle")}
+                description={t("settingsBotDockAccessibilityDesc")}
+                control={
+                  <div className="flex items-center gap-2" data-testid="botdock-accessibility">
+                    <Badge tone={axStatus.trusted ? "success" : "neutral"} size="sm" dot>
+                      {axStatus.trusted ? t("settingsAxGranted") : t("settingsAxNotGranted")}
+                    </Badge>
+                    {!axStatus.trusted ? (
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={axRequesting}
+                        onClick={() => {
+                          setAxRequesting(true);
+                          void bridge
+                            .requestAccessibility?.()
+                            .then((next) => setAxStatus(next))
+                            .catch(() => undefined)
+                            .finally(() => setAxRequesting(false));
+                        }}
+                      >
+                        {t("settingsEnableBtn")}
+                      </Button>
+                    ) : null}
+                  </div>
+                }
+              />
+            ) : null}
+          </>
         ) : null}
       </SettingsGroup>
 
