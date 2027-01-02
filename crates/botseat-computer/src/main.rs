@@ -55,6 +55,78 @@ async fn main() {
 
     let bg_cancel = CancellationToken::new();
 
+    // Periodically enforce memory high-watermark LRU eviction (every 20s) and reclaim idle
+    // Chromium processes (15m) + unviewed virtual desktop slots (30m) so long-running shared
+    // containers stay bounded even under multi-bot bursts.
+    let _idle_reaper_task = {
+        let desktop_ttl_secs: u64 = std::env::var("BOTSEAT_DESKTOP_IDLE_TTL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(botseat_computer::screen::broker::DEFAULT_DESKTOP_IDLE_TTL_SECS);
+        let browser_ttl_secs: u64 = std::env::var("BOTSEAT_BROWSER_IDLE_TTL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(900);
+        let reaper_state = state.clone();
+        let reaper_cancel = bg_cancel.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            let mut tick_count: u8 = 0;
+            loop {
+                tokio::select! {
+                    _ = reaper_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        tick_count = (tick_count + 1) % 3;
+                        // 1. Reactive memory high-watermark LRU shedding every 20s.
+                        let high_watermark = reaper_state.memory_evict_high_watermark_percent();
+                        if high_watermark > 0.0 {
+                            let mem_pct = reaper_state.telemetry.sample().resources.memory_percent;
+                            if mem_pct >= high_watermark {
+                                reaper_state.evict_for_pressure_or_cap(None).await;
+                            }
+                        }
+
+                        // 2. Regular idle TTL reclamation every 60s (every 3rd tick).
+                        if tick_count == 0 {
+                            let protected = reaper_state.protected_desktop_bot_ids(None).await;
+                            if browser_ttl_secs > 0 {
+                                let _ = reaper_state
+                                    .browser_runtime
+                                    .reap_idle_instances(
+                                        std::time::Duration::from_secs(browser_ttl_secs),
+                                        &protected,
+                                    )
+                                    .await;
+                            }
+                            if desktop_ttl_secs > 0 {
+                                let screens = Arc::clone(&reaper_state.screens);
+                                let reaping = screens.begin_reap_idle_slots(
+                                    std::time::Duration::from_secs(desktop_ttl_secs),
+                                    &protected,
+                                );
+                                for slot_guard in reaping {
+                                    // Stop Chromium BEFORE releasing the desktop slot back to `used_slots`
+                                    // so another bot cannot contend on the same profile dir or debug port,
+                                    // and the same bot cannot start a new browser until cleanup completes.
+                                    let _ = reaper_state
+                                        .browser_runtime
+                                        .stop_bot(slot_guard.bot_id())
+                                        .await;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = slot_guard.finish();
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
     // Forward completed background shell quiet revivals to `botseat-server` when reachable.
     let _shell_revival_task = std::env::var("BOTSEAT_WORKER_INTERNAL_URL")
         .ok()

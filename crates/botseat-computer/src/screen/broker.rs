@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -35,6 +36,8 @@ pub const RFB_PORT_BASE: u16 = 5900;
 pub const VIEWER_PORT_BASE: u16 = 6200;
 pub const BROWSER_DEBUG_PORT_BASE: u16 = 9300;
 pub const DEFAULT_SLOT_MEMORY_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default idle TTL before an unviewed, non-human-controlled desktop slot is reclaimed (30 min).
+pub const DEFAULT_DESKTOP_IDLE_TTL_SECS: u64 = 1800;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +62,10 @@ pub struct ScreenSession {
 const DESKTOP_CONFIG_ROOT: &str = "/usr/share/botseat-desktop/config";
 
 struct DesktopProcesses {
+    bot_id: String,
+    display_num: Option<u16>,
+    browser_profile_dir: PathBuf,
+    browser_debug_port: u16,
     xvfb: Option<Child>,
     dbus: Option<Child>,
     session_daemons: Vec<Child>,
@@ -76,20 +83,35 @@ impl DesktopProcesses {
             tok.cancel();
         }
         self.rfb_ws_bridge_active = false;
+        let had_live_x11 = self.live_x11;
         self.live_x11 = false;
         if let Some(mut child) = self.x11vnc.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_process_group(&mut child);
         }
         for mut child in self.session_daemons.drain(..).rev() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_process_group(&mut child);
         }
         for proc_opt in [&mut self.dbus, &mut self.xvfb] {
             if let Some(mut child) = proc_opt.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child);
             }
+        }
+        if had_live_x11 {
+            // Sweep any session-escaped child processes launched from inside XFCE (e.g. dock-launched
+            // Chromium, xfce4-terminal, thunar, xfconfd, chrome_crashpad_handler) tagged with this
+            // slot's environment or browser profile/debug port.
+            sweep_slot_processes_linux(
+                &self.bot_id,
+                self.runtime_dir.as_deref(),
+                &self.browser_profile_dir,
+                self.browser_debug_port,
+            );
+        }
+        if let Some(disp_num) = self.display_num.take() {
+            // Clean up any stale X11 socket/lock files left behind if Xvfb had to be SIGKILLed,
+            // so future launches on this slot wait for the freshly bound Xvfb socket.
+            let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{disp_num}"));
+            let _ = std::fs::remove_file(format!("/tmp/.X{disp_num}-lock"));
         }
         if let Some(pw_path) = self.vnc_passwd_file.take() {
             let _ = std::fs::remove_file(pw_path);
@@ -115,12 +137,148 @@ struct SlotEntry {
     browser_profile_dir: PathBuf,
     agent_paused: bool,
     processes: DesktopProcesses,
+    last_activity_ms: Arc<AtomicU64>,
+    active_ws_viewers: Arc<AtomicUsize>,
+}
+
+struct LaunchWaiter {
+    done: Mutex<bool>,
+    cvar: Condvar,
+    aborted: AtomicBool,
+    is_reaping: bool,
+}
+
+impl LaunchWaiter {
+    fn new_launch() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            is_reaping: false,
+        }
+    }
+
+    fn new_reaping() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            is_reaping: true,
+        }
+    }
+
+    fn wait(&self) {
+        let mut guard = self.done.lock().expect("launch waiter mutex poisoned");
+        while !*guard {
+            guard = self.cvar.wait(guard).expect("launch waiter cvar poisoned");
+        }
+    }
+
+    fn mark_aborted(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn notify_all(&self) {
+        let mut guard = self.done.lock().expect("launch waiter mutex poisoned");
+        *guard = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct LaunchRegistrationGuard<'a> {
+    launching: &'a Mutex<BTreeMap<String, Arc<LaunchWaiter>>>,
+    used_slots: &'a Mutex<BTreeSet<u16>>,
+    bot_id: String,
+    slot: u16,
+    waiter: Arc<LaunchWaiter>,
+    committed: bool,
+}
+
+impl Drop for LaunchRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.used_slots
+                .lock()
+                .expect("used_slots mutex poisoned")
+                .remove(&self.slot);
+        }
+        self.launching
+            .lock()
+            .expect("launching mutex poisoned")
+            .remove(&self.bot_id);
+        self.waiter.notify_all();
+    }
+}
+
+/// Owned handle representing an idle virtual desktop slot being safely reclaimed.
+///
+/// While alive, the bot remains registered in `launching` and its `slot` stays reserved in
+/// `used_slots` so no concurrent caller can reuse the slot or launch a conflicting Chromium
+/// instance before the caller finishes stopping the old browser and desktop stack.
+pub struct ReapingSlot {
+    broker: Arc<ScreenBroker>,
+    bot_id: String,
+    slot: u16,
+    idle_secs: u64,
+    waiter: Arc<LaunchWaiter>,
+    processes: Option<DesktopProcesses>,
+    finished: bool,
+}
+
+impl ReapingSlot {
+    pub fn bot_id(&self) -> &str {
+        &self.bot_id
+    }
+
+    pub fn finish(mut self) -> String {
+        self.cleanup_inner();
+        self.bot_id.clone()
+    }
+
+    fn cleanup_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(mut procs) = self.processes.take() {
+            procs.stop();
+        }
+        self.broker
+            .used_slots
+            .lock()
+            .expect("used_slots mutex poisoned")
+            .remove(&self.slot);
+        self.broker
+            .launching
+            .lock()
+            .expect("launching mutex poisoned")
+            .remove(&self.bot_id);
+        self.waiter.notify_all();
+        info!(
+            bot_id = %self.bot_id,
+            slot = self.slot,
+            idle_secs = self.idle_secs,
+            "Reaped idle virtual desktop slot"
+        );
+    }
+}
+
+impl Drop for ReapingSlot {
+    fn drop(&mut self) {
+        self.cleanup_inner();
+    }
 }
 
 pub struct ScreenBroker {
     control_store: Arc<ComputerControlStore>,
+    epoch: Instant,
     slots: Mutex<BTreeMap<String, SlotEntry>>,
     used_slots: Mutex<BTreeSet<u16>>,
+    launching: Mutex<BTreeMap<String, Arc<LaunchWaiter>>>,
     desktops_cgroup_dir: PathBuf,
     slot_memory_max_bytes: u64,
     spawn_real_desktop: bool,
@@ -149,12 +307,44 @@ impl ScreenBroker {
 
         Self {
             control_store,
+            epoch: Instant::now(),
             slots: Mutex::new(BTreeMap::new()),
             used_slots: Mutex::new(BTreeSet::new()),
+            launching: Mutex::new(BTreeMap::new()),
             desktops_cgroup_dir,
             slot_memory_max_bytes,
             spawn_real_desktop,
             viewer_public_port_base,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Bot IDs that currently have an active human VNC viewer or active human takeover lease
+    /// and therefore MUST NOT have their browser or desktop reaped for idleness.
+    pub fn protected_bot_ids(&self) -> BTreeSet<String> {
+        let slots = self.slots.lock().expect("screen slots mutex poisoned");
+        slots
+            .iter()
+            .filter(|(bot_id, entry)| {
+                entry.active_ws_viewers.load(Ordering::Acquire) > 0
+                    || self.control_store.current_session(bot_id).active
+            })
+            .map(|(bot_id, _)| bot_id.clone())
+            .collect()
+    }
+
+    pub fn touch_activity(&self, bot_id: &str) {
+        let now = self.now_ms();
+        if let Some(entry) = self
+            .slots
+            .lock()
+            .expect("screen slots mutex poisoned")
+            .get(bot_id)
+        {
+            entry.last_activity_ms.store(now, Ordering::Release);
         }
     }
 
@@ -170,6 +360,9 @@ impl ScreenBroker {
     }
 
     /// Lazily allocate or retrieve a virtual screen slot for `bot_id`.
+    ///
+    /// Releases the global `slots` lock before spawning `Xvfb` / XFCE / `x11vnc` so starting a new
+    /// bot's desktop never blocks concurrent screen queries for other bots.
     pub fn ensure_screen(
         &self,
         bot_id: &str,
@@ -184,53 +377,109 @@ impl ScreenBroker {
             ));
         }
 
-        let mut slots = self.slots.lock().expect("screen slots mutex poisoned");
-        if let Some(existing) = slots.get(bot_id) {
-            if existing.browser_profile_mode != browser_profile_mode {
-                return Err(CoreError::conflict(
-                    "browser_profile_mode_mismatch",
-                    format!(
-                        "Screen for bot '{}' is already running in '{}' mode; refusing '{}'",
-                        bot_id,
-                        existing.browser_profile_mode.as_str(),
-                        browser_profile_mode.as_str()
-                    ),
-                ));
+        let (slot, mut launch_guard) = loop {
+            {
+                let slots = self.slots.lock().expect("screen slots mutex poisoned");
+                if let Some(existing) = slots.get(bot_id) {
+                    if existing.browser_profile_mode != browser_profile_mode {
+                        return Err(CoreError::conflict(
+                            "browser_profile_mode_mismatch",
+                            format!(
+                                "Screen for bot '{}' is already running in '{}' mode; refusing '{}'",
+                                bot_id,
+                                existing.browser_profile_mode.as_str(),
+                                browser_profile_mode.as_str()
+                            ),
+                        ));
+                    }
+                    existing
+                        .last_activity_ms
+                        .store(self.now_ms(), Ordering::Release);
+                    return Ok(self.to_session(bot_id, existing));
+                }
             }
-            return Ok(self.to_session(bot_id, existing));
-        }
 
-        let mut used = self.used_slots.lock().expect("used_slots mutex poisoned");
-        let slot = (0..MAX_SCREENS)
-            .find(|s| !used.contains(s))
-            .ok_or_else(|| {
-                CoreError::unavailable(
-                    "screen_slots_exhausted",
-                    format!("All {MAX_SCREENS} virtual desktop slots are currently in use"),
-                )
-            })?;
-        used.insert(slot);
+            let pending_waiter = {
+                let mut launching = self.launching.lock().expect("launching mutex poisoned");
+                if let Some(existing_waiter) = launching.get(bot_id) {
+                    Some(Arc::clone(existing_waiter))
+                } else {
+                    // Re-check `slots` while holding `launching` to close the check-then-register window.
+                    let slots = self.slots.lock().expect("screen slots mutex poisoned");
+                    if let Some(existing) = slots.get(bot_id) {
+                        if existing.browser_profile_mode != browser_profile_mode {
+                            return Err(CoreError::conflict(
+                                "browser_profile_mode_mismatch",
+                                format!(
+                                    "Screen for bot '{}' is already running in '{}' mode; refusing '{}'",
+                                    bot_id,
+                                    existing.browser_profile_mode.as_str(),
+                                    browser_profile_mode.as_str()
+                                ),
+                            ));
+                        }
+                        existing
+                            .last_activity_ms
+                            .store(self.now_ms(), Ordering::Release);
+                        return Ok(self.to_session(bot_id, existing));
+                    }
+                    drop(slots);
+
+                    let mut used = self.used_slots.lock().expect("used_slots mutex poisoned");
+                    let slot = (0..MAX_SCREENS)
+                        .find(|s| !used.contains(s))
+                        .ok_or_else(|| {
+                            CoreError::unavailable(
+                                "screen_slots_exhausted",
+                                format!(
+                                    "All {MAX_SCREENS} virtual desktop slots are currently in use"
+                                ),
+                            )
+                        })?;
+                    used.insert(slot);
+                    drop(used);
+
+                    let waiter = Arc::new(LaunchWaiter::new_launch());
+                    launching.insert(bot_id.to_owned(), Arc::clone(&waiter));
+                    let guard = LaunchRegistrationGuard {
+                        launching: &self.launching,
+                        used_slots: &self.used_slots,
+                        bot_id: bot_id.to_owned(),
+                        slot,
+                        waiter,
+                        committed: false,
+                    };
+                    break (slot, guard);
+                }
+            };
+
+            if let Some(waiter) = pending_waiter {
+                waiter.wait();
+            }
+        };
 
         let viewer_password = generate_vnc_password_8char();
         let browser_profile_dir =
             resolve_slot_browser_profile_dir(bot_id, slot, browser_profile_mode);
-        let processes = if self.spawn_real_desktop {
-            match self.launch_real_desktop_stack(
+        let last_activity_ms = Arc::new(AtomicU64::new(self.now_ms()));
+        let active_ws_viewers = Arc::new(AtomicUsize::new(0));
+        let mut processes = if self.spawn_real_desktop {
+            self.launch_real_desktop_stack(
                 bot_id,
                 slot,
                 display_cfg.width,
                 display_cfg.height,
                 &browser_profile_dir,
                 &viewer_password,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    used.remove(&slot);
-                    return Err(e);
-                }
-            }
+                Arc::clone(&last_activity_ms),
+                Arc::clone(&active_ws_viewers),
+            )?
         } else {
             DesktopProcesses {
+                bot_id: bot_id.to_owned(),
+                display_num: None,
+                browser_profile_dir: browser_profile_dir.clone(),
+                browser_debug_port: BROWSER_DEBUG_PORT_BASE + slot,
                 xvfb: None,
                 dbus: None,
                 session_daemons: Vec::new(),
@@ -243,6 +492,17 @@ impl ScreenBroker {
             }
         };
 
+        // If `destroy_screen` or `release_screens` (e.g. drain/wipe) arrived while this desktop
+        // was starting up, tear it down immediately instead of leaking a live slot.
+        if launch_guard.waiter.is_aborted() {
+            processes.stop();
+            return Err(CoreError::conflict(
+                "screen_destroyed_during_launch",
+                "Screen session was destroyed or drained while starting",
+            ));
+        }
+
+        last_activity_ms.store(self.now_ms(), Ordering::Release);
         let entry = SlotEntry {
             slot,
             viewer_password,
@@ -252,12 +512,33 @@ impl ScreenBroker {
             browser_profile_dir,
             agent_paused: false,
             processes,
+            last_activity_ms,
+            active_ws_viewers,
         };
         let view = self.to_session(bot_id, &entry);
-        slots.insert(bot_id.to_owned(), entry);
+        // Re-check abort under `launching` -> `slots` ordering so a concurrent `destroy_screen`
+        // cannot miss our insertion.
+        {
+            let _launching_guard = self.launching.lock().expect("launching mutex poisoned");
+            if launch_guard.waiter.is_aborted() {
+                drop(_launching_guard);
+                let mut discarded = entry;
+                discarded.processes.stop();
+                return Err(CoreError::conflict(
+                    "screen_destroyed_during_launch",
+                    "Screen session was destroyed or drained while starting",
+                ));
+            }
+            self.slots
+                .lock()
+                .expect("screen slots mutex poisoned")
+                .insert(bot_id.to_owned(), entry);
+            launch_guard.committed = true;
+        }
         Ok(view)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_real_desktop_stack(
         &self,
         bot_id: &str,
@@ -266,6 +547,8 @@ impl ScreenBroker {
         height: u32,
         browser_profile_dir: &Path,
         viewer_password: &str,
+        last_activity_ms: Arc<AtomicU64>,
+        active_ws_viewers: Arc<AtomicUsize>,
     ) -> Result<DesktopProcesses, CoreError> {
         let display_num = DISPLAY_BASE + slot;
         let x_disp = format!(":{display_num}");
@@ -627,9 +910,19 @@ impl ScreenBroker {
             let listen_addr = SocketAddr::from(([0, 0, 0, 0], viewer_port));
             let rfb_target = SocketAddr::from(([127, 0, 0, 1], rfb_port));
             let bot_owned = bot_id.to_owned();
+            let epoch = self.epoch;
             handle.spawn(async move {
-                if let Err(err) =
-                    run_rfb_ws_bridge_server(listen_addr, rfb_target, cancel_clone).await
+                if let Err(err) = run_rfb_ws_bridge_server_tracked(
+                    listen_addr,
+                    rfb_target,
+                    cancel_clone,
+                    Some(WsActivityTracker {
+                        epoch,
+                        last_activity_ms,
+                        active_ws_viewers,
+                    }),
+                )
+                .await
                 {
                     warn!(
                         bot_id = %bot_owned,
@@ -655,6 +948,10 @@ impl ScreenBroker {
         );
 
         Ok(DesktopProcesses {
+            bot_id: bot_id.to_owned(),
+            display_num: Some(display_num),
+            browser_profile_dir: browser_profile_dir.to_path_buf(),
+            browser_debug_port,
             xvfb: Some(xvfb),
             dbus,
             session_daemons,
@@ -669,7 +966,10 @@ impl ScreenBroker {
 
     pub fn get_screen(&self, bot_id: &str) -> Option<ScreenSession> {
         let slots = self.slots.lock().expect("screen slots mutex poisoned");
-        slots.get(bot_id).map(|e| self.to_session(bot_id, e))
+        slots.get(bot_id).map(|e| {
+            e.last_activity_ms.store(self.now_ms(), Ordering::Release);
+            self.to_session(bot_id, e)
+        })
     }
 
     pub fn has_live_x11(&self, bot_id: &str) -> bool {
@@ -684,9 +984,178 @@ impl ScreenBroker {
         let mut slots = self.slots.lock().expect("screen slots mutex poisoned");
         if let Some(entry) = slots.get_mut(bot_id) {
             entry.agent_paused = paused;
+            entry
+                .last_activity_ms
+                .store(self.now_ms(), Ordering::Release);
             return Some(self.to_session(bot_id, entry));
         }
         None
+    }
+
+    /// Atomically detach idle desktop slots while keeping their `slot` reserved and their
+    /// `bot_id` gated in `launching`, so callers can safely stop per-bot Chromium instances
+    /// before releasing the slot back to the pool via `ReapingSlot::finish()`.
+    pub fn begin_reap_idle_slots(
+        self: &Arc<Self>,
+        idle_ttl: Duration,
+        extra_protected: &BTreeSet<String>,
+    ) -> Vec<ReapingSlot> {
+        if idle_ttl.is_zero() {
+            return Vec::new();
+        }
+        let ttl_ms = idle_ttl.as_millis().min(u64::MAX as u128) as u64;
+        let now_ms = self.now_ms();
+        let candidates: Vec<String> = {
+            let slots = self.slots.lock().expect("screen slots mutex poisoned");
+            slots
+                .iter()
+                .filter(|(bot_id, entry)| {
+                    if extra_protected.contains(*bot_id) {
+                        return false;
+                    }
+                    if entry.active_ws_viewers.load(Ordering::Acquire) > 0 {
+                        return false;
+                    }
+                    if self.control_store.current_session(bot_id).active {
+                        return false;
+                    }
+                    let last = entry.last_activity_ms.load(Ordering::Acquire);
+                    now_ms.saturating_sub(last) >= ttl_ms
+                })
+                .map(|(bot_id, _)| bot_id.clone())
+                .collect()
+        };
+
+        let mut reaping = Vec::new();
+        for bot_id in candidates {
+            let mut launching = self.launching.lock().expect("launching mutex poisoned");
+            if launching.contains_key(&bot_id) {
+                continue;
+            }
+            let removed = {
+                let mut slots = self.slots.lock().expect("screen slots mutex poisoned");
+                let still_idle = slots.get(&bot_id).is_some_and(|entry| {
+                    !extra_protected.contains(&bot_id)
+                        && entry.active_ws_viewers.load(Ordering::Acquire) == 0
+                        && !self.control_store.current_session(&bot_id).active
+                        && self
+                            .now_ms()
+                            .saturating_sub(entry.last_activity_ms.load(Ordering::Acquire))
+                            >= ttl_ms
+                });
+                if still_idle {
+                    slots.remove(&bot_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = removed {
+                let idle_secs = self
+                    .now_ms()
+                    .saturating_sub(entry.last_activity_ms.load(Ordering::Acquire))
+                    / 1000;
+                let waiter = Arc::new(LaunchWaiter::new_reaping());
+                launching.insert(bot_id.clone(), Arc::clone(&waiter));
+                // Clear stale lease while holding the launching gate so no newly created session
+                // can ever be clobbered after the slot is released.
+                let _ = self.control_store.force_clear(&bot_id);
+                reaping.push(ReapingSlot {
+                    broker: Arc::clone(self),
+                    bot_id,
+                    slot: entry.slot,
+                    idle_secs,
+                    waiter,
+                    processes: Some(entry.processes),
+                    finished: false,
+                });
+            }
+        }
+        reaping
+    }
+
+    /// Atomically detach up to `max_evict` least-recently-active unprotected desktop slots
+    /// (for memory high-watermark pressure or active slot cap enforcement).
+    /// Never evicts slots in `extra_protected`, slots with active VNC viewers, or slots under
+    /// active human takeover.
+    pub fn begin_evict_lru_slots(
+        self: &Arc<Self>,
+        max_evict: usize,
+        extra_protected: &BTreeSet<String>,
+    ) -> Vec<ReapingSlot> {
+        if max_evict == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(u64, String)> = {
+            let slots = self.slots.lock().expect("screen slots mutex poisoned");
+            slots
+                .iter()
+                .filter(|(bot_id, entry)| {
+                    !extra_protected.contains(*bot_id)
+                        && entry.active_ws_viewers.load(Ordering::Acquire) == 0
+                        && !self.control_store.current_session(bot_id).active
+                })
+                .map(|(bot_id, entry)| {
+                    (
+                        entry.last_activity_ms.load(Ordering::Acquire),
+                        bot_id.clone(),
+                    )
+                })
+                .collect()
+        };
+        // Oldest activity first (strict LRU).
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut evicted = Vec::new();
+        for (_last_ms, bot_id) in ranked {
+            if evicted.len() >= max_evict {
+                break;
+            }
+            let mut launching = self.launching.lock().expect("launching mutex poisoned");
+            if launching.contains_key(&bot_id) {
+                continue;
+            }
+            let removed = {
+                let mut slots = self.slots.lock().expect("screen slots mutex poisoned");
+                let still_evictable = slots.get(&bot_id).is_some_and(|entry| {
+                    !extra_protected.contains(&bot_id)
+                        && entry.active_ws_viewers.load(Ordering::Acquire) == 0
+                        && !self.control_store.current_session(&bot_id).active
+                });
+                if still_evictable {
+                    slots.remove(&bot_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = removed {
+                let idle_secs = self
+                    .now_ms()
+                    .saturating_sub(entry.last_activity_ms.load(Ordering::Acquire))
+                    / 1000;
+                let waiter = Arc::new(LaunchWaiter::new_reaping());
+                launching.insert(bot_id.clone(), Arc::clone(&waiter));
+                let _ = self.control_store.force_clear(&bot_id);
+                evicted.push(ReapingSlot {
+                    broker: Arc::clone(self),
+                    bot_id,
+                    slot: entry.slot,
+                    idle_secs,
+                    waiter,
+                    processes: Some(entry.processes),
+                    finished: false,
+                });
+            }
+        }
+        evicted
+    }
+
+    /// Reclaim virtual desktop slots synchronously (convenience helper for tests/non-browser callers).
+    pub fn reap_idle_slots(self: &Arc<Self>, idle_ttl: Duration) -> Vec<String> {
+        let empty = BTreeSet::new();
+        self.begin_reap_idle_slots(idle_ttl, &empty)
+            .into_iter()
+            .map(ReapingSlot::finish)
+            .collect()
     }
 
     pub fn is_agent_paused(&self, bot_id: &str) -> bool {
@@ -698,17 +1167,29 @@ impl ScreenBroker {
     }
 
     pub fn destroy_screen(&self, bot_id: &str) -> bool {
-        let removed = self
-            .slots
-            .lock()
-            .expect("screen slots mutex poisoned")
-            .remove(bot_id);
+        let (removed, inflight_waiter) = {
+            let launching = self.launching.lock().expect("launching mutex poisoned");
+            let waiter = launching.get(bot_id).cloned();
+            if let Some(w) = &waiter {
+                w.mark_aborted();
+            }
+            let removed = self
+                .slots
+                .lock()
+                .expect("screen slots mutex poisoned")
+                .remove(bot_id);
+            (removed, waiter)
+        };
         if let Some(mut entry) = removed {
             entry.processes.stop();
             self.used_slots
                 .lock()
                 .expect("used_slots mutex poisoned")
                 .remove(&entry.slot);
+            let _ = self.control_store.force_clear(bot_id);
+            true
+        } else if let Some(waiter) = inflight_waiter {
+            waiter.wait();
             let _ = self.control_store.force_clear(bot_id);
             true
         } else {
@@ -718,13 +1199,16 @@ impl ScreenBroker {
 
     /// Release all screens matching `bot_ids` (or all active screens if `None`), returning released bot IDs.
     pub fn release_screens(&self, bot_ids: Option<&[String]>) -> Vec<String> {
-        let targets: Vec<String> = {
+        let targets: BTreeSet<String> = {
+            let launching = self.launching.lock().expect("launching mutex poisoned");
             let slots = self.slots.lock().expect("screen slots mutex poisoned");
-            slots
-                .keys()
-                .filter(|k| bot_ids.is_none_or(|ids| ids.iter().any(|id| id == *k)))
-                .cloned()
-                .collect()
+            let mut set = BTreeSet::new();
+            for k in slots.keys().chain(launching.keys()) {
+                if bot_ids.is_none_or(|ids| ids.iter().any(|id| id == k)) {
+                    set.insert(k.clone());
+                }
+            }
+            set
         };
         let mut released = Vec::new();
         for bot_id in targets {
@@ -740,6 +1224,25 @@ impl ScreenBroker {
             .lock()
             .expect("screen slots mutex poisoned")
             .len()
+    }
+
+    /// Returns `true` if `bot_id` currently owns an active desktop slot or is in the middle of
+    /// launching one (excluding slots currently being reaped/evicted).
+    pub fn is_active_or_launching(&self, bot_id: &str) -> bool {
+        let launching = self.launching.lock().expect("launching mutex poisoned");
+        let slots = self.slots.lock().expect("screen slots mutex poisoned");
+        slots.contains_key(bot_id) || launching.get(bot_id).is_some_and(|w| !w.is_reaping)
+    }
+
+    /// Total number of live desktop slots plus in-flight launches (excluding slots being reaped).
+    pub fn active_and_launching_count(&self) -> usize {
+        let launching = self.launching.lock().expect("launching mutex poisoned");
+        let slots = self.slots.lock().expect("screen slots mutex poisoned");
+        let in_flight = launching
+            .iter()
+            .filter(|(bot_id, w)| !w.is_reaping && !slots.contains_key(*bot_id))
+            .count();
+        slots.len().saturating_add(in_flight)
     }
 
     fn to_session(&self, bot_id: &str, entry: &SlotEntry) -> ScreenSession {
@@ -793,6 +1296,55 @@ pub fn resolve_slot_browser_profile_dir(
     }
 }
 
+/// Resolve a dedicated Chromium `user-data-dir` for headless browser calls that have no virtual
+/// desktop slot, ensuring headless teardown can never collide with or sweep slot 0's browser.
+pub fn resolve_headless_browser_profile_dir(bot_id: &str) -> PathBuf {
+    let state_root = std::env::var("BOTSEAT_COMPUTER_STATE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/box/.botseat"));
+    state_root
+        .join("chrome-profiles")
+        .join("headless")
+        .join(bot_id)
+}
+
+#[derive(Clone)]
+struct WsActivityTracker {
+    epoch: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    active_ws_viewers: Arc<AtomicUsize>,
+}
+
+struct WsViewerGuard {
+    tracker: WsActivityTracker,
+}
+
+impl WsViewerGuard {
+    fn acquire(tracker: WsActivityTracker) -> Self {
+        tracker.active_ws_viewers.fetch_add(1, Ordering::AcqRel);
+        let now = tracker.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        tracker.last_activity_ms.store(now, Ordering::Release);
+        Self { tracker }
+    }
+}
+
+impl Drop for WsViewerGuard {
+    fn drop(&mut self) {
+        let now = self
+            .tracker
+            .epoch
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.tracker.last_activity_ms.store(now, Ordering::Release);
+        self.tracker
+            .active_ws_viewers
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Pure-Rust RFB TCP <-> WebSocket bridge listening on `listen_addr` and forwarding
 /// every WebSocket Binary message bidirectionally to raw TCP `rfb_target` (`127.0.0.1:5900+slot`).
 pub async fn run_rfb_ws_bridge_server(
@@ -800,10 +1352,19 @@ pub async fn run_rfb_ws_bridge_server(
     rfb_target: SocketAddr,
     cancel: CancellationToken,
 ) -> Result<(), String> {
+    run_rfb_ws_bridge_server_tracked(listen_addr, rfb_target, cancel, None).await
+}
+
+async fn run_rfb_ws_bridge_server_tracked(
+    listen_addr: SocketAddr,
+    rfb_target: SocketAddr,
+    cancel: CancellationToken,
+    tracker: Option<WsActivityTracker>,
+) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
         .await
         .map_err(|e| format!("Failed to bind RFB WS bridge on {listen_addr}: {e}"))?;
-    run_rfb_ws_bridge_listener(listener, rfb_target, cancel).await
+    run_rfb_ws_bridge_listener_tracked(listener, rfb_target, cancel, tracker).await
 }
 
 /// Accept loop for an already-bound `TcpListener` (also used directly in unit tests with port `0`).
@@ -811,6 +1372,15 @@ pub async fn run_rfb_ws_bridge_listener(
     listener: TcpListener,
     rfb_target: SocketAddr,
     cancel: CancellationToken,
+) -> Result<(), String> {
+    run_rfb_ws_bridge_listener_tracked(listener, rfb_target, cancel, None).await
+}
+
+async fn run_rfb_ws_bridge_listener_tracked(
+    listener: TcpListener,
+    rfb_target: SocketAddr,
+    cancel: CancellationToken,
+    tracker: Option<WsActivityTracker>,
 ) -> Result<(), String> {
     loop {
         tokio::select! {
@@ -826,7 +1396,9 @@ pub async fn run_rfb_ws_bridge_listener(
                     }
                 };
                 let conn_cancel = cancel.clone();
+                let conn_tracker = tracker.clone();
                 tokio::spawn(async move {
+                    let _viewer_guard = conn_tracker.map(WsViewerGuard::acquire);
                     if let Err(e) = handle_rfb_ws_client(tcp_stream, rfb_target, conn_cancel).await {
                         debug!(%peer, error = %e, "RFB WS bridge connection closed");
                     }
@@ -919,20 +1491,205 @@ async fn handle_rfb_ws_client(
 }
 
 #[cfg(unix)]
+pub(crate) fn kill_child_process_group(child: &mut Child) {
+    // Never signal an already-exited/reaped child (guards against PID reuse).
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let pid = child.id() as libc::pid_t;
+    let self_pgid = unsafe { libc::getpgrp() };
+    let target_pgid = (pid > 1 && pid != self_pgid).then_some(-pid);
+
+    // Graceful SIGTERM first so Xvfb removes /tmp/.X11-unix/X* and Chromium flushes profiles.
+    if let Some(pgid) = target_pgid {
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
+    } else if pid > 1 {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Grace window expired: SIGKILL the entire process group so child/grandchild processes
+    // (zygote, renderer, crashpad, shell) do not outlive the slot, then reap the leader.
+    if let Some(pgid) = target_pgid {
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_child_process_group(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Exact NUL-delimited `/proc/<pid>/environ` matcher for a desktop slot (`BOTSEAT_DESKTOP_ID` or
+/// `XDG_RUNTIME_DIR`). Exact token comparison guarantees `bot-1` never matches `bot-10`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn matches_slot_environ(
+    environ_bytes: &[u8],
+    bot_id: &str,
+    runtime_dir: Option<&Path>,
+) -> bool {
+    let bot_kv = format!("BOTSEAT_DESKTOP_ID={bot_id}");
+    let runtime_kv = runtime_dir.map(|d| format!("XDG_RUNTIME_DIR={}", d.display()));
+    for entry in environ_bytes.split(|&b| b == 0) {
+        if entry == bot_kv.as_bytes() {
+            return true;
+        }
+        if let Some(ref rt) = runtime_kv
+            && entry == rt.as_bytes()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact NUL-delimited `/proc/<pid>/cmdline` matcher for Chromium and `chrome_crashpad_handler`
+/// processes belonging to a specific slot's `profile_dir` or `debug_port` (never matches `shared`
+/// against `shared-2` or `9300` against `93000`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn matches_browser_cmdline(
+    cmdline_bytes: &[u8],
+    profile_dir: &Path,
+    debug_port: u16,
+) -> bool {
+    let profile_str = profile_dir.to_string_lossy();
+    let profile_trimmed = profile_str.trim_end_matches('/');
+    let profile_flag = format!("--user-data-dir={profile_trimmed}");
+    let metrics_flag = format!("--metrics-dir={profile_trimmed}");
+    let database_exact = format!("--database={profile_trimmed}");
+    let database_prefix = format!("--database={profile_trimmed}/");
+    let port_flag = format!("--remote-debugging-port={debug_port}");
+    let mut prev_was_profile_opt = false;
+    for arg in cmdline_bytes.split(|&b| b == 0) {
+        if arg.is_empty() {
+            continue;
+        }
+        if prev_was_profile_opt && !profile_trimmed.is_empty() {
+            let trimmed_arg = arg.strip_suffix(b"/").unwrap_or(arg);
+            if trimmed_arg == profile_trimmed.as_bytes() {
+                return true;
+            }
+        }
+        prev_was_profile_opt = arg == b"--user-data-dir";
+        if !profile_trimmed.is_empty() {
+            let trimmed_arg = arg.strip_suffix(b"/").unwrap_or(arg);
+            if trimmed_arg == profile_flag.as_bytes()
+                || trimmed_arg == metrics_flag.as_bytes()
+                || trimmed_arg == database_exact.as_bytes()
+                || arg.starts_with(database_prefix.as_bytes())
+            {
+                return true;
+            }
+        }
+        if debug_port > 0 && arg == port_flag.as_bytes() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sweep any session-escaped processes on Linux (e.g. dock-launched Chromium, `xfce4-terminal`,
+/// `thunar`, `xfconfd`, `chrome_crashpad_handler`) matching this slot's env or Chromium profile/port.
+#[cfg(target_os = "linux")]
+pub(crate) fn sweep_slot_processes_linux(
+    bot_id: &str,
+    runtime_dir: Option<&Path>,
+    profile_dir: &Path,
+    debug_port: u16,
+) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let self_pid = std::process::id();
+    let self_uid = unsafe { libc::geteuid() };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut killed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(meta) = std::fs::metadata(&proc_dir) else {
+            continue;
+        };
+        if meta.uid() != self_uid {
+            continue;
+        }
+        let env_match = !bot_id.is_empty()
+            && std::fs::read(proc_dir.join("environ"))
+                .ok()
+                .is_some_and(|b| matches_slot_environ(&b, bot_id, runtime_dir));
+        let cmd_match = !env_match
+            && std::fs::read(proc_dir.join("cmdline"))
+                .ok()
+                .is_some_and(|b| matches_browser_cmdline(&b, profile_dir, debug_port));
+        if env_match || cmd_match {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            killed += 1;
+        }
+    }
+    if killed > 0 {
+        debug!(
+            bot_id,
+            debug_port, killed, "Swept residual desktop/Chromium processes for slot"
+        );
+    }
+    killed
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sweep_slot_processes_linux(
+    _bot_id: &str,
+    _runtime_dir: Option<&Path>,
+    _profile_dir: &Path,
+    _debug_port: u16,
+) -> usize {
+    0
+}
+
+#[cfg(unix)]
 fn attach_cgroup_pre_exec(
     cmd: &mut Command,
     prepared: Option<&crate::init::cgroup::PreparedDesktopCgroup>,
 ) {
     use std::os::unix::process::CommandExt;
-    if let Some(cg) = prepared {
-        let raw_fd = cg.procs_raw_fd();
-        unsafe {
-            cmd.pre_exec(move || {
+    let raw_fd = prepared.map(|cg| cg.procs_raw_fd());
+    unsafe {
+        cmd.pre_exec(move || {
+            // Isolate every spawned desktop daemon in its own process group so stopping the slot
+            // can cleanly terminate its entire child subtree.
+            let _ = libc::setpgid(0, 0);
+            if let Some(fd) = raw_fd {
                 // Best-effort inside child; never abort desktop launch if cgroup write fails.
-                let _ = crate::init::cgroup::attach_self_to_cgroup_async_signal_safe(raw_fd);
-                Ok(())
-            });
-        }
+                let _ = crate::init::cgroup::attach_self_to_cgroup_async_signal_safe(fd);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1088,5 +1845,151 @@ mod tests {
         assert_eq!(s0.viewer_port, 6400);
         assert_eq!(s1.slot, 1);
         assert_eq!(s1.viewer_port, 6401);
+    }
+
+    #[test]
+    fn screen_broker_reaps_idle_slots_but_preserves_human_takeover_and_viewers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ComputerControlStore::open(dir.path()).unwrap());
+        let mut broker = ScreenBroker::new(Arc::clone(&store));
+        broker.spawn_real_desktop = false;
+        let broker = Arc::new(broker);
+
+        broker
+            .ensure_screen(
+                "bot-idle",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+        broker
+            .ensure_screen(
+                "bot-human",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+        store
+            .takeover(
+                "bot-human",
+                &crate::screen::control_store::TakeoverRequest {
+                    cwd: None,
+                    active: true,
+                    renew: false,
+                    activity: true,
+                    control_id: Some("human-test-1".to_owned()),
+                    generation: None,
+                    force: true,
+                },
+            )
+            .unwrap();
+
+        assert!(broker.protected_bot_ids().contains("bot-human"));
+        assert!(!broker.protected_bot_ids().contains("bot-idle"));
+
+        std::thread::sleep(Duration::from_millis(15));
+        let reaped = broker.reap_idle_slots(Duration::from_millis(5));
+        assert_eq!(reaped, vec!["bot-idle".to_owned()]);
+        assert!(broker.get_screen("bot-idle").is_none());
+        assert!(broker.get_screen("bot-human").is_some());
+    }
+
+    #[test]
+    fn lru_eviction_evicts_oldest_unprotected_slot_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ComputerControlStore::open(dir.path()).unwrap());
+        let mut broker = ScreenBroker::new(Arc::clone(&store));
+        broker.spawn_real_desktop = false;
+        let broker = Arc::new(broker);
+
+        broker
+            .ensure_screen(
+                "bot-1",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        broker
+            .ensure_screen(
+                "bot-2",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        broker
+            .ensure_screen(
+                "bot-3",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+        // Touch bot-1 so bot-2 becomes the oldest unprotected slot.
+        std::thread::sleep(Duration::from_millis(5));
+        broker.touch_activity("bot-1");
+
+        // Protect bot-2 via extra_protected (simulating an active agent run); bot-3 must be evicted next.
+        let mut protected = BTreeSet::new();
+        protected.insert("bot-2".to_owned());
+        let reaping = broker.begin_evict_lru_slots(1, &protected);
+        // While bot-3 is in the reaping state, it must NOT count as active/launching.
+        assert!(!broker.is_active_or_launching("bot-3"));
+        assert!(broker.is_active_or_launching("bot-1"));
+        assert_eq!(broker.active_and_launching_count(), 2);
+        let evicted: Vec<String> = reaping.into_iter().map(ReapingSlot::finish).collect();
+        assert_eq!(evicted, vec!["bot-3".to_owned()]);
+        assert!(broker.get_screen("bot-3").is_none());
+        assert!(broker.get_screen("bot-2").is_some());
+        assert!(broker.get_screen("bot-1").is_some());
+    }
+
+    #[test]
+    fn proc_slot_and_browser_matchers_are_exact_token_based() {
+        let env_bot1 =
+            b"DISPLAY=:100\0BOTSEAT_DESKTOP_ID=bot-1\0XDG_RUNTIME_DIR=/tmp/botseat-screen-0\0";
+        assert!(matches_slot_environ(
+            env_bot1,
+            "bot-1",
+            Some(Path::new("/tmp/botseat-screen-0"))
+        ));
+        assert!(!matches_slot_environ(
+            env_bot1,
+            "bot-10",
+            Some(Path::new("/tmp/botseat-screen-1"))
+        ));
+
+        let env_bot10 = b"BOTSEAT_DESKTOP_ID=bot-10\0";
+        assert!(!matches_slot_environ(env_bot10, "bot-1", None));
+
+        let cmd_shared2 = b"/usr/lib/chromium/chromium\0--user-data-dir=/home/box/.botseat/chrome-profiles/shared-2\0--remote-debugging-port=9301\0";
+        assert!(matches_browser_cmdline(
+            cmd_shared2,
+            Path::new("/home/box/.botseat/chrome-profiles/shared-2"),
+            9301
+        ));
+        // Must NOT match `shared` against `shared-2` or port 930 against 9301.
+        assert!(!matches_browser_cmdline(
+            cmd_shared2,
+            Path::new("/home/box/.botseat/chrome-profiles/shared"),
+            9300
+        ));
+
+        let cmd_crashpad = b"/usr/lib/chromium/chrome_crashpad_handler\0--monitor-self\0--database=/home/box/.botseat/chrome-profiles/shared-2/Crash Reports\0--metrics-dir=/home/box/.botseat/chrome-profiles/shared-2\0";
+        assert!(matches_browser_cmdline(
+            cmd_crashpad,
+            Path::new("/home/box/.botseat/chrome-profiles/shared-2"),
+            0
+        ));
+        assert!(!matches_browser_cmdline(
+            cmd_crashpad,
+            Path::new("/home/box/.botseat/chrome-profiles/shared"),
+            0
+        ));
     }
 }

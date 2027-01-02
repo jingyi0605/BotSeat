@@ -3,7 +3,7 @@
 //! Launches Chromium on demand with `chromium_launch_args` (disabling QUIC and non-proxied
 //! WebRTC UDP), connects via `NativeCdpClient`, and executes all 18 `BrowserToolExecutor` tools.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use crate::browser::cdp_client::{
     NativeCdpClient, chromium_launch_args_with_proxy, discover_page_debugger_ws_url,
 };
 use crate::browser::tools::{BrowserToolExecutor, BrowserToolRequest, BrowserToolResult};
-use crate::screen::broker::binary_exists;
+use crate::screen::broker::{binary_exists, kill_child_process_group, sweep_slot_processes_linux};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,14 +39,19 @@ struct BrowserInstance {
     child: Option<Child>,
     cdp: Option<Arc<NativeCdpClient>>,
     external_ws_url: Option<String>,
+    last_activity_at: Instant,
 }
 
 impl BrowserInstance {
     fn stop(&mut self) {
         self.cdp = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_process_group(&mut child);
+        }
+        // Also sweep any Chromium/crashpad/renderer processes attached to this profile or debug
+        // port (covers dock-launched Chromium where `child` was `None` as well as escaped helpers).
+        if self.external_ws_url.is_none() {
+            sweep_slot_processes_linux("", None, &self.profile_dir, self.debug_port);
         }
     }
 }
@@ -104,6 +109,7 @@ impl BrowserRuntimeManager {
                 child: None,
                 cdp: None,
                 external_ws_url: Some(ws_url.into()),
+                last_activity_at: Instant::now(),
             },
         );
     }
@@ -250,13 +256,22 @@ impl BrowserRuntimeManager {
         let (external_ws, need_spawn, profile_dir, port) = {
             let mut map = self.instances.lock().await;
             if let Some(inst) = map.get_mut(bot_id) {
+                inst.last_activity_at = Instant::now();
                 if let Some(cdp) = &inst.cdp {
                     return Ok((Arc::clone(cdp), false));
                 }
-                let alive = inst
-                    .child
-                    .as_mut()
-                    .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+                let alive = match inst.child.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(_)) => {
+                            // Clear already-reaped PID so `stop()` never signals a recycled PID.
+                            inst.child = None;
+                            false
+                        }
+                        Ok(None) => true,
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
                 (
                     inst.external_ws_url.clone(),
                     !alive && inst.external_ws_url.is_none(),
@@ -282,6 +297,7 @@ impl BrowserRuntimeManager {
             let mut map = self.instances.lock().await;
             if let Some(inst) = map.get_mut(bot_id) {
                 inst.cdp = Some(Arc::clone(&client));
+                inst.last_activity_at = Instant::now();
             }
             return Ok((client, true));
         }
@@ -308,22 +324,76 @@ impl BrowserRuntimeManager {
                     child: None,
                     cdp: None,
                     external_ws_url: None,
+                    last_activity_at: Instant::now(),
                 });
             } else {
-                let proxy = self.socks5_proxy();
-                let child = spawn_chromium(port, &profile_dir, display, proxy.as_deref())?;
-                let mut map = self.instances.lock().await;
-                map.insert(
-                    bot_id.to_owned(),
-                    BrowserInstance {
-                        debug_port: port,
-                        profile_dir: profile_dir.clone(),
-                        profile_mode,
-                        child: Some(child),
-                        cdp: None,
-                        external_ws_url: None,
-                    },
-                );
+                // Remove and stop any stale entry BEFORE spawning a fresh Chromium so dropping
+                // the old `BrowserInstance` cannot sweep the newly spawned process on the same
+                // `profile_dir` / `debug_port`. Also re-check whether a concurrent caller already
+                // spawned a live instance while we probed CDP.
+                let (already_live, stale_old) = {
+                    let mut map = self.instances.lock().await;
+                    if let Some(existing) = map.get_mut(bot_id) {
+                        if let Some(cdp) = &existing.cdp {
+                            return Ok((Arc::clone(cdp), false));
+                        }
+                        let still_alive = match existing.child.as_mut() {
+                            Some(c) => match c.try_wait() {
+                                Ok(Some(_)) => {
+                                    existing.child = None;
+                                    false
+                                }
+                                Ok(None) => true,
+                                Err(_) => false,
+                            },
+                            None => false,
+                        };
+                        if still_alive {
+                            (true, None)
+                        } else {
+                            (false, map.remove(bot_id))
+                        }
+                    } else {
+                        (false, None)
+                    }
+                };
+
+                if let Some(mut old) = stale_old {
+                    let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+                }
+
+                if !already_live {
+                    let proxy = self.socks5_proxy();
+                    let child = spawn_chromium(port, &profile_dir, display, proxy.as_deref())?;
+                    let duplicate_child = {
+                        let mut map = self.instances.lock().await;
+                        if map.contains_key(bot_id) {
+                            // Another concurrent caller beat us to inserting a live instance;
+                            // terminate only our duplicate child without sweeping the slot profile.
+                            Some(child)
+                        } else {
+                            map.insert(
+                                bot_id.to_owned(),
+                                BrowserInstance {
+                                    debug_port: port,
+                                    profile_dir: profile_dir.clone(),
+                                    profile_mode,
+                                    child: Some(child),
+                                    cdp: None,
+                                    external_ws_url: None,
+                                    last_activity_at: Instant::now(),
+                                },
+                            );
+                            None
+                        }
+                    };
+                    if let Some(mut dup) = duplicate_child {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            kill_child_process_group(&mut dup);
+                        })
+                        .await;
+                    }
+                }
             }
         }
 
@@ -360,6 +430,7 @@ impl BrowserRuntimeManager {
         let mut map = self.instances.lock().await;
         if let Some(inst) = map.get_mut(bot_id) {
             inst.cdp = Some(Arc::clone(&client));
+            inst.last_activity_at = Instant::now();
         }
         info!(bot_id, debug_port = port, ws_url = %ws_url, "Connected native WebSocket CDP to Chromium");
         Ok((client, true))
@@ -372,9 +443,17 @@ impl BrowserRuntimeManager {
                 let running = if inst.external_ws_url.is_some() {
                     true
                 } else {
-                    inst.child
-                        .as_mut()
-                        .is_some_and(|c| c.try_wait().ok().flatten().is_none())
+                    match inst.child.as_mut() {
+                        Some(c) => match c.try_wait() {
+                            Ok(Some(_)) => {
+                                inst.child = None;
+                                false
+                            }
+                            Ok(None) => true,
+                            Err(_) => false,
+                        },
+                        None => false,
+                    }
                 };
                 let pid = inst.child.as_ref().map(|c| c.id());
                 BrowserInstanceStatus {
@@ -390,8 +469,9 @@ impl BrowserRuntimeManager {
     }
 
     pub async fn stop_bot(&self, bot_id: &str) -> bool {
-        if let Some(mut inst) = self.instances.lock().await.remove(bot_id) {
-            inst.stop();
+        let removed = self.instances.lock().await.remove(bot_id);
+        if let Some(mut inst) = removed {
+            let _ = tokio::task::spawn_blocking(move || inst.stop()).await;
             true
         } else {
             false
@@ -399,10 +479,103 @@ impl BrowserRuntimeManager {
     }
 
     pub async fn stop_all(&self) {
-        let mut map = self.instances.lock().await;
-        for (_, mut inst) in std::mem::take(&mut *map) {
-            inst.stop();
+        let taken: Vec<BrowserInstance> = {
+            let mut map = self.instances.lock().await;
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        if !taken.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for mut inst in taken {
+                    inst.stop();
+                }
+            })
+            .await;
         }
+    }
+
+    /// Reap managed Chromium instances that have been idle longer than `idle_ttl`, skipping any
+    /// bots currently protected by an active human VNC viewer or takeover lease.
+    /// Drops the async mutex before stopping child processes on the blocking pool.
+    pub async fn reap_idle_instances(
+        &self,
+        idle_ttl: Duration,
+        protected_bot_ids: &BTreeSet<String>,
+    ) -> Vec<String> {
+        if idle_ttl.is_zero() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let to_stop: Vec<(String, u64, BrowserInstance)> = {
+            let mut map = self.instances.lock().await;
+            let expired: Vec<String> = map
+                .iter()
+                .filter(|(bot_id, inst)| {
+                    !protected_bot_ids.contains(*bot_id)
+                        && now.saturating_duration_since(inst.last_activity_at) >= idle_ttl
+                })
+                .map(|(bot_id, _)| bot_id.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(expired.len());
+            for bot_id in expired {
+                if let Some(inst) = map.remove(&bot_id) {
+                    let idle_secs = now
+                        .saturating_duration_since(inst.last_activity_at)
+                        .as_secs();
+                    removed.push((bot_id, idle_secs, inst));
+                }
+            }
+            removed
+        };
+
+        let reaped: Vec<String> = to_stop.iter().map(|(id, _, _)| id.clone()).collect();
+        if !to_stop.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for (bot_id, idle_secs, mut inst) in to_stop {
+                    inst.stop();
+                    info!(
+                        bot_id = %bot_id,
+                        idle_secs,
+                        "Reaped idle Chromium browser instance"
+                    );
+                }
+            })
+            .await;
+        }
+        reaped
+    }
+
+    /// Evict the single least-recently-active managed Chromium instance that is not in
+    /// `protected_bot_ids` (used under container memory pressure to shed 250~400 MiB immediately).
+    pub async fn evict_lru_instance(&self, protected_bot_ids: &BTreeSet<String>) -> Option<String> {
+        let victim: Option<(String, u64, BrowserInstance)> = {
+            let mut map = self.instances.lock().await;
+            let oldest_key = map
+                .iter()
+                .filter(|(bot_id, inst)| {
+                    !protected_bot_ids.contains(*bot_id) && inst.external_ws_url.is_none()
+                })
+                .min_by_key(|(_, inst)| inst.last_activity_at)
+                .map(|(bot_id, _)| bot_id.clone());
+            oldest_key.and_then(|bot_id| {
+                map.remove(&bot_id).map(|inst| {
+                    let idle_secs = inst.last_activity_at.elapsed().as_secs();
+                    (bot_id, idle_secs, inst)
+                })
+            })
+        };
+
+        let (bot_id, idle_secs, mut inst) = victim?;
+        let bot_id_ret = bot_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            inst.stop();
+            info!(
+                bot_id = %bot_id,
+                idle_secs,
+                "Evicted LRU Chromium instance due to memory pressure"
+            );
+        })
+        .await;
+        Some(bot_id_ret)
     }
 }
 
@@ -485,6 +658,16 @@ fn spawn_chromium(
         .stderr(Stdio::null());
     if let Some(disp) = x_disp {
         cmd.env("DISPLAY", disp);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
     }
 
     let child = cmd.spawn().map_err(|e| {

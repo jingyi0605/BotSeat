@@ -6,7 +6,7 @@
 //!   when resolving a registered computer) before issuing tickets, taking over, or handling handoffs.
 //! - NEVER accepts `upstreamWsUrl` or `viewerPassword` from client HTTP request bodies (zero SSRF).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Json;
 use axum::extract::{Extension, Path, State, WebSocketUpgrade};
@@ -27,6 +27,17 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::screen_vnc::{TicketError, VNC_SUBPROTOCOL};
 use crate::state::AppState;
+
+static SCREEN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn screen_http_client() -> &'static reqwest::Client {
+    SCREEN_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(8)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,7 +98,7 @@ pub async fn post_vnc_ticket(
         "{}/v1/screens/{bot_id}",
         resolved.base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::new();
+    let client = screen_http_client();
     let build_screen_req = || {
         let mut r = client.get(&screen_url);
         if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
@@ -267,7 +278,7 @@ pub async fn post_screen_takeover(
     let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
     let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
-    let client = reqwest::Client::new();
+    let client = screen_http_client();
     let resp = authorize_upstream(
         client
             .post(screen_upstream_url(&resolved, &bot_id, "/takeover"))
@@ -287,7 +298,7 @@ pub async fn post_screen_takeover(
     }
     // The original mobile apps read the takeover response as the new screen status, while the
     // desktop app reads the lease (`controlSession`, `ignored`); return both.
-    let session = fetch_screen_session(&client, &resolved, &bot_id)
+    let session = fetch_screen_session(client, &resolved, &bot_id)
         .await
         .unwrap_or_else(|_| data.clone());
     let mut view = screen_status_view(&bot_id, &session);
@@ -344,7 +355,7 @@ pub async fn post_screen_clipboard(
         "{}/v1/screens/{bot_id}/clipboard",
         resolved.base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::new();
+    let client = screen_http_client();
     let mut req = client.post(&url).json(&body);
     if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
@@ -411,7 +422,7 @@ pub async fn post_computer_handoff(
             resolved.base_url.trim_end_matches('/'),
             req.bot_id
         );
-        let client = reqwest::Client::new();
+        let client = screen_http_client();
         let mut http_req = client.post(&url).json(&json!({
             "active": active,
             "controlId": req.control_id,
@@ -621,7 +632,7 @@ pub async fn get_screen_status(
         Ok(resolved) => resolved,
         Err(pending) => return Ok(Json(pending)),
     };
-    let session = fetch_screen_session(&reqwest::Client::new(), &resolved, &bot_id).await?;
+    let session = fetch_screen_session(screen_http_client(), &resolved, &bot_id).await?;
     Ok(Json(screen_status_view(&bot_id, &session)))
 }
 
@@ -648,7 +659,7 @@ pub async fn get_screen_frame(
         ));
     };
     let resp = authorize_upstream(
-        reqwest::Client::new().get(screen_upstream_url(&resolved, &bot_id, "/frame")),
+        screen_http_client().get(screen_upstream_url(&resolved, &bot_id, "/frame")),
         &resolved,
     )
     .timeout(SCREEN_UPSTREAM_TIMEOUT)
@@ -694,7 +705,7 @@ pub async fn get_screen_stream(
             "The bot's computer is not ready yet",
         ));
     };
-    let client = reqwest::Client::new();
+    let client = screen_http_client().clone();
     let url = screen_upstream_url(&resolved, &bot_id, "/stream");
     let first = authorize_upstream(client.get(&url), &resolved)
         .timeout(SCREEN_UPSTREAM_TIMEOUT)
@@ -821,13 +832,13 @@ pub async fn post_screen_actions(
             "The bot's computer is not ready yet",
         ));
     };
-    let client = reqwest::Client::new();
+    let client = screen_http_client();
     let has_explicit_control =
         body.get("controlId").and_then(Value::as_str).is_some() || body.get("control").is_some();
     let lease = if has_explicit_control {
         ScreenActionLease::Explicit
     } else {
-        let session = fetch_screen_session(&client, &resolved, &bot_id).await?;
+        let session = fetch_screen_session(client, &resolved, &bot_id).await?;
         let control = session.get("controlSession");
         let legacy = control
             .and_then(|c| c.get("id"))
@@ -898,8 +909,8 @@ pub async fn post_screen_pause(
         ));
     };
     // The computer only records the flag on an existing session; create it first.
-    let client = reqwest::Client::new();
-    fetch_screen_session(&client, &resolved, &bot_id).await?;
+    let client = screen_http_client();
+    fetch_screen_session(client, &resolved, &bot_id).await?;
     let resp = authorize_upstream(
         client
             .post(screen_upstream_url(&resolved, &bot_id, "/pause"))
