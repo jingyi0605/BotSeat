@@ -1784,6 +1784,160 @@ export function ChatCardRenderer({
     );
   }
 
+  if (card.kind === "routine_webhook_secret") {
+    const isPending = card.cardState === "pending";
+    const statusTone =
+      card.cardState === "approved" || card.cardState === "consumed"
+        ? "success"
+        : card.cardState === "rejected" || card.cardState === "expired"
+          ? "danger"
+          : "warning";
+    const statusLabel =
+      card.cardState === "consumed"
+        ? t("cardWebhookSecretConsumed")
+        : card.cardState === "approved"
+          ? t("cardWebhookSecretApproved")
+          : card.cardState === "rejected"
+            ? t("cardWebhookSecretRejected")
+            : card.cardState === "expired"
+              ? t("cardWebhookSecretExpired")
+              : t("cardWebhookSecretPending");
+
+    const handleWebhookSecretDecision = async (action: "approve" | "deny") => {
+      if (!card.approvalId) return;
+      await runGuarded(async () => {
+        if (onActOnCredentialApproval) {
+          await onActOnCredentialApproval(action, card.approvalId!, { grantMode: "once" });
+          return;
+        }
+        if (action === "approve") {
+          await api?.approveApprovalRequest?.(card.approvalId!, { grantMode: "once" });
+        } else {
+          await api?.denyApprovalRequest?.(card.approvalId!);
+        }
+        await onRefreshCard?.();
+      });
+    };
+
+    const canAct = Boolean(
+      card.approvalId &&
+        (onActOnCredentialApproval || api?.approveApprovalRequest || api?.denyApprovalRequest),
+    );
+
+    return (
+      <Card
+        accentStripe={
+          card.cardState === "approved" || card.cardState === "consumed"
+            ? "success"
+            : card.cardState === "rejected" || card.cardState === "expired"
+              ? "danger"
+              : "warning"
+        }
+        className="p-4 space-y-3"
+        data-testid="card-routine-webhook-secret"
+        data-card-state={card.cardState}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span
+              className="bs-card-icon shrink-0"
+              data-tone={
+                card.cardState === "approved" || card.cardState === "consumed"
+                  ? "success"
+                  : card.cardState === "rejected" || card.cardState === "expired"
+                    ? "danger"
+                    : "warning"
+              }
+            >
+              <KeyRound strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-h3 text-[var(--text-primary)]">
+                {t("cardWebhookSecretTitle")}
+              </div>
+              {card.routineName && (
+                <div className="text-caption text-[var(--text-secondary)] truncate">
+                  {card.routineName}
+                </div>
+              )}
+            </div>
+          </div>
+          <Badge tone={statusTone} size="sm">
+            {statusLabel}
+          </Badge>
+        </div>
+
+        <div className="rounded-[var(--radius-md)] bg-[var(--bg-surface-subtle)] px-3 py-2 space-y-1.5 text-caption">
+          {card.routineName && (
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[var(--text-tertiary)] shrink-0">
+                {t("cardWebhookSecretRoutineLabel")}
+              </span>
+              <span className="text-[var(--text-primary)] font-medium text-right break-all">
+                {card.routineName}
+              </span>
+            </div>
+          )}
+          {card.callbackUrl && (
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[var(--text-tertiary)] shrink-0">
+                {t("cardWebhookSecretUrlLabel")}
+              </span>
+              <span className="font-mono text-[11.5px] text-[var(--text-primary)] text-right break-all">
+                {card.callbackUrl}
+              </span>
+            </div>
+          )}
+          {card.reason && (
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[var(--text-tertiary)] shrink-0">
+                {t("cardWebhookSecretReasonLabel")}
+              </span>
+              <span className="text-[var(--text-primary)] text-right break-words">
+                {card.reason}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {errorText && (
+          <div className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]">
+            <AlertCircle size={13} />
+            <span>{errorText}</span>
+          </div>
+        )}
+
+        {isPending && (
+          <div className="space-y-2.5 pt-0.5">
+            <p className="text-[11.5px] leading-4 text-[var(--text-tertiary)]">
+              {t("cardWebhookSecretOnceHint")}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                loading={busy}
+                disabled={disabled || !canAct}
+                onClick={() => void handleWebhookSecretDecision("approve")}
+              >
+                {t("cardWebhookSecretApprove")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={busy}
+                disabled={disabled || !canAct}
+                onClick={() => void handleWebhookSecretDecision("deny")}
+              >
+                {t("cardWebhookSecretDeny")}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Card>
+    );
+  }
+
   if (card.kind === "bot_template") {
     return (
       <SharedTemplateCard

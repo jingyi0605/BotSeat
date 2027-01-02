@@ -577,6 +577,20 @@ export type ChatInteractiveCard =
       allowInRoutines?: boolean;
       grantExpiresAt?: string | null;
       routineGrantId?: string | null;
+    }
+  | {
+      kind: "routine_webhook_secret";
+      cardId: string;
+      approvalId?: string | null;
+      routineId?: string | null;
+      routineName: string;
+      webhookId?: string | null;
+      sourceKind?: string | null;
+      callbackUrl?: string | null;
+      reason: string;
+      cardState: "pending" | "approved" | "consumed" | "rejected" | "expired";
+      expiresAt?: string | null;
+      consumedAt?: string | null;
     };
 
 export type CredentialGrantMode = "once" | "temporary" | "permanent";
@@ -927,9 +941,60 @@ export interface BotRoutine {
   /** Cron expressions (one routine may fire on several schedules). */
   cronExpressions: string[];
   intervalSeconds: number | null;
+  triggerConfig?: Record<string, unknown> | null;
   enabled: boolean;
   nextRunAt: string | null;
   lastRunAt?: string | null;
+}
+
+export interface RoutineWebhookDetail {
+  webhookId: string;
+  routineId: string;
+  sourceKind: string;
+  publicUrl?: string | null;
+  callbackUrl: string;
+  legacyCallbackUrl?: string | null;
+  authorizationHeader?: string | null;
+  bearerToken?: string | null;
+  key?: string | null;
+  enabled: boolean;
+  status: string;
+  statusMessage?: string | null;
+  lastTriggeredAt?: string | null;
+}
+
+export interface AutomationWebhookSubscription {
+  id: string;
+  sourceKind: string;
+  name: string;
+  routineId: string;
+  routineName?: string | null;
+  botId?: string | null;
+  channelId?: string | null;
+  callbackUrl: string;
+  configuration: Record<string, unknown>;
+  status: string;
+  statusMessage?: string | null;
+  hasSigningSecret: boolean;
+  enabled: boolean;
+  lastTriggeredAt?: string | null;
+  createdAt?: string | null;
+}
+
+export interface CreateAutomationWebhookInput {
+  sourceKind: string;
+  name: string;
+  routineId: string;
+  secret?: string;
+  configuration?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface UpdateAutomationWebhookInput {
+  name?: string;
+  configuration?: Record<string, unknown>;
+  enabled?: boolean;
+  secret?: string;
 }
 
 export interface CalendarFeedConfig {
@@ -3434,6 +3499,7 @@ export interface CreateOrUpdateRoutineInput {
   scheduleKind: "cron" | "interval" | "event";
   cronExpressions?: string[];
   intervalSeconds?: number | null;
+  triggerConfig?: Record<string, unknown> | null;
   enabled?: boolean;
 }
 

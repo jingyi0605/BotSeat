@@ -126,6 +126,8 @@ export function isCardCaption(card: ChatInteractiveCard, text: string) {
           `Approval requested to read [${card.fields.join(", ")}] for '${card.itemTitle}' (${card.accountLabel ?? ""}) to sign in on ${card.targetHostname}` ||
         /^Approval requested to read \[[^\]]*\] for '.*' \(.*\) to sign in on .+$/s.test(text)
       );
+    case "routine_webhook_secret":
+      return /^Approval requested to access webhook secret for routine '.*' \(.*\)$/s.test(text);
     default:
       return false;
   }

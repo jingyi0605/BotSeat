@@ -7,6 +7,7 @@ import type {
   AuthConfigResponse,
   AutomationWebhookPublicUrlCheck,
   AutomationWebhookPublicUrlView,
+  AutomationWebhookSubscription,
   BotIdentityRevision,
   BotMemoryCreateInput,
   BotDream,
@@ -31,6 +32,7 @@ import type {
   BrowserNetworkConfigView,
   BrowserNetworkEgressView,
   BrowserNetworkQualityView,
+  CreateAutomationWebhookInput,
   CreateOrUpdateRoutineInput,
   CreateQuickTaskInput,
   CreateQuickTaskResult,
@@ -43,9 +45,11 @@ import type {
   MemorySnapshotFact,
   PostBotTaskMessageResult,
   RoutineExecutionView,
+  RoutineWebhookDetail,
   ShareBotTaskResult,
   SideChatView,
   StopBotTaskResult,
+  UpdateAutomationWebhookInput,
   UpdateBotInput,
   CalendarFeedConfig,
   CalendarFeedRecord,
@@ -613,6 +617,34 @@ export function mapMetadataToInteractiveCard(
         typeof meta.allowedRecipient === "string" ? meta.allowedRecipient : null,
       sentUnder: meta.sentUnder === true,
       sendError: typeof meta.sendError === "string" ? meta.sendError : null,
+    };
+  }
+
+  if (metaType === "routine-webhook-secret" || meta.cardKind === "routine_webhook_secret") {
+    const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
+    const cardState =
+      rawState === "consumed"
+        ? "consumed"
+        : rawState === "approved"
+          ? "approved"
+          : rawState === "rejected" || rawState === "denied"
+            ? "rejected"
+            : rawState === "expired"
+              ? "expired"
+              : "pending";
+    return {
+      kind: "routine_webhook_secret",
+      cardId: messageId,
+      approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
+      routineId: typeof meta.routineId === "string" ? meta.routineId : null,
+      routineName: typeof meta.routineName === "string" ? meta.routineName : "",
+      webhookId: typeof meta.webhookId === "string" ? meta.webhookId : null,
+      sourceKind: typeof meta.sourceKind === "string" ? meta.sourceKind : null,
+      callbackUrl: typeof meta.callbackUrl === "string" ? meta.callbackUrl : null,
+      reason: typeof meta.reason === "string" ? meta.reason : "",
+      cardState,
+      expiresAt: typeof meta.expiresAt === "string" ? meta.expiresAt : null,
+      consumedAt: typeof meta.consumedAt === "string" ? meta.consumedAt : null,
     };
   }
 
@@ -1748,6 +1780,17 @@ export interface WorkspaceApi {
   updateRoutine?(routineId: string, input: Partial<CreateOrUpdateRoutineInput>): Promise<BotRoutine>;
   deleteRoutine?(routineId: string): Promise<void>;
   listRoutineExecutions?(routineId: string): Promise<RoutineExecutionView[]>;
+  getRoutineWebhook?(routineId: string): Promise<RoutineWebhookDetail | null>;
+  rotateRoutineWebhook?(routineId: string): Promise<RoutineWebhookDetail>;
+  listAutomationWebhooks?(): Promise<AutomationWebhookSubscription[]>;
+  createAutomationWebhook?(
+    input: CreateAutomationWebhookInput,
+  ): Promise<{ webhook: AutomationWebhookSubscription; secret: string }>;
+  updateAutomationWebhook?(
+    webhookId: string,
+    input: UpdateAutomationWebhookInput,
+  ): Promise<AutomationWebhookSubscription>;
+  deleteAutomationWebhook?(webhookId: string): Promise<void>;
 
   // Spec 023 — Parallel Tasks & Temporary Sessions
   listBotTasks?(
@@ -3133,7 +3176,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       { method: "GET" },
     );
     return (raw?.routines ?? []).map((r) => {
-      const config = (r.trigger_config ?? {}) as { schedules?: unknown };
+      const rawTrigger = r.trigger_config ?? r.triggerConfig;
+      const triggerConfig =
+        rawTrigger && typeof rawTrigger === "object" && !Array.isArray(rawTrigger)
+          ? (rawTrigger as Record<string, unknown>)
+          : null;
+      const config = (triggerConfig ?? {}) as { schedules?: unknown };
       const schedules = Array.isArray(config.schedules)
         ? config.schedules.filter((x): x is string => typeof x === "string")
         : [];
@@ -3149,6 +3197,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
               ? [r.cron_expression]
               : [],
         intervalSeconds: typeof r.interval_seconds === "number" ? r.interval_seconds : null,
+        triggerConfig,
         enabled: r.enabled !== false,
         nextRunAt: typeof r.next_run_at === "string" ? r.next_run_at : null,
       };
@@ -6281,6 +6330,68 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
+  async getRoutineWebhook(routineId: string): Promise<RoutineWebhookDetail | null> {
+    try {
+      const raw = await this.request<Record<string, unknown>>(
+        `/api/v0/routines/${encodeURIComponent(routineId)}/webhook`,
+        { method: "GET" },
+      );
+      return normalizeRoutineWebhookDetail(raw);
+    } catch (err) {
+      if (err instanceof BotSeatApiError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async rotateRoutineWebhook(routineId: string): Promise<RoutineWebhookDetail> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/v0/routines/${encodeURIComponent(routineId)}/webhook/rotate`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    return normalizeRoutineWebhookDetail(raw);
+  }
+
+  async listAutomationWebhooks(): Promise<AutomationWebhookSubscription[]> {
+    const raw = await this.request<{ webhooks?: unknown[] }>(
+      "/api/v0/server-settings/automation-webhooks",
+      { method: "GET" },
+    );
+    return (raw.webhooks ?? []).map(normalizeAutomationWebhookSubscription);
+  }
+
+  async createAutomationWebhook(
+    input: CreateAutomationWebhookInput,
+  ): Promise<{ webhook: AutomationWebhookSubscription; secret: string }> {
+    const raw = await this.request<{ webhook?: unknown; secret?: string }>(
+      "/api/v0/server-settings/automation-webhooks",
+      { method: "POST", body: JSON.stringify(input) },
+    );
+    return {
+      webhook: normalizeAutomationWebhookSubscription(raw.webhook ?? {}),
+      secret: typeof raw.secret === "string" ? raw.secret : "",
+    };
+  }
+
+  async updateAutomationWebhook(
+    webhookId: string,
+    input: UpdateAutomationWebhookInput,
+  ): Promise<AutomationWebhookSubscription> {
+    const raw = await this.request<{ webhook?: unknown }>(
+      `/api/v0/server-settings/automation-webhooks/${encodeURIComponent(webhookId)}`,
+      { method: "PATCH", body: JSON.stringify(input) },
+    );
+    return normalizeAutomationWebhookSubscription(raw.webhook ?? raw);
+  }
+
+  async deleteAutomationWebhook(webhookId: string): Promise<void> {
+    await this.request(
+      `/api/v0/server-settings/automation-webhooks/${encodeURIComponent(webhookId)}`,
+      { method: "DELETE" },
+    );
+  }
+
   async listBotTasks(
     botId: string,
     options?: { includeCompleted?: boolean; limit?: number },
@@ -6790,12 +6901,69 @@ function normalizeBotDream(raw: unknown, fallbackBotId: string): BotDream {
   };
 }
 
+function normalizeRoutineWebhookDetail(raw: unknown): RoutineWebhookDetail {
+  const r = asRecord(raw);
+  const bearerToken =
+    typeof r.bearerToken === "string"
+      ? r.bearerToken
+      : typeof r.key === "string"
+        ? r.key
+        : null;
+  return {
+    webhookId: String(r.webhookId ?? r.id ?? ""),
+    routineId: String(r.routineId ?? ""),
+    sourceKind: typeof r.sourceKind === "string" ? r.sourceKind : "generic",
+    publicUrl: typeof r.publicUrl === "string" ? r.publicUrl : null,
+    callbackUrl: String(r.callbackUrl ?? ""),
+    legacyCallbackUrl: typeof r.legacyCallbackUrl === "string" ? r.legacyCallbackUrl : null,
+    authorizationHeader:
+      typeof r.authorizationHeader === "string"
+        ? r.authorizationHeader
+        : bearerToken
+          ? `Bearer ${bearerToken}`
+          : null,
+    bearerToken,
+    key: bearerToken,
+    enabled: r.enabled !== false,
+    status: typeof r.status === "string" ? r.status : r.enabled === false ? "paused" : "connected",
+    statusMessage: typeof r.statusMessage === "string" ? r.statusMessage : null,
+    lastTriggeredAt: typeof r.lastTriggeredAt === "string" ? r.lastTriggeredAt : null,
+  };
+}
+
+function normalizeAutomationWebhookSubscription(raw: unknown): AutomationWebhookSubscription {
+  const r = asRecord(raw);
+  const cfg = asRecord(r.configuration);
+  return {
+    id: String(r.id ?? ""),
+    sourceKind: typeof r.sourceKind === "string" ? r.sourceKind : "generic",
+    name: String(r.name ?? ""),
+    routineId: String(r.routineId ?? ""),
+    routineName: typeof r.routineName === "string" ? r.routineName : null,
+    botId: typeof r.botId === "string" ? r.botId : null,
+    channelId: typeof r.channelId === "string" ? r.channelId : null,
+    callbackUrl: String(r.callbackUrl ?? ""),
+    configuration: cfg,
+    status: typeof r.status === "string" ? r.status : r.enabled === false ? "paused" : "connected",
+    statusMessage: typeof r.statusMessage === "string" ? r.statusMessage : null,
+    hasSigningSecret: r.hasSigningSecret !== false,
+    enabled: r.enabled !== false,
+    lastTriggeredAt: typeof r.lastTriggeredAt === "string" ? r.lastTriggeredAt : null,
+    createdAt: typeof r.createdAt === "string" ? r.createdAt : null,
+  };
+}
+
 function normalizeBotRoutineDetail(raw: unknown): BotRoutine {
   const r = asRecord(raw);
   const rawKind = r.scheduleKind ?? r.schedule_kind;
   const scheduleKind = rawKind === "interval" || rawKind === "event" ? rawKind : "cron";
   const cronList = r.cronExpressions ?? r.cron_expressions;
   const cronSingle = r.cronExpression ?? r.cron_expression;
+  const rawTrigger = r.triggerConfig ?? r.trigger_config;
+  const triggerConfig =
+    rawTrigger && typeof rawTrigger === "object" && !Array.isArray(rawTrigger)
+      ? (rawTrigger as Record<string, unknown>)
+      : null;
   return {
     id: String(r.id ?? ""),
     name: String(r.name ?? ""),
@@ -6812,6 +6980,7 @@ function normalizeBotRoutineDetail(raw: unknown): BotRoutine {
         : typeof r.interval_seconds === "number"
           ? r.interval_seconds
           : null,
+    triggerConfig,
     enabled: r.enabled !== false,
     nextRunAt:
       typeof r.nextRunAt === "string"

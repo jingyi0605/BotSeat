@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronDown, Monitor, Smartphone, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Copy, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
 import {
   Banner,
   Button,
@@ -20,7 +20,9 @@ import type { Locale } from "../../lib/theme";
 import type {
   AutomationWebhookPublicUrlCheck,
   AutomationWebhookPublicUrlView,
+  AutomationWebhookSubscription,
   HostMachinePublicView,
+  RoutineRecord,
   SandboxMode,
   SettingsWorkspaceSnapshot,
   SystemVersionView,
@@ -443,6 +445,7 @@ export function ServerSection({
             locale={locale}
             defaultOpen={initialPanel === "plugin-webhook-base-url"}
           />
+          <AutomationWebhooksRow api={api} locale={locale} />
         </SettingsGroup>
       </section>
 
@@ -883,6 +886,380 @@ function WebhookRow({
           {error ? <Banner tone="danger">{error}</Banner> : null}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+const WEBHOOK_SUBSCRIPTION_SOURCES = [
+  { value: "generic", label: "Generic Webhook" },
+  { value: "github", label: "GitHub" },
+  { value: "slack", label: "Slack" },
+  { value: "linear", label: "Linear" },
+  { value: "sentry", label: "Sentry" },
+  { value: "pagerduty", label: "PagerDuty" },
+  { value: "microsoftTeams", label: "Microsoft Teams" },
+];
+
+function AutomationWebhooksRow({
+  api,
+  locale,
+}: {
+  api: WorkspaceApi | null;
+  locale: Locale;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const [open, setOpen] = useState(false);
+  const [hooks, setHooks] = useState<AutomationWebhookSubscription[]>([]);
+  const [routines, setRoutines] = useState<RoutineRecord[]>([]);
+  const [loadState, setLoadState] = useState<LoadState>("ready");
+  const [error, setError] = useState<string | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [createdSecret, setCreatedSecret] = useState<{
+    callbackUrl: string;
+    secret: string;
+    sourceKind: string;
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AutomationWebhookSubscription | null>(null);
+
+  const [formSource, setFormSource] = useState("github");
+  const [formName, setFormName] = useState("");
+  const [formRoutineId, setFormRoutineId] = useState("");
+  const [formSecret, setFormSecret] = useState("");
+  const [formConfigJson, setFormConfigJson] = useState("");
+
+  const load = useCallback(async () => {
+    if (!api?.listAutomationWebhooks) return;
+    setLoadState("loading");
+    setError(null);
+    try {
+      const [list, routinesRes] = await Promise.all([
+        api.listAutomationWebhooks(),
+        api.listRoutines?.().catch(() => ({ routines: [], calendar: null })) ??
+          Promise.resolve({ routines: [], calendar: null }),
+      ]);
+      setHooks(list);
+      setRoutines(routinesRes.routines ?? []);
+      if (!formRoutineId && routinesRes.routines?.[0]?.id) {
+        setFormRoutineId(routinesRes.routines[0].id);
+      }
+      setLoadState("ready");
+    } catch (err) {
+      setLoadState("error");
+      setError(errorMessage(err));
+    }
+  }, [api, formRoutineId]);
+
+  useEffect(() => {
+    if (open) void load();
+  }, [open, load]);
+
+  if (!api?.listAutomationWebhooks) return null;
+
+  const copyText = (key: string, val: string) => {
+    void navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedId(key);
+    window.setTimeout(() => setCopiedId((cur) => (cur === key ? null : cur)), 1500);
+  };
+
+  const handleCreate = async () => {
+    if (!api.createAutomationWebhook || !formRoutineId || !formName.trim()) return;
+    let parsedConfig: Record<string, unknown> | undefined;
+    if (formConfigJson.trim()) {
+      try {
+        const parsed = JSON.parse(formConfigJson);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Configuration must be a JSON object");
+        }
+        parsedConfig = parsed as Record<string, unknown>;
+      } catch (err) {
+        setError(errorMessage(err));
+        return;
+      }
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const created = await api.createAutomationWebhook({
+        sourceKind: formSource,
+        name: formName.trim(),
+        routineId: formRoutineId,
+        ...(formSecret.trim() ? { secret: formSecret.trim() } : {}),
+        ...(parsedConfig ? { configuration: parsedConfig } : {}),
+      });
+      setCreatedSecret({
+        callbackUrl: created.webhook.callbackUrl,
+        secret: created.secret,
+        sourceKind: created.webhook.sourceKind,
+      });
+      setFormName("");
+      setFormSecret("");
+      setFormConfigJson("");
+      setAddOpen(false);
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggle = async (hook: AutomationWebhookSubscription, enabled: boolean) => {
+    if (!api.updateAutomationWebhook) return;
+    setError(null);
+    try {
+      await api.updateAutomationWebhook(hook.id, { enabled });
+      setHooks((prev) =>
+        prev.map((item) =>
+          item.id === hook.id
+            ? { ...item, enabled, status: enabled ? "connected" : "paused" }
+            : item,
+        ),
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget || !api.deleteAutomationWebhook) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.deleteAutomationWebhook(deleteTarget.id);
+      setHooks((prev) => prev.filter((item) => item.id !== deleteTarget.id));
+      setDeleteTarget(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid="automation-webhooks-manager"
+      className="border-t border-[var(--border-hairline)]"
+    >
+      <SettingsRow
+        className="border-t-0"
+        title={t("settingsServerAutoWebhooksTitle")}
+        description={t("settingsServerAutoWebhooksDesc")}
+        control={
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-expanded={open}
+            data-testid="automation-webhooks-manage-toggle"
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? t("settingsServerWebhookDone") : t("settingsServerAutoWebhooksManage")}
+          </Button>
+        }
+      />
+
+      {open && (
+        <div className="space-y-3 pb-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-caption text-[var(--text-tertiary)]">
+              {hooks.length > 0 ? `${hooks.length}` : t("settingsServerAutoWebhooksEmpty")}
+            </span>
+            {api.createAutomationWebhook && (
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  setAddOpen((v) => !v);
+                  setError(null);
+                }}
+              >
+                <Plus size={12} />
+                <span>{t("settingsServerAutoWebhooksAdd")}</span>
+              </Button>
+            )}
+          </div>
+
+          {createdSecret && (
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 space-y-1.5 text-caption">
+              <div className="font-medium text-[var(--text-primary)]">
+                {t("settingsServerAutoWebhooksCreatedSecretTitle")}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <code className="truncate font-mono text-[11px]">{createdSecret.callbackUrl}</code>
+                <button
+                  type="button"
+                  onClick={() => copyText("new-url", createdSecret.callbackUrl)}
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
+                >
+                  {copiedId === "new-url" ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copiedId === "new-url" ? t("routineEditorWebhookCopied") : t("routineEditorWebhookCopy")}</span>
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <code className="truncate font-mono text-[11px]">{createdSecret.secret}</code>
+                <button
+                  type="button"
+                  onClick={() => copyText("new-sec", createdSecret.secret)}
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
+                >
+                  {copiedId === "new-sec" ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copiedId === "new-sec" ? t("routineEditorWebhookCopied") : t("routineEditorWebhookCopy")}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {addOpen && (
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <Select
+                  variant="inspector"
+                  value={formSource}
+                  onValueChange={setFormSource}
+                  options={WEBHOOK_SUBSCRIPTION_SOURCES}
+                  aria-label={t("settingsServerAutoWebhooksSource")}
+                />
+                <Select
+                  variant="inspector"
+                  value={formRoutineId}
+                  onValueChange={setFormRoutineId}
+                  options={
+                    routines.length > 0
+                      ? routines.map((r) => ({ value: r.id, label: r.name }))
+                      : [{ value: "", label: t("inspectorRoutinesEmpty") }]
+                  }
+                  aria-label={t("settingsServerAutoWebhooksRoutine")}
+                />
+              </div>
+              <input
+                value={formName}
+                onChange={(e) => setFormName(e.target.value)}
+                placeholder={t("settingsServerAutoWebhooksName")}
+                className="bs-settings-input w-full"
+              />
+              <input
+                value={formSecret}
+                onChange={(e) => setFormSecret(e.target.value)}
+                placeholder={t("settingsServerAutoWebhooksSecret")}
+                className="bs-settings-input w-full"
+              />
+              <input
+                value={formConfigJson}
+                onChange={(e) => setFormConfigJson(e.target.value)}
+                placeholder={`${t("settingsServerAutoWebhooksConfig")} e.g. {"repository":"org/repo"}`}
+                className="bs-settings-input w-full font-mono text-[12px]"
+              />
+              <div className="flex justify-end gap-2">
+                <Button variant="ghost" size="xs" onClick={() => setAddOpen(false)}>
+                  {t("cancel")}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  loading={saving}
+                  disabled={!formName.trim() || !formRoutineId}
+                  onClick={() => void handleCreate()}
+                >
+                  {t("settingsSaveBtn")}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {loadState === "loading" ? (
+            <p className="text-caption text-[var(--text-tertiary)]">
+              {t("settingsServerActivityLoading")}
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {hooks.map((hook) => (
+                <li
+                  key={hook.id}
+                  className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2.5 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
+                          {hook.name}
+                        </span>
+                        <StatusLabel tone={hook.enabled ? "success" : "neutral"}>
+                          {hook.sourceKind}
+                        </StatusLabel>
+                      </div>
+                      {hook.routineName && (
+                        <div className="text-[11px] text-[var(--text-tertiary)] truncate">
+                          {hook.routineName}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Switch
+                        ariaLabel={hook.name}
+                        checked={hook.enabled}
+                        onCheckedChange={(checked) => void handleToggle(hook, checked)}
+                      />
+                      <IconButton
+                        label={t("routineEditorDelete")}
+                        size="sm"
+                        onClick={() => setDeleteTarget(hook)}
+                      >
+                        <Trash2 size={13} />
+                      </IconButton>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <code className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                      {hook.callbackUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => copyText(hook.id, hook.callbackUrl)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
+                    >
+                      {copiedId === hook.id ? <Check size={11} /> : <Copy size={11} />}
+                      <span>
+                        {copiedId === hook.id
+                          ? t("routineEditorWebhookCopied")
+                          : t("routineEditorWebhookCopy")}
+                      </span>
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {error && <Banner tone="danger">{error}</Banner>}
+
+          <Modal
+            open={Boolean(deleteTarget)}
+            onOpenChange={(next) => {
+              if (!next && !saving) setDeleteTarget(null);
+            }}
+            title={t("routineEditorDelete")}
+            description={t("settingsServerAutoWebhooksDeleteConfirm")}
+            size="sm"
+            closeLabel={t("close")}
+            footer={
+              <div className="flex justify-end gap-2">
+                <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
+                  {t("cancel")}
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  loading={saving}
+                  onClick={() => void handleDelete()}
+                >
+                  {t("routineEditorDelete")}
+                </Button>
+              </div>
+            }
+          />
+        </div>
+      )}
     </div>
   );
 }
