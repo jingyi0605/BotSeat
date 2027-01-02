@@ -452,22 +452,18 @@ interface TranscriptSender {
   name: string;
 }
 
-export function TranscriptSenderName({ kind, bot, name }: TranscriptSender) {
+export function TranscriptSenderName({ bot, name }: TranscriptSender) {
   const [lightTone, darkTone] = groupSenderColors(bot?.color);
   const toneVars: CSSProperties = {
     ["--sender-light" as string]: lightTone,
     ["--sender-dark" as string]: darkTone,
   };
-  const nameTag = (
-    <span className="bs-group-sender-name" data-message-agent-name="" style={toneVars}>
-      {name}
-    </span>
-  );
-  if (kind === "exchange") return nameTag;
   return (
     <div className="bs-group-sender">
       <ChatBotAvatar bot={bot} name={name} size={22} />
-      {nameTag}
+      <span className="bs-group-sender-name" data-message-agent-name="" style={toneVars}>
+        {name}
+      </span>
     </div>
   );
 }
@@ -479,7 +475,7 @@ export function TranscriptSenderName({ kind, bot, name }: TranscriptSender) {
 export interface MessageBubbleRowProps extends Omit<HTMLAttributes<HTMLDivElement>, "children"> {
   from: "user" | "assistant" | "system";
   groupPosition: MessageGroupPosition;
-  /** Group chats pair the avatar with the sender name. Exchanges keep it on the last bubble. */
+  /** Group chats and bot-to-bot exchanges pair the avatar with the sender name on the first bubble. */
   gutter?: TranscriptSender | null;
   /** Text bubble; omitted when a message carries only attachments. */
   bubble?: ReactNode;
@@ -527,7 +523,6 @@ export function MessageBubbleRow({
     if (entering) setEnter(true);
   }, [entering]);
   const startsGroup = groupPosition === "single" || groupPosition === "first";
-  const endsGroup = groupPosition === "single" || groupPosition === "last";
   const hasBubbleContent =
     (bubble !== null && bubble !== undefined && bubble !== false && bubble !== "") ||
     (!attachments && !renderAttachmentsWithBubble && !footer);
@@ -610,11 +605,7 @@ export function MessageBubbleRow({
         {hasBodyContent && (
           <div className={cn("bs-message-body", from === "user" ? "justify-end" : "justify-start")}>
             {gutter && (
-              <div className="bs-message-gutter" data-message-agent-gutter="">
-                {gutter.kind === "exchange" && endsGroup && (
-                  <ChatBotAvatar bot={gutter.bot} name={gutter.name} size={22} />
-                )}
-              </div>
+              <div className="bs-message-gutter" data-message-agent-gutter="" />
             )}
             <div
               className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}

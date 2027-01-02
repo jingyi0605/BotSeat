@@ -572,10 +572,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .bs-message-row-content > .bs-group-sender-name {
-    max-width: calc(100% - 36px);
-    margin: 12px 0 4px 36px;
-  }
   [data-theme="dark"] .bs-group-sender-name {
     color: var(--sender-dark);
   }
