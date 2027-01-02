@@ -66,11 +66,18 @@ impl ToolPermissionGate {
     }
 
     pub fn mode_of(&self, tool_id: &str, tool_name: &str) -> ToolPermissionMode {
-        self.overrides
-            .get(tool_id)
-            .or_else(|| self.overrides.get(tool_name))
-            .copied()
-            .unwrap_or(ToolPermissionMode::Default)
+        if let Some(&mode) = self.overrides.get(tool_id) {
+            return mode;
+        }
+        if let Some(&mode) = self.overrides.get(tool_name) {
+            return mode;
+        }
+        if let Some((plugin_key, _)) = tool_id.split_once(':')
+            && let Some(&mode) = self.overrides.get(&format!("{plugin_key}:*"))
+        {
+            return mode;
+        }
+        ToolPermissionMode::Default
     }
 
     /// Evaluate all security layers in order:

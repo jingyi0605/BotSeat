@@ -35,7 +35,8 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::plugins::connections::{email_uses_http_gateway, validate_bitwarden_url};
 use crate::plugins::{
-    SecureFillLease, connection_visible_to, ensure_connection_owner, save_owner_tool_permission,
+    SecureFillLease, connection_visible_to, ensure_connection_owner, save_owner_plugin_allow_all,
+    save_owner_tool_permission,
 };
 use crate::state::AppState;
 
@@ -2448,6 +2449,8 @@ pub struct ApprovalDecisionBody {
     #[serde(default)]
     pub always_allow_tool: bool,
     #[serde(default)]
+    pub always_allow_plugin: bool,
+    #[serde(default)]
     pub allow_in_routines: bool,
     #[serde(default)]
     pub grant_mode: Option<String>,
@@ -2632,7 +2635,8 @@ pub async fn approve_approval_request(
     let allow_in_routines = resolved_grant_mode == "permanent";
     let decision = body.as_ref().map(|b| {
         json!({
-            "alwaysAllowTool": b.always_allow_tool,
+            "alwaysAllowTool": b.always_allow_tool || b.always_allow_plugin,
+            "alwaysAllowPlugin": b.always_allow_plugin,
             "allowInRoutines": allow_in_routines,
             "grantMode": resolved_grant_mode,
             "grantDurationSeconds": temp_duration_secs,
@@ -2730,11 +2734,52 @@ pub async fn approve_approval_request(
         }
     }
 
-    let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool) && allow_persistent;
+    let always_allow_plugin =
+        body.as_ref().is_some_and(|b| b.always_allow_plugin) && allow_persistent;
+    let always_allow = (body.as_ref().is_some_and(|b| b.always_allow_tool) || always_allow_plugin)
+        && allow_persistent;
     let note_str = body.as_ref().and_then(|b| b.note.as_deref());
+    let is_plugin_tool_write = approved
+        .request_payload
+        .get("approvalType")
+        .and_then(Value::as_str)
+        == Some("plugin_tool_write");
 
-    // If user ticked "always allow this tool" on a non-storage plugin_tool_write approval card, persist Allow mode in PG17 (`P1-2`)
-    if always_allow
+    // If user selected "always allow" on a non-storage plugin_tool_write approval card,
+    // persist Allow mode in PG17 (`P1-2`) — either for this tool or all tools of this plugin —
+    // and settle any sibling pending cards in the same scope.
+    let mut auto_approved_siblings: Vec<ApprovalRequest> = Vec::new();
+    let mut always_allow_scope: Option<&'static str> = None;
+    if always_allow_plugin && is_plugin_tool_write {
+        let plugin_key = approved
+            .request_payload
+            .get("pluginKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                approved
+                    .request_payload
+                    .get("toolId")
+                    .and_then(Value::as_str)
+                    .and_then(|tid| tid.split_once(':').map(|(pk, _)| pk.trim()))
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(pk) = plugin_key {
+            save_owner_plugin_allow_all(&state.pool, &auth.user_id, pk).await?;
+            always_allow_scope = Some("plugin");
+            auto_approved_siblings = repo
+                .approve_pending_plugin_tool_writes_for_plugin(
+                    &auth.user_id,
+                    pk,
+                    approved.id,
+                    decision.as_ref(),
+                )
+                .await?;
+        }
+    }
+    if always_allow_scope.is_none()
+        && always_allow
         && let Some(tool_id) = approved
             .request_payload
             .get("toolId")
@@ -2747,6 +2792,17 @@ pub async fn approve_approval_request(
             botseat_plugins::permission_gate::ToolPermissionMode::Allow,
         )
         .await?;
+        always_allow_scope = Some("tool");
+        if is_plugin_tool_write {
+            auto_approved_siblings = repo
+                .approve_pending_plugin_tool_writes_for_tool(
+                    &auth.user_id,
+                    tool_id,
+                    approved.id,
+                    decision.as_ref(),
+                )
+                .await?;
+        }
     }
 
     // Spec 010.4.1+: Persist a strictly-scoped credential grant when owner selects
@@ -2843,6 +2899,11 @@ pub async fn approve_approval_request(
         }
     }
 
+    let primary_card_state = if is_plugin_tool_write && always_allow {
+        "approved_always"
+    } else {
+        "approved"
+    };
     if let Some(msg_id) = approved.message_id {
         let patch = if let Some(ref grant) = routine_grant {
             json!({
@@ -2851,6 +2912,12 @@ pub async fn approve_approval_request(
                 "allowInRoutines": grant.allow_in_routines,
                 "grantExpiresAt": grant.expires_at,
                 "routineGrantId": grant.id,
+            })
+        } else if is_plugin_tool_write {
+            json!({
+                "cardState": primary_card_state,
+                "alwaysAllow": always_allow,
+                "alwaysAllowScope": always_allow_scope,
             })
         } else {
             json!({
@@ -2872,7 +2939,7 @@ pub async fn approve_approval_request(
         .execute(&state.pool)
         .await;
         if let Some(ch_id) = approved.channel_id {
-            emit_card_state_event(&state.pool, ch_id, msg_id, "approved").await;
+            emit_card_state_event(&state.pool, ch_id, msg_id, primary_card_state).await;
         }
     }
     let _ = enqueue_approval_decision_wake(
@@ -2888,12 +2955,79 @@ pub async fn approve_approval_request(
         },
     )
     .await;
+
+    // Synchronize UI card state for sibling pending cards settled by "always allow",
+    // and wake distinct channels/tasks without duplicating wakes for the primary target.
+    if !auto_approved_siblings.is_empty() {
+        let primary_task_id = approved
+            .request_payload
+            .get("taskId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut woken_targets: std::collections::HashSet<(
+            Option<String>,
+            Option<Uuid>,
+            Option<Uuid>,
+        )> = std::collections::HashSet::new();
+        woken_targets.insert((primary_task_id, approved.bot_id, approved.channel_id));
+
+        for sibling in &auto_approved_siblings {
+            if let Some(msg_id) = sibling.message_id {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE channel_messages
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(msg_id)
+                .bind(json!({
+                    "cardState": "approved_always",
+                    "alwaysAllow": true,
+                    "alwaysAllowScope": always_allow_scope,
+                }))
+                .execute(&state.pool)
+                .await;
+                if let Some(ch_id) = sibling.channel_id {
+                    emit_card_state_event(&state.pool, ch_id, msg_id, "approved_always").await;
+                }
+            }
+            let sibling_task_id = sibling
+                .request_payload
+                .get("taskId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let target_key = (sibling_task_id, sibling.bot_id, sibling.channel_id);
+            if woken_targets.insert(target_key) {
+                let _ = enqueue_approval_decision_wake(
+                    &state.pool,
+                    ApprovalWakeContext {
+                        approval: sibling,
+                        decision: "approved",
+                        note: note_str,
+                        always_allow: true,
+                        storage_exec_outcome: None,
+                        dedupe_key_override: None,
+                        extra_payload: None,
+                    },
+                )
+                .await;
+            }
+        }
+    }
     state.wakeup.notify();
 
     let mut resp = json!({
         "approval": approved,
         "readLeaseDigest": lease_digest,
     });
+    if !auto_approved_siblings.is_empty()
+        && let Some(obj) = resp.as_object_mut()
+    {
+        let sibling_ids: Vec<Uuid> = auto_approved_siblings.iter().map(|s| s.id).collect();
+        obj.insert("autoApprovedSiblingIds".to_owned(), json!(sibling_ids));
+    }
     if let Some(grant) = routine_grant
         && let Some(obj) = resp.as_object_mut()
     {
@@ -3124,7 +3258,7 @@ pub(crate) fn build_approval_decision_prompt(input: &ApprovalPromptInput<'_>) ->
             .unwrap_or_default();
         if approved {
             return format!(
-                "<system_reminder>\nThe owner has APPROVED your plugin write tool request (approvalId: \"{approval_id}\", tool: \"{tool_id}\", connectionId: \"{conn_id}\"{call_part}){always_part}.{note_part} Proceed with executing the approved tool call (reusing the same `callId` if applicable) and continue your task without asking for approval again.\n</system_reminder>"
+                "<system_reminder>\nThe owner has APPROVED your plugin write tool request (approvalId: \"{approval_id}\", tool: \"{tool_id}\", connectionId: \"{conn_id}\"{call_part}){always_part}.{note_part} Invoke `{tool_id}` now to execute the approved write (the server will automatically consume this approval on your next call) and continue your task without asking for approval again.\n</system_reminder>"
             );
         }
         return format!(

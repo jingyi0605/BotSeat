@@ -869,6 +869,77 @@ pub async fn save_owner_tool_permission(
     save_owner_tool_permissions(pool, owner_user_id, &[(tool_id.to_string(), mode)]).await
 }
 
+/// Atomically persist a plugin-wide `Allow` override (`<plugin_key>:* = "allow"`) for an owner
+/// while clearing any earlier per-tool `"ask"` overrides under `<plugin_key>:` (explicit `"block"`
+/// overrides are preserved so manually blocked tools remain blocked).
+pub async fn save_owner_plugin_allow_all(
+    pool: &PgPool,
+    owner_user_id: &str,
+    plugin_key: &str,
+) -> ApiResult<()> {
+    let wildcard_key = format!("{plugin_key}:*");
+    let prefix = format!("{plugin_key}:");
+    sqlx::query(
+        r#"
+        INSERT INTO system_settings (namespace, value, updated_at)
+        VALUES (
+            $1,
+            jsonb_build_object(
+                'owners',
+                jsonb_build_object(
+                    $2::text,
+                    jsonb_build_object('permissions', jsonb_build_object($3::text, '"allow"'::jsonb))
+                )
+            ),
+            now()
+        )
+        ON CONFLICT (namespace) DO UPDATE SET
+            value = jsonb_set(
+                CASE
+                    WHEN jsonb_typeof(system_settings.value) = 'object'
+                         AND jsonb_typeof(system_settings.value->'owners') = 'object'
+                    THEN system_settings.value
+                    ELSE jsonb_build_object('owners', '{}'::jsonb)
+                END,
+                ARRAY['owners', $2::text],
+                COALESCE(
+                    CASE
+                        WHEN jsonb_typeof(system_settings.value->'owners'->$2::text) = 'object'
+                        THEN system_settings.value->'owners'->$2::text
+                        ELSE '{}'::jsonb
+                    END,
+                    '{}'::jsonb
+                ) || jsonb_build_object(
+                    'permissions',
+                    COALESCE(
+                        (
+                            SELECT jsonb_object_agg(e.k, e.v)
+                            FROM jsonb_each(
+                                CASE
+                                    WHEN jsonb_typeof(system_settings.value->'owners'->$2::text->'permissions') = 'object'
+                                    THEN system_settings.value->'owners'->$2::text->'permissions'
+                                    ELSE '{}'::jsonb
+                                END
+                            ) AS e(k, v)
+                            WHERE NOT (starts_with(e.k, $4::text) AND e.v = '"ask"'::jsonb)
+                        ),
+                        '{}'::jsonb
+                    ) || jsonb_build_object($3::text, '"allow"'::jsonb)
+                ),
+                true
+            ),
+            updated_at = now()
+        "#,
+    )
+    .bind(SettingsNamespace::ToolCatalog.as_str())
+    .bind(owner_user_id)
+    .bind(&wildcard_key)
+    .bind(&prefix)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Clear every per-owner tool approval and loading-mode override so all plugin tools
 /// fall back to the smart defaults (read = allow, write = ask, loading = auto). The
 /// collapse threshold is kept.

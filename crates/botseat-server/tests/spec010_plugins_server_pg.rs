@@ -509,20 +509,35 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
         "approval_already_consumed"
     );
 
-    // Next write with a new callId -> approve with `alwaysAllowTool: true` (persisted to PG17!)
+    // Next writes with two pending cards -> approving one with `alwaysAllowTool: true`
+    // persists Allow mode in PG17 AND auto-settles the sibling pending card (`approved_always`)!
     let (st_ask, ask_res) = send_json(
         &app,
         Method::POST,
         &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
         &cookie,
-        Some(json!({"callId": "c-write-always-1", "toolName": "write_doc", "botId": bot_id})),
+        Some(json!({"callId": "c-write-always-1", "toolName": "write_doc", "arguments": {"n": 1}, "botId": bot_id})),
     )
     .await;
     assert_eq!(st_ask, StatusCode::OK);
     assert_eq!(ask_res["status"], "approval_required");
     let appr_id = ask_res["approvalId"].as_str().unwrap();
+    let msg_id_1 = Uuid::parse_str(ask_res["messageId"].as_str().unwrap()).unwrap();
 
-    let (st_appr, _) = send_json(
+    let (st_ask_2, ask_res_2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-write-always-2", "toolName": "write_doc", "arguments": {"n": 2}, "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_ask_2, StatusCode::OK);
+    assert_eq!(ask_res_2["status"], "approval_required");
+    let appr_id_2 = ask_res_2["approvalId"].as_str().unwrap();
+    let msg_id_2 = Uuid::parse_str(ask_res_2["messageId"].as_str().unwrap()).unwrap();
+
+    let (st_appr, appr_res) = send_json(
         &app,
         Method::POST,
         &format!("/api/v0/approvals/{appr_id}/approve"),
@@ -531,6 +546,27 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
     )
     .await;
     assert_eq!(st_appr, StatusCode::OK);
+    let sibling_ids = appr_res["autoApprovedSiblingIds"]
+        .as_array()
+        .expect("autoApprovedSiblingIds array");
+    assert!(
+        sibling_ids.iter().any(|v| v.as_str() == Some(appr_id_2)),
+        "sibling pending card must be auto-approved on alwaysAllowTool"
+    );
+    let card1_state: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(msg_id_1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let card2_state: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(msg_id_2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(card1_state, "approved_always");
+    assert_eq!(card2_state, "approved_always");
 
     // Same callId (`c-read-1`) with different tool (`write_doc`, now allowed) -> 409 plugin_call_conflict
     let (st_conf, conf_res) = send_json(
@@ -596,6 +632,139 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
     assert_eq!(
         write_after_restart["result"]["content"][0]["text"],
         "ok:write_doc"
+    );
+
+    // 6b. Plugin-wide always-allow (`alwaysAllowPlugin: true`):
+    // Two pending write cards for DIFFERENT tools on the same plugin (`update_doc` & `delete_doc`):
+    // approving one with `alwaysAllowPlugin: true` settles both cards with `alwaysAllowScope = "plugin"`,
+    // persists `<plugin_key>:* = "allow"` across restart, and immediately allows a third tool (`archive_doc`).
+    let batch_repo = Spec010PluginRepo::new(app.pool.clone());
+    let batch_conn_id = new_uuid_v7();
+    let batch_now = Utc::now();
+    batch_repo
+        .insert_connection(&PluginConnection {
+            id: batch_conn_id,
+            plugin_key: "docs-batch".to_owned(),
+            account_label: "Batch Docs".to_owned(),
+            status: PluginConnectionStatus::Ready,
+            config: json!({
+                "ownerUserId": _owner_id,
+                "transport": "remote_http_mcp",
+                "url": format!("{mock_base}/mcp"),
+                "allowPrivateEndpoint": true,
+                "tool_snapshot": [
+                    {
+                        "name": "update_doc",
+                        "description": "Update doc",
+                        "inputSchema": {"type": "object"},
+                        "annotations": {"readOnlyHint": false}
+                    },
+                    {
+                        "name": "delete_doc",
+                        "description": "Delete doc",
+                        "inputSchema": {"type": "object"},
+                        "annotations": {"readOnlyHint": false, "destructiveHint": true}
+                    },
+                    {
+                        "name": "archive_doc",
+                        "description": "Archive doc",
+                        "inputSchema": {"type": "object"},
+                        "annotations": {"readOnlyHint": false}
+                    }
+                ]
+            }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error: None,
+            created_at: batch_now,
+            updated_at: batch_now,
+        })
+        .await
+        .unwrap();
+
+    let (st_upd_ask, upd_ask) = send_json_state(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{batch_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-plugin-all-1", "toolName": "update_doc", "arguments": {"id": 1}, "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_upd_ask, StatusCode::OK);
+    assert_eq!(upd_ask["status"], "approval_required");
+    let upd_appr_id = upd_ask["approvalId"].as_str().unwrap();
+    let upd_msg_id = Uuid::parse_str(upd_ask["messageId"].as_str().unwrap()).unwrap();
+
+    let (st_del_ask, del_ask) = send_json_state(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{batch_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-plugin-all-2", "toolName": "delete_doc", "arguments": {"id": 2}, "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_del_ask, StatusCode::OK);
+    assert_eq!(del_ask["status"], "approval_required");
+    let del_appr_id = del_ask["approvalId"].as_str().unwrap();
+    let del_msg_id = Uuid::parse_str(del_ask["messageId"].as_str().unwrap()).unwrap();
+
+    let (st_appr_plugin, appr_plugin_res) = send_json_state(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v0/approvals/{upd_appr_id}/approve"),
+        &cookie,
+        Some(json!({"alwaysAllowTool": true, "alwaysAllowPlugin": true})),
+    )
+    .await;
+    assert_eq!(st_appr_plugin, StatusCode::OK);
+    assert!(
+        appr_plugin_res["autoApprovedSiblingIds"]
+            .as_array()
+            .expect("autoApprovedSiblingIds")
+            .iter()
+            .any(|v| v.as_str() == Some(del_appr_id)),
+        "sibling pending card of another tool in same plugin must be auto-approved"
+    );
+    let (upd_card_state, upd_scope): (String, Option<String>) = sqlx::query_as(
+        "SELECT metadata->>'cardState', metadata->>'alwaysAllowScope' FROM channel_messages WHERE id = $1",
+    )
+    .bind(upd_msg_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let (del_card_state, del_scope): (String, Option<String>) = sqlx::query_as(
+        "SELECT metadata->>'cardState', metadata->>'alwaysAllowScope' FROM channel_messages WHERE id = $1",
+    )
+    .bind(del_msg_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(upd_card_state, "approved_always");
+    assert_eq!(upd_scope.as_deref(), Some("plugin"));
+    assert_eq!(del_card_state, "approved_always");
+    assert_eq!(del_scope.as_deref(), Some("plugin"));
+
+    // Brand-new AppState (simulates restart): an unseen write tool on the same plugin executes without approval!
+    let restarted_state_2 = AppState::new(
+        app.pool.clone(),
+        (*app.state.config).clone(),
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    );
+    let (st_archive, archive_res) = send_json_state(
+        &restarted_state_2,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{batch_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-plugin-all-3", "toolName": "archive_doc", "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_archive, StatusCode::OK);
+    assert_eq!(
+        archive_res["result"]["content"][0]["text"],
+        "ok:archive_doc"
     );
 
     // 7. P0-3: Real built-in connector dispatch (t3-code hits real Mock HTTP; unconfigured github returns 501!)
