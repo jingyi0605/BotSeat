@@ -106,15 +106,24 @@ class _RoutinesScreenState extends State<RoutinesScreen> {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
 
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     return ShellPage(
       title: s.tr('定时例行任务', 'Routines'),
       trailing: <Widget>[
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('routines-add-btn'),
-          icon: BotSeatIcons.plus,
-          semanticLabel: s.tr('新建例行任务', 'New routine'),
-          onPressed: () => Navigator.of(context).pushNamed(AppRoutes.routineEditor),
-        ),
+        if (embedded)
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('routines-add-btn'),
+            icon: BotSeatIcons.plus,
+            semanticLabel: s.tr('新建例行任务', 'New routine'),
+            onPressed: () => Navigator.of(context).pushNamed(AppRoutes.routineEditor),
+          )
+        else
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('routines-add-btn'),
+            icon: BotSeatIcons.plus,
+            semanticLabel: s.tr('新建例行任务', 'New routine'),
+            onPressed: () => Navigator.of(context).pushNamed(AppRoutes.routineEditor),
+          ),
       ],
       children: <Widget>[
         if (_statusNote != null)

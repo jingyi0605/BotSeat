@@ -306,6 +306,19 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       bottomBar: widget.bottomBar,
       bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
       leading: const GlassBackButton(),
+      embeddedTrailing: <Widget>[
+        PaneHeaderIconButton(
+          key: const ValueKey<String>('goals-search-button'),
+          icon: _searching ? BotSeatIcons.close : BotSeatIcons.search,
+          semanticLabel: s.search,
+          active: _searching,
+          onPressed: () => setState(() {
+            _searching = !_searching;
+            _query = '';
+            if (_searching) _segment = GoalsSegment.all;
+          }),
+        ),
+      ],
       trailing: <Widget>[
         GlassIconCapsuleButton(
           key: const ValueKey<String>('goals-search-button'),

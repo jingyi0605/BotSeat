@@ -251,23 +251,40 @@ class _PluginsScreenState extends State<PluginsScreen> {
         _tab == PluginsTab.catalog ? filtered.where((p) => p.isThirdParty).toList() : const <PluginItem>[];
     final onlineItems = _buildOnlineList(controller);
 
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     return ShellPage(
       key: const ValueKey<String>('plugins-screen'),
       title: s.plugins,
       background: ShellBackground.plain,
       trailing: <Widget>[
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('plugins-installed-shortcut'),
-          icon: BotSeatIcons.folder,
-          semanticLabel: s.tr('已安装', 'Installed'),
-          onPressed: () => _onTabChanged(controller, PluginsTab.installed),
-        ),
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('plugins-source-settings'),
-          icon: BotSeatIcons.gear,
-          semanticLabel: s.tr('插件源设置', 'Plugin source settings'),
-          onPressed: () => _showPluginSourceSettings(context, controller),
-        ),
+        if (embedded) ...<Widget>[
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('plugins-installed-shortcut'),
+            icon: BotSeatIcons.folder,
+            semanticLabel: s.tr('已安装', 'Installed'),
+            active: _tab == PluginsTab.installed,
+            onPressed: () => _onTabChanged(controller, PluginsTab.installed),
+          ),
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('plugins-source-settings'),
+            icon: BotSeatIcons.gear,
+            semanticLabel: s.tr('插件源设置', 'Plugin source settings'),
+            onPressed: () => _showPluginSourceSettings(context, controller),
+          ),
+        ] else ...<Widget>[
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('plugins-installed-shortcut'),
+            icon: BotSeatIcons.folder,
+            semanticLabel: s.tr('已安装', 'Installed'),
+            onPressed: () => _onTabChanged(controller, PluginsTab.installed),
+          ),
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('plugins-source-settings'),
+            icon: BotSeatIcons.gear,
+            semanticLabel: s.tr('插件源设置', 'Plugin source settings'),
+            onPressed: () => _showPluginSourceSettings(context, controller),
+          ),
+        ],
       ],
       bottomBar: FloatingBottomCapsuleBar(
         height: 46,

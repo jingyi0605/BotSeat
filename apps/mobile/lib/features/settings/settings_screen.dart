@@ -33,7 +33,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
-  void _push(String route) => Navigator.of(context).pushNamed(route);
+  void _push(String route) {
+    final host = EmbeddedPaneHost.maybeOf(context);
+    if (host?.onNavigate != null && host!.onNavigate!(route, null)) return;
+    Navigator.of(context).pushNamed(route);
+  }
 
   Future<void> _renameSpace(AppController controller, LiveBackendService live) async {
     final scope = controller.activeSpace?.id;
@@ -319,22 +323,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
     ];
 
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     return ShellPage(
       key: const ValueKey<String>('settings-screen'),
       background: ShellBackground.grouped,
+      title: embedded ? s.settings : null,
       trailing: <Widget>[
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('settings-search'),
-          icon: _searching ? BotSeatIcons.close : BotSeatIcons.search,
-          semanticLabel: s.search,
-          onPressed: () => setState(() {
-            _searching = !_searching;
-            if (!_searching) _query.clear();
-          }),
-        ),
+        if (embedded)
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('settings-search'),
+            icon: _searching ? BotSeatIcons.close : BotSeatIcons.search,
+            semanticLabel: s.search,
+            active: _searching,
+            onPressed: () => setState(() {
+              _searching = !_searching;
+              if (!_searching) _query.clear();
+            }),
+          )
+        else
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('settings-search'),
+            icon: _searching ? BotSeatIcons.close : BotSeatIcons.search,
+            semanticLabel: s.search,
+            onPressed: () => setState(() {
+              _searching = !_searching;
+              if (!_searching) _query.clear();
+            }),
+          ),
       ],
       children: <Widget>[
-        ShellLargeTitle(s.settings),
+        if (!embedded) ShellLargeTitle(s.settings),
         if (_searching)
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
@@ -512,7 +530,11 @@ class AccountSpaceCard extends StatelessWidget {
       child: GestureDetector(
         key: const ValueKey<String>('settings-account-card-tap'),
         behavior: HitTestBehavior.opaque,
-        onTap: () => Navigator.of(context).pushNamed(AppRoutes.account),
+        onTap: () {
+          final host = EmbeddedPaneHost.maybeOf(context);
+          if (host?.onNavigate != null && host!.onNavigate!(AppRoutes.account, null)) return;
+          Navigator.of(context).pushNamed(AppRoutes.account);
+        },
         child: Row(
           children: <Widget>[
             UserAvatarCircle(

@@ -1,4 +1,5 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -76,43 +77,54 @@ class _NotesTabState extends State<NotesTab> with NoticeState<NotesTab> {
       return s.text(e.title).toLowerCase().contains(q) || noteBody(e, s).toLowerCase().contains(q);
     }).toList());
 
-    final isWide = MediaQuery.sizeOf(context).width >= _kWideBreakpoint;
-    final selected = notes.where((n) => n.id == _selectedId).firstOrNull ?? notes.firstOrNull;
-    final latest = _sorted(allNotes).where((n) => n.updatedAt != null).firstOrNull?.updatedAt;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= _kWideBreakpoint;
+        final selected = notes.where((n) => n.id == _selectedId).firstOrNull ?? notes.firstOrNull;
+        final latest = _sorted(allNotes).where((n) => n.updatedAt != null).firstOrNull?.updatedAt;
 
-    final header = _NotesHeader(total: allNotes.length, latest: latest);
-    final newNoteButton = GlassIconCapsuleButton(
-      key: const ValueKey<String>('outcomes-intake-button'),
-      icon: BotSeatIcons.plus,
-      semanticLabel: s.tr('新建笔记', 'New Note'),
-      haptic: HapticEffect.mediumImpact,
-      onPressed: widget.onAdd,
-    );
+        final header = _NotesHeader(total: allNotes.length, latest: latest);
+        final newNoteButton = GlassIconCapsuleButton(
+          key: const ValueKey<String>('outcomes-intake-button'),
+          icon: BotSeatIcons.plus,
+          semanticLabel: s.tr('新建笔记', 'New Note'),
+          haptic: HapticEffect.mediumImpact,
+          onPressed: widget.onAdd,
+        );
 
-    if (isWide) {
-      final list = _NotesListColumn(
-        notes: notes,
-        query: q,
-        selectedId: selected?.id,
-        compact: true,
-        onQueryChanged: (v) => setState(() => _query = v),
-        onSelect: (entry) => setState(() => _selectedId = entry.id),
-        onAdd: widget.onAdd,
-      );
-      return FeatureScaffold(
-        wrapBudget: false,
-        bottomBar: widget.bottomBar,
-        leading: const GlassBackButton(),
-        trailing: <Widget>[
-          GlassIconCapsuleButton(
-            key: const ValueKey<String>('notes-list-toggle-btn'),
-            icon: BotSeatIcons.sidebar,
-            color: _listCollapsed ? null : BotSeatTheme.of(context).accent.color,
-            semanticLabel: _listCollapsed ? s.tr('展开笔记列表', 'Show notes list') : s.tr('收起笔记列表', 'Hide notes list'),
-            onPressed: () => setState(() => _listCollapsed = !_listCollapsed),
-          ),
-          newNoteButton,
-        ],
+        if (isWide) {
+          final list = _NotesListColumn(
+            notes: notes,
+            query: q,
+            selectedId: selected?.id,
+            compact: true,
+            onQueryChanged: (v) => setState(() => _query = v),
+            onSelect: (entry) => setState(() => _selectedId = entry.id),
+            onAdd: widget.onAdd,
+          );
+          return FeatureScaffold(
+            wrapBudget: false,
+            bottomBar: widget.bottomBar,
+            leading: const GlassBackButton(),
+            embeddedTrailing: <Widget>[
+              PaneHeaderIconButton(
+                key: const ValueKey<String>('notes-list-toggle-btn'),
+                icon: BotSeatIcons.sidebar,
+                active: !_listCollapsed,
+                semanticLabel: _listCollapsed ? s.tr('展开笔记列表', 'Show notes list') : s.tr('收起笔记列表', 'Hide notes list'),
+                onPressed: () => setState(() => _listCollapsed = !_listCollapsed),
+              ),
+            ],
+            trailing: <Widget>[
+              GlassIconCapsuleButton(
+                key: const ValueKey<String>('notes-list-toggle-btn'),
+                icon: BotSeatIcons.sidebar,
+                color: _listCollapsed ? null : BotSeatTheme.of(context).accent.color,
+                semanticLabel: _listCollapsed ? s.tr('展开笔记列表', 'Show notes list') : s.tr('收起笔记列表', 'Hide notes list'),
+                onPressed: () => setState(() => _listCollapsed = !_listCollapsed),
+              ),
+              newNoteButton,
+            ],
         children: <Widget>[
           noticeSlot(),
           header,
@@ -179,27 +191,29 @@ class _NotesTabState extends State<NotesTab> with NoticeState<NotesTab> {
       );
     }
 
-    return FeatureScaffold(
-      wrapBudget: false,
-      bottomBar: widget.bottomBar,
-      leading: const GlassBackButton(),
-      trailing: <Widget>[newNoteButton],
-      children: <Widget>[
-        noticeSlot(),
-        header,
-        _NotesListColumn(
-          notes: notes,
-          query: q,
-          selectedId: null,
-          compact: false,
-          onQueryChanged: (v) => setState(() => _query = v),
-          onSelect: (entry) {
-            setState(() => _selectedId = entry.id);
-            _openEditor(entry);
-          },
-          onAdd: widget.onAdd,
-        ),
-      ],
+        return FeatureScaffold(
+          wrapBudget: false,
+          bottomBar: widget.bottomBar,
+          leading: const GlassBackButton(),
+          trailing: <Widget>[newNoteButton],
+          children: <Widget>[
+            noticeSlot(),
+            header,
+            _NotesListColumn(
+              notes: notes,
+              query: q,
+              selectedId: null,
+              compact: false,
+              onQueryChanged: (v) => setState(() => _query = v),
+              onSelect: (entry) {
+                setState(() => _selectedId = entry.id);
+                _openEditor(entry);
+              },
+              onAdd: widget.onAdd,
+            ),
+          ],
+        );
+      },
     );
   }
 }
