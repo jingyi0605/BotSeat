@@ -2982,6 +2982,54 @@ export type VoiceServerMessage = VoiceServerFrameBase &
       }
   );
 
+export interface ComputerDockerConfig {
+  dockerHost?: string | null;
+  containerName?: string | null;
+  composeFile?: string | null;
+  composeService?: string | null;
+}
+
+export interface ComputerDockerRuntimeView {
+  configured: boolean;
+  available: boolean;
+  applied: boolean;
+  composeUpdated: boolean;
+  dockerHost?: string | null;
+  containerId?: string | null;
+  containerName?: string | null;
+  composeFile?: string | null;
+  composeService?: string | null;
+  memoryBytes?: number | null;
+  memorySwapBytes?: number | null;
+  cpuCores?: number | null;
+  error?: string | null;
+}
+
+export interface ComputerResourceLimitsRuntimeView {
+  online: boolean;
+  containerId?: string | null;
+  hostCpuCores?: number | null;
+  hostMemoryBytes?: number | null;
+  containerCpuLimitCores?: number | null;
+  containerMemoryLimitBytes?: number | null;
+  effectiveCpuLimitCores?: number | null;
+  effectiveMemoryLimitBytes?: number | null;
+  cgroupWritable?: boolean;
+  applyState?: "applied" | "clamped_by_container" | "advisory" | "pending" | "unsupported" | "error";
+  applyMessage?: string | null;
+}
+
+export interface ComputerResourceLimitsView {
+  computerId: string;
+  cpuLimitCores: number | null;
+  memoryLimitBytes: number | null;
+  updatedAt?: string | null;
+  editable?: boolean;
+  dockerConfig?: ComputerDockerConfig | null;
+  docker?: ComputerDockerRuntimeView | null;
+  runtime?: ComputerResourceLimitsRuntimeView | null;
+}
+
 export interface ExecutionEnvironmentView {
   id: string;
   name: string;
@@ -2993,6 +3041,11 @@ export interface ExecutionEnvironmentView {
   boundBotCount: number;
   notes?: string | null;
   viewerPortBase?: number | null;
+  resourceLimits?: {
+    cpuLimitCores?: number | null;
+    memoryLimitBytes?: number | null;
+    updatedAt?: string | null;
+  } | null;
   capabilities?: Record<string, unknown>;
 }
 
@@ -3005,6 +3058,7 @@ export interface CloudComputerTelemetryItem {
   } | null;
   resources?: {
     cpuPercent: number | null;
+    cpuLimitCores?: number | null;
     memoryPercent: number | null;
     memoryUsedBytes?: number | null;
     memoryTotalBytes?: number | null;

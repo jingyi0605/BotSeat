@@ -203,4 +203,123 @@ describe("CloudComputersSection removal flow", () => {
     });
     expect(await screen.findByText("已移除云电脑。")).toBeInTheDocument();
   });
+
+  it("loads and saves cloud computer CPU and memory limits inside Advanced settings", async () => {
+    const getExecutionEnvironmentResources = vi.fn().mockResolvedValue({
+      computerId: "comp-default",
+      cpuLimitCores: 2,
+      memoryLimitBytes: 4 * 1024 * 1024 * 1024,
+      editable: true,
+      runtime: {
+        online: true,
+        hostCpuCores: 16,
+        containerCpuLimitCores: null,
+        containerMemoryLimitBytes: 8 * 1024 * 1024 * 1024,
+        effectiveCpuLimitCores: 2,
+        effectiveMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+        cgroupWritable: true,
+        applyState: "applied",
+        applyMessage: null,
+      },
+    });
+    const saveExecutionEnvironmentResources = vi.fn().mockResolvedValue({
+      computerId: "comp-default",
+      cpuLimitCores: 4,
+      memoryLimitBytes: 6 * 1024 * 1024 * 1024,
+      editable: true,
+      dockerConfig: {
+        dockerHost: "ssh://user@docker-host.example",
+        containerName: "botseat-computer-1",
+        composeFile: null,
+      },
+      docker: {
+        configured: true,
+        available: true,
+        applied: true,
+        composeUpdated: true,
+        dockerHost: "ssh://user@docker-host.example",
+        containerName: "botseat-computer-1",
+        composeFile: "/srv/botseat/docker-compose.yml",
+        memoryBytes: 6 * 1024 * 1024 * 1024,
+        cpuCores: 4,
+        error: null,
+      },
+      runtime: {
+        online: true,
+        hostCpuCores: 16,
+        containerCpuLimitCores: 4,
+        containerMemoryLimitBytes: 6 * 1024 * 1024 * 1024,
+        effectiveCpuLimitCores: 4,
+        effectiveMemoryLimitBytes: 6 * 1024 * 1024 * 1024,
+        cgroupWritable: false,
+        applyState: "advisory",
+        applyMessage: null,
+      },
+    });
+
+    const api = {
+      listExecutionEnvironments: vi.fn().mockResolvedValue({ computers: [makeComputer()] }),
+      getExecutionEnvironmentsTelemetry: vi.fn().mockResolvedValue({ items: [] }),
+      getBrowserNetworkSettings: vi.fn().mockResolvedValue({
+        mode: "server",
+        machineId: null,
+        sourceOrder: [],
+        revision: 1,
+        devices: [],
+        runtime: { state: "using_server", activeLabel: null },
+      }),
+      getComputerDisplay: vi.fn().mockResolvedValue({ width: 1280, height: 800 }),
+      getExecutionEnvironmentResources,
+      saveExecutionEnvironmentResources,
+    } as unknown as WorkspaceApi;
+
+    render(
+      <CloudComputersSection
+        api={api}
+        locale="zh-CN"
+        isEnterprise={false}
+        isHostedWeb={true}
+        settings={null}
+      />,
+    );
+
+    await screen.findByText("BotSeat Computer");
+    fireEvent.click(screen.getByRole("button", { name: "高级设置" }));
+
+    const cpuInput = (await screen.findByLabelText("CPU 上限（核）")) as HTMLInputElement;
+    const memInput = screen.getByLabelText("内存上限（GiB）") as HTMLInputElement;
+
+    await waitFor(() => {
+      expect(cpuInput.value).toBe("2");
+      expect(memInput.value).toBe("4");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Docker 容器配置/ }));
+    fireEvent.change(screen.getByLabelText("Docker 主机地址"), {
+      target: { value: "ssh://user@docker-host.example" },
+    });
+    fireEvent.change(screen.getByLabelText("容器名称或 ID（可选）"), {
+      target: { value: "botseat-computer-1" },
+    });
+
+    fireEvent.change(cpuInput, { target: { value: "4" } });
+    fireEvent.change(memInput, { target: { value: "6" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+
+    await waitFor(() => {
+      expect(saveExecutionEnvironmentResources).toHaveBeenCalledWith("comp-default", {
+        cpuLimitCores: 4,
+        memoryLimitBytes: 6 * 1024 * 1024 * 1024,
+        dockerConfig: {
+          dockerHost: "ssh://user@docker-host.example",
+          containerName: "botseat-computer-1",
+          composeFile: null,
+          composeService: null,
+        },
+      });
+    });
+    expect(
+      await screen.findByText(/已实时更新 Docker 容器配额（botseat-computer-1）并同步写入 Compose 配置/),
+    ).toBeInTheDocument();
+  });
 });

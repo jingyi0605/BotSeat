@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useContext, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   MoreHorizontal,
@@ -20,7 +20,7 @@ import {
   Select,
   Switch,
 } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
 import {
   hostBridge,
@@ -31,6 +31,7 @@ import { detectShortcutPlatform } from "../../lib/shortcuts";
 import type { Locale } from "../../lib/theme";
 import type {
   CloudComputerTelemetryItem,
+  ComputerResourceLimitsView,
   ExecutionEnvironmentTestResult,
   ExecutionEnvironmentView,
   MachineMessagesSettingsView,
@@ -661,6 +662,467 @@ function BoxDisplayResolutionForm({
   );
 }
 
+const GIB_BYTES = 1024 * 1024 * 1024;
+
+function formatGiB(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "—";
+  const gib = bytes / GIB_BYTES;
+  return `${Number.isInteger(gib) ? gib : gib.toFixed(1)} GiB`;
+}
+
+function bytesToGiBInput(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  const gib = Math.round((bytes / GIB_BYTES) * 10) / 10;
+  return String(gib);
+}
+
+function ComputerResourceLimitsForm({
+  api,
+  locale,
+  computerId,
+  telemetry,
+  enterprise,
+  onSaved,
+}: {
+  api: WorkspaceApi | null;
+  locale: Locale;
+  computerId: string;
+  telemetry: CloudComputerTelemetryItem | null;
+  enterprise: boolean;
+  onSaved?: () => void;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
+    translateVars(locale, key, vars);
+
+  const [cpuDraft, setCpuDraft] = useState("");
+  const [memGiBDraft, setMemGiBDraft] = useState("");
+  const [dockerHostDraft, setDockerHostDraft] = useState("");
+  const [containerNameDraft, setContainerNameDraft] = useState("");
+  const [composeFileDraft, setComposeFileDraft] = useState("");
+  const [dockerOpen, setDockerOpen] = useState(false);
+  const [snapshot, setSnapshot] = useState<ComputerResourceLimitsView | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<{
+    tone: "success" | "warning" | "muted";
+    text: string;
+  } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const activeComputerIdRef = useRef(computerId);
+  const mountedRef = useRef(true);
+  activeComputerIdRef.current = computerId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setSnapshot(null);
+    setCpuDraft("");
+    setMemGiBDraft("");
+    setDockerHostDraft("");
+    setContainerNameDraft("");
+    setComposeFileDraft("");
+    setDockerOpen(false);
+    setError(null);
+    setSavedNotice(null);
+    if (!api?.getExecutionEnvironmentResources) return;
+    let mounted = true;
+    setLoading(true);
+    void api
+      .getExecutionEnvironmentResources(computerId)
+      .then((res) => {
+        if (!mounted) return;
+        setSnapshot(res);
+        setCpuDraft(res.cpuLimitCores != null ? String(res.cpuLimitCores) : "");
+        setMemGiBDraft(bytesToGiBInput(res.memoryLimitBytes));
+        setDockerHostDraft(res.dockerConfig?.dockerHost ?? "");
+        setContainerNameDraft(res.dockerConfig?.containerName ?? "");
+        setComposeFileDraft(res.dockerConfig?.composeFile ?? "");
+        if (res.dockerConfig?.dockerHost || res.docker?.error) {
+          setDockerOpen(true);
+        }
+      })
+      .catch((err) => {
+        if (mounted) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [api, computerId]);
+
+  const readOnly = enterprise || snapshot?.editable === false;
+  const runtime = snapshot?.runtime;
+  const docker = snapshot?.docker;
+  const containerMemBytes =
+    docker?.memoryBytes ??
+    runtime?.containerMemoryLimitBytes ??
+    runtime?.hostMemoryBytes ??
+    telemetry?.resources?.memoryTotalBytes ??
+    runtime?.effectiveMemoryLimitBytes ??
+    null;
+  const effectiveContainerCpu = runtime?.online
+    ? (runtime.containerCpuLimitCores ?? docker?.cpuCores ?? null)
+    : (docker?.cpuCores ?? runtime?.containerCpuLimitCores ?? null);
+  const containerCpuLabel =
+    effectiveContainerCpu != null
+      ? `${effectiveContainerCpu} ${locale === "zh-CN" ? "核" : "cores"}`
+      : runtime?.hostCpuCores != null
+        ? `${t("settingsCloudResourcesPresetUnlimited")} (${tv("settingsCloudResourcesHostCores", { cores: runtime.hostCpuCores })})`
+        : t("settingsCloudResourcesPresetUnlimited");
+
+  const applyPreset = (cpu: string, memGiB: string) => {
+    if (readOnly) return;
+    setCpuDraft(cpu);
+    setMemGiBDraft(memGiB);
+    setSavedNotice(null);
+    setError(null);
+  };
+
+  const onSave = (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!api?.saveExecutionEnvironmentResources || busy || readOnly) return;
+    setError(null);
+    setSavedNotice(null);
+
+    const cpuRaw = cpuDraft.trim();
+    let cpuLimitCores: number | null = null;
+    if (cpuRaw !== "") {
+      const parsedCpu = Number(cpuRaw);
+      if (!Number.isFinite(parsedCpu) || parsedCpu < 0.5 || parsedCpu > 256) {
+        setError(t("settingsCloudResourcesInvalidCpu"));
+        return;
+      }
+      cpuLimitCores = Math.round(parsedCpu * 100) / 100;
+    }
+
+    const memRaw = memGiBDraft.trim();
+    let memoryLimitBytes: number | null = null;
+    if (memRaw !== "") {
+      const parsedMem = Number(memRaw);
+      if (!Number.isFinite(parsedMem) || parsedMem < 0.5 || parsedMem > 512) {
+        setError(t("settingsCloudResourcesInvalidMem"));
+        return;
+      }
+      memoryLimitBytes = Math.round(parsedMem * GIB_BYTES);
+    }
+
+    const dockerConfig = {
+      dockerHost: dockerHostDraft.trim() || null,
+      containerName: containerNameDraft.trim() || null,
+      composeFile: composeFileDraft.trim() || null,
+      composeService: snapshot?.dockerConfig?.composeService ?? null,
+    };
+
+    const targetComputerId = computerId;
+    setBusy(true);
+    void api
+      .saveExecutionEnvironmentResources(targetComputerId, {
+        cpuLimitCores,
+        memoryLimitBytes,
+        dockerConfig,
+      })
+      .then((updated) => {
+        if (!mountedRef.current || activeComputerIdRef.current !== targetComputerId) return;
+        setSnapshot(updated);
+        setCpuDraft(updated.cpuLimitCores != null ? String(updated.cpuLimitCores) : "");
+        setMemGiBDraft(bytesToGiBInput(updated.memoryLimitBytes));
+        setDockerHostDraft(updated.dockerConfig?.dockerHost ?? "");
+        setContainerNameDraft(updated.dockerConfig?.containerName ?? "");
+        setComposeFileDraft(updated.dockerConfig?.composeFile ?? "");
+
+        const d = updated.docker;
+        if (d?.applied) {
+          const cname = d.containerName || d.containerId || "container";
+          if (d.error) {
+            setSavedNotice({
+              tone: "warning",
+              text: tv("settingsCloudResourcesSavedDockerPartialCompose", {
+                container: cname,
+                error: d.error,
+              }),
+            });
+          } else if (d.composeUpdated) {
+            setSavedNotice({
+              tone: "success",
+              text: tv("settingsCloudResourcesSavedDockerAndCompose", { container: cname }),
+            });
+          } else {
+            setSavedNotice({
+              tone: "success",
+              text: tv("settingsCloudResourcesSavedDockerLiveOnly", { container: cname }),
+            });
+          }
+          onSaved?.();
+          return;
+        }
+        if (d?.configured && d.error) {
+          setDockerOpen(true);
+          setError(d.error);
+          onSaved?.();
+          return;
+        }
+
+        const st = updated.runtime?.applyState;
+        const ceilingMemStr = formatGiB(
+          updated.runtime?.containerMemoryLimitBytes ??
+            updated.runtime?.hostMemoryBytes ??
+            containerMemBytes,
+        );
+        const ceilingCpuVal =
+          updated.runtime?.containerCpuLimitCores ?? updated.runtime?.hostCpuCores ?? null;
+        const ceilingCpuStr =
+          ceilingCpuVal != null
+            ? `${ceilingCpuVal} ${locale === "zh-CN" ? "核" : "cores"}`
+            : t("settingsCloudResourcesPresetUnlimited");
+        if (st === "applied") {
+          setSavedNotice({ tone: "success", text: t("settingsCloudResourcesSavedApplied") });
+        } else if (st === "clamped_by_container") {
+          setSavedNotice({
+            tone: "warning",
+            text: tv("settingsCloudResourcesSavedClamped", {
+              mem: ceilingMemStr,
+              cpu: ceilingCpuStr,
+            }),
+          });
+        } else if (st === "advisory") {
+          setSavedNotice({ tone: "muted", text: t("settingsCloudResourcesSavedAdvisory") });
+        } else if (st === "unsupported") {
+          setSavedNotice({ tone: "muted", text: t("settingsCloudResourcesSavedUnsupported") });
+        } else if (st === "error") {
+          setError(updated.runtime?.applyMessage || t("settingsCloudResourcesSavedPending"));
+        } else {
+          setSavedNotice({ tone: "muted", text: t("settingsCloudResourcesSavedPending") });
+        }
+        onSaved?.();
+      })
+      .catch((err) => {
+        if (!mountedRef.current || activeComputerIdRef.current !== targetComputerId) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (mountedRef.current && activeComputerIdRef.current === targetComputerId) {
+          setBusy(false);
+        }
+      });
+  };
+
+  const autoContainerHint =
+    docker?.containerName || runtime?.containerId || "botseat-computer-1";
+  const autoComposeHint = docker?.composeFile || t("settingsCloudResourcesDockerComposePlaceholder");
+
+  const presets = [
+    { label: locale === "zh-CN" ? "2 核 / 4 GiB" : "2 CPU / 4 GiB", cpu: "2", mem: "4" },
+    { label: locale === "zh-CN" ? "4 核 / 8 GiB" : "4 CPU / 8 GiB", cpu: "4", mem: "8" },
+    { label: locale === "zh-CN" ? "8 核 / 16 GiB" : "8 CPU / 16 GiB", cpu: "8", mem: "16" },
+    { label: t("settingsCloudResourcesPresetDefault"), cpu: "", mem: "" },
+  ];
+  const memPlaceholder =
+    containerMemBytes != null
+      ? tv("settingsCloudResourcesMemPlaceholderCurrent", { mem: formatGiB(containerMemBytes) })
+      : t("settingsCloudResourcesMemPlaceholder");
+
+  return (
+    <section aria-label={t("settingsCloudResourcesSection")} className="mt-6">
+      <SectionLabel>{t("settingsCloudResourcesSection")}</SectionLabel>
+      <SettingsGroup>
+        <form className="py-3 space-y-3" noValidate onSubmit={onSave}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+            <span>
+              {tv("settingsCloudResourcesCeilingSummary", {
+                mem: formatGiB(containerMemBytes),
+                cpu: containerCpuLabel,
+              })}
+            </span>
+            {!readOnly ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {presets.map((p) => {
+                  const active = cpuDraft.trim() === p.cpu && memGiBDraft.trim() === p.mem;
+                  return (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => applyPreset(p.cpu, p.mem)}
+                      className={`rounded-[6px] border px-2 py-0.5 text-[11px] transition-colors ${
+                        active
+                          ? "border-[var(--accent)] bg-[var(--accent)]/12 text-[var(--text-primary)]"
+                          : "border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              <span>{t("settingsCloudResourcesCpuLabel")}</span>
+              <input
+                aria-label={t("settingsCloudResourcesCpuLabel")}
+                className="bs-settings-input w-full tabular-nums"
+                type="number"
+                step="any"
+                min={0.5}
+                max={256}
+                disabled={readOnly || loading}
+                placeholder={t("settingsCloudResourcesCpuPlaceholder")}
+                value={cpuDraft}
+                onChange={(ev) => {
+                  setSavedNotice(null);
+                  setError(null);
+                  setCpuDraft(ev.target.value);
+                }}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              <span>{t("settingsCloudResourcesMemLabel")}</span>
+              <input
+                aria-label={t("settingsCloudResourcesMemLabel")}
+                className="bs-settings-input w-full tabular-nums"
+                type="number"
+                step="any"
+                min={0.5}
+                max={512}
+                disabled={readOnly || loading}
+                placeholder={memPlaceholder}
+                value={memGiBDraft}
+                onChange={(ev) => {
+                  setSavedNotice(null);
+                  setError(null);
+                  setMemGiBDraft(ev.target.value);
+                }}
+              />
+            </label>
+            {!readOnly ? (
+              <Button variant="secondary" size="xs" type="submit" loading={busy} disabled={loading}>
+                {t("settingsCloudResourcesSaveBtn")}
+              </Button>
+            ) : null}
+          </div>
+
+          {!readOnly ? (
+            <div className="border-t border-[var(--border-hairline)] pt-2.5">
+              <button
+                type="button"
+                onClick={() => setDockerOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 text-left text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ChevronDown
+                    className={`size-3.5 transition-transform ${dockerOpen ? "rotate-180" : ""}`}
+                    strokeWidth={1.75}
+                  />
+                  <span>{t("settingsCloudResourcesDockerToggle")}</span>
+                </span>
+                {docker?.available && (docker.containerName || docker.containerId) ? (
+                  <span className="text-[11px] font-medium text-[var(--status-success-fg)]">
+                    {tv("settingsCloudResourcesDockerConnected", {
+                      container: docker.containerName || docker.containerId || "",
+                    })}
+                  </span>
+                ) : null}
+              </button>
+
+              {dockerOpen ? (
+                <div className="mt-2.5 space-y-2.5">
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    <span>{t("settingsCloudResourcesDockerHostLabel")}</span>
+                    <input
+                      aria-label={t("settingsCloudResourcesDockerHostLabel")}
+                      className="bs-settings-input w-full font-mono text-[12px]"
+                      type="text"
+                      disabled={loading || busy}
+                      placeholder={t("settingsCloudResourcesDockerHostPlaceholder")}
+                      value={dockerHostDraft}
+                      onChange={(ev) => {
+                        setSavedNotice(null);
+                        setError(null);
+                        setDockerHostDraft(ev.target.value);
+                      }}
+                    />
+                    <span className="text-[11px] text-[var(--text-tertiary)]">
+                      {t("settingsCloudResourcesDockerHostHint")}
+                    </span>
+                  </label>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                      <span>{t("settingsCloudResourcesDockerContainerLabel")}</span>
+                      <input
+                        aria-label={t("settingsCloudResourcesDockerContainerLabel")}
+                        className="bs-settings-input w-full font-mono text-[12px]"
+                        type="text"
+                        disabled={loading || busy}
+                        placeholder={tv("settingsCloudResourcesDockerContainerPlaceholder", {
+                          example: autoContainerHint,
+                        })}
+                        value={containerNameDraft}
+                        onChange={(ev) => {
+                          setSavedNotice(null);
+                          setError(null);
+                          setContainerNameDraft(ev.target.value);
+                        }}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                      <span>{t("settingsCloudResourcesDockerComposeLabel")}</span>
+                      <input
+                        aria-label={t("settingsCloudResourcesDockerComposeLabel")}
+                        className="bs-settings-input w-full font-mono text-[12px]"
+                        type="text"
+                        disabled={loading || busy}
+                        placeholder={autoComposeHint}
+                        value={composeFileDraft}
+                        onChange={(ev) => {
+                          setSavedNotice(null);
+                          setError(null);
+                          setComposeFileDraft(ev.target.value);
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {error ? (
+            <p role="alert" className="text-[12px] text-[var(--status-danger-fg)]">
+              {error}
+            </p>
+          ) : null}
+          {savedNotice ? (
+            <p
+              className={`text-[12px] leading-4 ${
+                savedNotice.tone === "success"
+                  ? "text-[var(--status-success-fg)]"
+                  : savedNotice.tone === "warning"
+                    ? "text-[var(--status-warning-fg)]"
+                    : "text-[var(--text-secondary)]"
+              }`}
+            >
+              {savedNotice.text}
+            </p>
+          ) : readOnly ? (
+            <p className="text-[12px] leading-4 text-[var(--text-secondary)]">
+              {t("settingsCloudResourcesEnterpriseHint")}
+            </p>
+          ) : null}
+        </form>
+      </SettingsGroup>
+    </section>
+  );
+}
+
 function EnvironmentAdvancedModal({
   api,
   locale,
@@ -668,6 +1130,7 @@ function EnvironmentAdvancedModal({
   telemetry,
   enterprise,
   isHostedWeb,
+  onRefreshTelemetry,
   onClose,
 }: {
   api: WorkspaceApi | null;
@@ -676,6 +1139,7 @@ function EnvironmentAdvancedModal({
   telemetry: CloudComputerTelemetryItem | null;
   enterprise: boolean;
   isHostedWeb: boolean;
+  onRefreshTelemetry?: () => void;
   onClose: () => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -738,6 +1202,16 @@ function EnvironmentAdvancedModal({
               />
             </SettingsGroup>
           </section>
+
+          <ComputerResourceLimitsForm
+            key={computer.id}
+            api={api}
+            locale={locale}
+            computerId={computer.id}
+            telemetry={telemetry}
+            enterprise={enterprise}
+            onSaved={onRefreshTelemetry}
+          />
 
           <BoxDisplayResolutionForm api={api} locale={locale} computerId={computer.id} />
         </div>
@@ -1954,6 +2428,7 @@ export function CloudComputersSection({
         telemetry={inspectedEnv ? (telemetryById[inspectedEnv.id] ?? null) : null}
         enterprise={isEnterprise}
         isHostedWeb={isHostedWeb}
+        onRefreshTelemetry={() => void fetchEnvironments()}
         onClose={() => setInspectedEnvId(null)}
       />
     </div>

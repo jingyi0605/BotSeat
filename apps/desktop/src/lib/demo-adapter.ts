@@ -56,9 +56,11 @@ import type {
   ComposioAppSummary,
   ComposioInitiateResult,
   ComputerDisplayConfigView,
+  ComputerDockerConfig,
   ComputerNetworkPolicyMode,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
+  ComputerResourceLimitsView,
   ConnectedInferenceProvider,
   ConnectComposioInput,
   ConnectInferenceProviderInput,
@@ -5215,6 +5217,83 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       },
     };
     return structuredClone(this.demoNetworkPolicy);
+  }
+
+  private demoComputerResources = new Map<
+    string,
+    {
+      cpuLimitCores: number | null;
+      memoryLimitBytes: number | null;
+      dockerConfig: ComputerDockerConfig | null;
+      updatedAt: string | null;
+    }
+  >();
+
+  async getExecutionEnvironmentResources(computerId: string): Promise<ComputerResourceLimitsView> {
+    const saved = this.demoComputerResources.get(computerId) ?? {
+      cpuLimitCores: null,
+      memoryLimitBytes: null,
+      dockerConfig: null,
+      updatedAt: null,
+    };
+    const containerMem = saved.memoryLimitBytes ?? 8 * 1024 * 1024 * 1024;
+    return {
+      computerId,
+      cpuLimitCores: saved.cpuLimitCores,
+      memoryLimitBytes: saved.memoryLimitBytes,
+      updatedAt: saved.updatedAt,
+      editable: true,
+      dockerConfig: saved.dockerConfig,
+      docker: {
+        configured: Boolean(saved.dockerConfig?.dockerHost || saved.dockerConfig?.containerName),
+        available: Boolean(saved.dockerConfig?.dockerHost || saved.dockerConfig?.containerName),
+        applied: Boolean(saved.dockerConfig?.dockerHost || saved.dockerConfig?.containerName),
+        composeUpdated: Boolean(saved.dockerConfig?.composeFile),
+        dockerHost: saved.dockerConfig?.dockerHost ?? null,
+        containerName: saved.dockerConfig?.containerName ?? "botseat-computer-1",
+        composeFile: saved.dockerConfig?.composeFile ?? null,
+        memoryBytes: containerMem,
+        cpuCores: saved.cpuLimitCores,
+        error: null,
+      },
+      runtime: {
+        online: true,
+        hostCpuCores: 8,
+        hostMemoryBytes: 16 * 1024 * 1024 * 1024,
+        containerCpuLimitCores: saved.cpuLimitCores,
+        containerMemoryLimitBytes: containerMem,
+        effectiveCpuLimitCores:
+          saved.cpuLimitCores != null ? Math.min(saved.cpuLimitCores, 8) : null,
+        effectiveMemoryLimitBytes: saved.memoryLimitBytes
+          ? Math.min(saved.memoryLimitBytes, containerMem)
+          : containerMem,
+        cgroupWritable: true,
+        applyState:
+          (saved.memoryLimitBytes != null && saved.memoryLimitBytes > containerMem) ||
+          (saved.cpuLimitCores != null && saved.cpuLimitCores > 8)
+            ? "clamped_by_container"
+            : "applied",
+        applyMessage: null,
+      },
+    };
+  }
+
+  async saveExecutionEnvironmentResources(
+    computerId: string,
+    input: {
+      cpuLimitCores: number | null;
+      memoryLimitBytes: number | null;
+      dockerConfig?: ComputerDockerConfig;
+    },
+  ): Promise<ComputerResourceLimitsView> {
+    const prev = this.demoComputerResources.get(computerId);
+    this.demoComputerResources.set(computerId, {
+      cpuLimitCores: input.cpuLimitCores,
+      memoryLimitBytes: input.memoryLimitBytes,
+      dockerConfig: input.dockerConfig !== undefined ? input.dockerConfig : (prev?.dockerConfig ?? null),
+      updatedAt: new Date().toISOString(),
+    });
+    return this.getExecutionEnvironmentResources(computerId);
   }
 
   async getComputerDisplay(): Promise<ComputerDisplayConfigView> {
