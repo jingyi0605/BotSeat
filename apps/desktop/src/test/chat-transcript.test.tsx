@@ -34,16 +34,18 @@ it("keeps one avatar beside the bot name as a group reply grows into several mes
   expect(container.querySelectorAll(".bs-chat-avatar")).toHaveLength(1);
 });
 
-it("keeps the avatar in the bubble gutter for bot-to-bot exchanges", () => {
+it("keeps one avatar aligned beside the bot name for bot-to-bot exchanges", () => {
+  const sender = { kind: "exchange", name: "Atlas" } as const;
   const { container } = render(
-    <MessageBubbleRow
-      from="assistant"
-      gutter={{ kind: "exchange", name: "Atlas" }}
-      groupPosition="single"
-      bubble="Hello"
-    />,
+    <>
+      <MessageBubbleRow from="assistant" gutter={sender} groupPosition="first" bubble="Hello" />
+      <MessageBubbleRow from="assistant" gutter={sender} groupPosition="last" bubble="Done" />
+    </>,
   );
-  expect(container.querySelector("[data-message-agent-gutter] .bs-chat-avatar")).toBeInTheDocument();
+  const avatar = screen.getByText("Atlas").previousElementSibling;
+  expect(avatar).toHaveClass("bs-chat-avatar");
+  expect(container.querySelectorAll(".bs-chat-avatar")).toHaveLength(1);
+  expect(container.querySelector("[data-message-agent-gutter] .bs-chat-avatar")).toBeNull();
 });
 
 it("renders a persistent bottom action + timestamp bar under each consecutive assistant message", () => {
