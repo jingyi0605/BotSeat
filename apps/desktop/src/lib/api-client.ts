@@ -71,9 +71,11 @@ import type {
   ComposioAppSummary,
   ComposioInitiateResult,
   ComputerDisplayConfigView,
+  ComputerDockerConfig,
   ComputerNetworkPolicyMode,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
+  ComputerResourceLimitsView,
   ConnectedInferenceProvider,
   ConnectComposioInput,
   ConnectInferenceProviderInput,
@@ -1656,6 +1658,15 @@ export interface WorkspaceApi {
     height: number;
     computerId?: string;
   }): Promise<ComputerDisplayConfigView>;
+  getExecutionEnvironmentResources?(computerId: string): Promise<ComputerResourceLimitsView>;
+  saveExecutionEnvironmentResources?(
+    computerId: string,
+    input: {
+      cpuLimitCores: number | null;
+      memoryLimitBytes: number | null;
+      dockerConfig?: ComputerDockerConfig;
+    },
+  ): Promise<ComputerResourceLimitsView>;
   listOutcomeAutoAcceptRules?(): Promise<OutcomeAutoAcceptRuleView[]>;
   createOutcomeAutoAcceptRule?(input: {
     name: string;
@@ -5327,6 +5338,27 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const query = input.computerId ? `?computerId=${encodeURIComponent(input.computerId)}` : "";
     return this.request<ComputerDisplayConfigView>(
       `/api/v0/server-settings/computer-display${query}`,
+      { method: "PUT", body: JSON.stringify(input) },
+    );
+  }
+
+  async getExecutionEnvironmentResources(computerId: string): Promise<ComputerResourceLimitsView> {
+    return this.request<ComputerResourceLimitsView>(
+      `/api/v0/execution-environments/${encodeURIComponent(computerId)}/resources`,
+      { method: "GET" },
+    );
+  }
+
+  async saveExecutionEnvironmentResources(
+    computerId: string,
+    input: {
+      cpuLimitCores: number | null;
+      memoryLimitBytes: number | null;
+      dockerConfig?: ComputerDockerConfig;
+    },
+  ): Promise<ComputerResourceLimitsView> {
+    return this.request<ComputerResourceLimitsView>(
+      `/api/v0/execution-environments/${encodeURIComponent(computerId)}/resources`,
       { method: "PUT", body: JSON.stringify(input) },
     );
   }
