@@ -4,15 +4,20 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
+
 import 'egress.dart';
 import 'error.dart';
 import 'frb_generated.dart';
 import 'migration.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
+
 import 'types.dart';
+import 'vnc.dart';
 import 'voice.dart';
 
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
@@ -34,7 +39,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<EgressStatusSnapshot> dco_decode_StreamSink_egress_status_snapshot_Sse(
-      dynamic raw);
+    dynamic raw,
+  );
 
   @protected
   RustStreamSink<HeartbeatEvent> dco_decode_StreamSink_heartbeat_event_Sse(dynamic raw);
@@ -47,6 +53,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<SpacePolicySnapshot> dco_decode_StreamSink_space_policy_snapshot_Sse(dynamic raw);
+
+  @protected
+  RustStreamSink<VncStreamEvent> dco_decode_StreamSink_vnc_stream_event_Sse(dynamic raw);
 
   @protected
   String dco_decode_String(dynamic raw);
@@ -65,7 +74,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LegacyAndroidMigrationPayload dco_decode_box_autoadd_legacy_android_migration_payload(
-      dynamic raw);
+    dynamic raw,
+  );
 
   @protected
   LegacyIosMigrationPayload dco_decode_box_autoadd_legacy_ios_migration_payload(dynamic raw);
@@ -93,6 +103,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_8(dynamic raw);
+
+  @protected
+  VncConnectRequest dco_decode_box_autoadd_vnc_connect_request(dynamic raw);
 
   @protected
   ChannelFeedDelta dco_decode_channel_feed_delta(dynamic raw);
@@ -224,6 +240,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_8(dynamic raw);
+
+  @protected
+  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+
+  @protected
   OutboxMessageEntry dco_decode_outbox_message_entry(dynamic raw);
 
   @protected
@@ -269,6 +291,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void dco_decode_unit(dynamic raw);
 
   @protected
+  VncConnectRequest dco_decode_vnc_connect_request(dynamic raw);
+
+  @protected
+  VncStreamEvent dco_decode_vnc_stream_event(dynamic raw);
+
+  @protected
   VoiceSessionHandleDto dco_decode_voice_session_handle_dto(dynamic raw);
 
   @protected
@@ -282,27 +310,38 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<ChannelFeedDelta> sse_decode_StreamSink_channel_feed_delta_Sse(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   RustStreamSink<EgressStatusSnapshot> sse_decode_StreamSink_egress_status_snapshot_Sse(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   RustStreamSink<HeartbeatEvent> sse_decode_StreamSink_heartbeat_event_Sse(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   RustStreamSink<LiveVoiceEvent> sse_decode_StreamSink_live_voice_event_Sse(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   RustStreamSink<ProjectionDelta> sse_decode_StreamSink_projection_delta_Sse(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   RustStreamSink<SpacePolicySnapshot> sse_decode_StreamSink_space_policy_snapshot_Sse(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<VncStreamEvent> sse_decode_StreamSink_vnc_stream_event_Sse(
+    SseDeserializer deserializer,
+  );
 
   @protected
   String sse_decode_String(SseDeserializer deserializer);
@@ -321,18 +360,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LegacyAndroidMigrationPayload sse_decode_box_autoadd_legacy_android_migration_payload(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   LegacyIosMigrationPayload sse_decode_box_autoadd_legacy_ios_migration_payload(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   MobileInitConfig sse_decode_box_autoadd_mobile_init_config(SseDeserializer deserializer);
 
   @protected
   NativePushCredentials sse_decode_box_autoadd_native_push_credentials(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   OutboxStatus sse_decode_box_autoadd_outbox_status(SseDeserializer deserializer);
@@ -345,13 +387,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   StartLiveVoiceRequest sse_decode_box_autoadd_start_live_voice_request(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_8(SseDeserializer deserializer);
+
+  @protected
+  VncConnectRequest sse_decode_box_autoadd_vnc_connect_request(SseDeserializer deserializer);
 
   @protected
   ChannelFeedDelta sse_decode_channel_feed_delta(SseDeserializer deserializer);
@@ -382,7 +431,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LegacyAndroidMigrationPayload sse_decode_legacy_android_migration_payload(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   LegacyIosDiskStoreEntry sse_decode_legacy_ios_disk_store_entry(SseDeserializer deserializer);
@@ -392,7 +442,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LegacyIosNetworkProviderKeychain sse_decode_legacy_ios_network_provider_keychain(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   LegacyIosSessionEntry sse_decode_legacy_ios_session_entry(SseDeserializer deserializer);
@@ -405,11 +456,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<LegacyIosDiskStoreEntry> sse_decode_list_legacy_ios_disk_store_entry(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<LegacyIosSessionEntry> sse_decode_list_legacy_ios_session_entry(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<LocalAttachmentRef> sse_decode_list_local_attachment_ref(SseDeserializer deserializer);
@@ -476,7 +529,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NativePushCredentials? sse_decode_opt_box_autoadd_native_push_credentials(
-      SseDeserializer deserializer);
+    SseDeserializer deserializer,
+  );
 
   @protected
   OutboxStatus? sse_decode_opt_box_autoadd_outbox_status(SseDeserializer deserializer);
@@ -486,6 +540,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_8(SseDeserializer deserializer);
+
+  @protected
+  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
   OutboxMessageEntry sse_decode_outbox_message_entry(SseDeserializer deserializer);
@@ -533,6 +593,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_decode_unit(SseDeserializer deserializer);
 
   @protected
+  VncConnectRequest sse_decode_vnc_connect_request(SseDeserializer deserializer);
+
+  @protected
+  VncStreamEvent sse_decode_vnc_stream_event(SseDeserializer deserializer);
+
+  @protected
   VoiceSessionHandleDto sse_decode_voice_session_handle_dto(SseDeserializer deserializer);
 
   @protected
@@ -546,27 +612,45 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_StreamSink_channel_feed_delta_Sse(
-      RustStreamSink<ChannelFeedDelta> self, SseSerializer serializer);
+    RustStreamSink<ChannelFeedDelta> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_StreamSink_egress_status_snapshot_Sse(
-      RustStreamSink<EgressStatusSnapshot> self, SseSerializer serializer);
+    RustStreamSink<EgressStatusSnapshot> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_StreamSink_heartbeat_event_Sse(
-      RustStreamSink<HeartbeatEvent> self, SseSerializer serializer);
+    RustStreamSink<HeartbeatEvent> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_StreamSink_live_voice_event_Sse(
-      RustStreamSink<LiveVoiceEvent> self, SseSerializer serializer);
+    RustStreamSink<LiveVoiceEvent> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_StreamSink_projection_delta_Sse(
-      RustStreamSink<ProjectionDelta> self, SseSerializer serializer);
+    RustStreamSink<ProjectionDelta> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_StreamSink_space_policy_snapshot_Sse(
-      RustStreamSink<SpacePolicySnapshot> self, SseSerializer serializer);
+    RustStreamSink<SpacePolicySnapshot> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_vnc_stream_event_Sse(
+    RustStreamSink<VncStreamEvent> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_String(String self, SseSerializer serializer);
@@ -585,38 +669,54 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_legacy_android_migration_payload(
-      LegacyAndroidMigrationPayload self, SseSerializer serializer);
+    LegacyAndroidMigrationPayload self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_legacy_ios_migration_payload(
-      LegacyIosMigrationPayload self, SseSerializer serializer);
+    LegacyIosMigrationPayload self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_mobile_init_config(MobileInitConfig self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_native_push_credentials(
-      NativePushCredentials self, SseSerializer serializer);
+    NativePushCredentials self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_outbox_status(OutboxStatus self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_send_message_request(
-      SendMessageRequest self, SseSerializer serializer);
+    SendMessageRequest self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_sign_in_request(SignInRequest self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_start_live_voice_request(
-      StartLiveVoiceRequest self, SseSerializer serializer);
+    StartLiveVoiceRequest self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_vnc_connect_request(VncConnectRequest self, SseSerializer serializer);
 
   @protected
   void sse_encode_channel_feed_delta(ChannelFeedDelta self, SseSerializer serializer);
@@ -632,7 +732,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_enterprise_connection_state(
-      EnterpriseConnectionState self, SseSerializer serializer);
+    EnterpriseConnectionState self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_f_32(double self, SseSerializer serializer);
@@ -648,19 +750,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_legacy_android_migration_payload(
-      LegacyAndroidMigrationPayload self, SseSerializer serializer);
+    LegacyAndroidMigrationPayload self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_legacy_ios_disk_store_entry(
-      LegacyIosDiskStoreEntry self, SseSerializer serializer);
+    LegacyIosDiskStoreEntry self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_legacy_ios_migration_payload(
-      LegacyIosMigrationPayload self, SseSerializer serializer);
+    LegacyIosMigrationPayload self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_legacy_ios_network_provider_keychain(
-      LegacyIosNetworkProviderKeychain self, SseSerializer serializer);
+    LegacyIosNetworkProviderKeychain self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_legacy_ios_session_entry(LegacyIosSessionEntry self, SseSerializer serializer);
@@ -673,26 +783,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_legacy_ios_disk_store_entry(
-      List<LegacyIosDiskStoreEntry> self, SseSerializer serializer);
+    List<LegacyIosDiskStoreEntry> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_legacy_ios_session_entry(
-      List<LegacyIosSessionEntry> self, SseSerializer serializer);
+    List<LegacyIosSessionEntry> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_local_attachment_ref(
-      List<LocalAttachmentRef> self, SseSerializer serializer);
+    List<LocalAttachmentRef> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_mobile_space_session(
-      List<MobileSpaceSession> self, SseSerializer serializer);
+    List<MobileSpaceSession> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_native_header(List<NativeHeader> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_outbox_message_entry(
-      List<OutboxMessageEntry> self, SseSerializer serializer);
+    List<OutboxMessageEntry> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
@@ -747,7 +867,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_native_push_credentials(
-      NativePushCredentials? self, SseSerializer serializer);
+    NativePushCredentials? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_outbox_status(OutboxStatus? self, SseSerializer serializer);
@@ -757,6 +879,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_8(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_list_prim_u_8_strict(Uint8List? self, SseSerializer serializer);
 
   @protected
   void sse_encode_outbox_message_entry(OutboxMessageEntry self, SseSerializer serializer);
@@ -802,6 +930,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_vnc_connect_request(VncConnectRequest self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_vnc_stream_event(VncStreamEvent self, SseSerializer serializer);
 
   @protected
   void sse_encode_voice_session_handle_dto(VoiceSessionHandleDto self, SseSerializer serializer);

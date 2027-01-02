@@ -7,8 +7,11 @@ import 'egress.dart';
 import 'error.dart';
 import 'frb_generated.dart';
 import 'migration.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+
 import 'types.dart';
+import 'vnc.dart';
 import 'voice.dart';
 
 /// Initialize Rust Core with data directory, 32-byte hardware master key, and device identity.
@@ -69,10 +72,13 @@ Future<DraftPayload?> loadDraft({required String channelId}) =>
     RustLib.instance.api.crateApiLoadDraft(channelId: channelId);
 
 /// Optimistically enqueue a UUIDv7 message into the encrypted outbox and optionally attempt immediate delivery.
-Future<OutboxMessageEntry> sendMessageOptimistic(
-        {required SendMessageRequest req, required bool attemptImmediateSend}) =>
-    RustLib.instance.api
-        .crateApiSendMessageOptimistic(req: req, attemptImmediateSend: attemptImmediateSend);
+Future<OutboxMessageEntry> sendMessageOptimistic({
+  required SendMessageRequest req,
+  required bool attemptImmediateSend,
+}) => RustLib.instance.api.crateApiSendMessageOptimistic(
+  req: req,
+  attemptImmediateSend: attemptImmediateSend,
+);
 
 /// List durable outbox items for the active space (optionally filtered by channel).
 Future<List<OutboxMessageEntry>> listOutbox({String? channelId}) =>
@@ -101,23 +107,32 @@ Future<String> apiRequest({required String method, required String apiPath, Stri
 
 /// Execute an authenticated request with a raw binary body (e.g. bot avatar upload) and
 /// return the JSON response. Enterprise write guards and 401 handling match `api_request`.
-Future<String> apiUploadBytes(
-        {required String method,
-        required String apiPath,
-        required String contentType,
-        required List<int> body}) =>
-    RustLib.instance.api.crateApiApiUploadBytes(
-        method: method, apiPath: apiPath, contentType: contentType, body: body);
+Future<String> apiUploadBytes({
+  required String method,
+  required String apiPath,
+  required String contentType,
+  required List<int> body,
+}) => RustLib.instance.api.crateApiApiUploadBytes(
+  method: method,
+  apiPath: apiPath,
+  contentType: contentType,
+  body: body,
+);
 
 /// Execute an authenticated GET returning raw bytes (e.g. bot/channel avatars).
 Future<Uint8List> apiGetBytes({required String apiPath}) =>
     RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
 
 /// Stream a local file to `POST /api/v0/assets` and return its content-addressed `LocalAttachmentRef`.
-Future<LocalAttachmentRef> uploadAssetFile(
-        {required String filePath, required String fileName, required String mimeType}) =>
-    RustLib.instance.api
-        .crateApiUploadAssetFile(filePath: filePath, fileName: fileName, mimeType: mimeType);
+Future<LocalAttachmentRef> uploadAssetFile({
+  required String filePath,
+  required String fileName,
+  required String mimeType,
+}) => RustLib.instance.api.crateApiUploadAssetFile(
+  filePath: filePath,
+  fileName: fileName,
+  mimeType: mimeType,
+);
 
 /// Return a strictly monotonic persisted notification presence sequence for the active space.
 Future<PlatformInt64> nextPresenceSeq() => RustLib.instance.api.crateApiNextPresenceSeq();
@@ -140,32 +155,43 @@ Future<void> guardEnterpriseWritePath({required String httpMethod, required Stri
     RustLib.instance.api.crateApiGuardEnterpriseWritePath(httpMethod: httpMethod, apiPath: apiPath);
 
 /// Derive deterministic byte-exact `machineId` matching Kotlin / Rust / Swift fixed vectors.
-String deriveMobileMachineId({required String platform, required String rawHardwareId}) =>
-    RustLib.instance.api
-        .crateApiDeriveMobileMachineId(platform: platform, rawHardwareId: rawHardwareId);
+String deriveMobileMachineId({required String platform, required String rawHardwareId}) => RustLib
+    .instance
+    .api
+    .crateApiDeriveMobileMachineId(platform: platform, rawHardwareId: rawHardwareId);
 
 /// Derive 64-char hex hardware fingerprint matching `Spec 013` / `Spec 014` §2.3.
 String deriveMobileHardwareFingerprint({required String platform, required String rawHardwareId}) =>
-    RustLib.instance.api
-        .crateApiDeriveMobileHardwareFingerprint(platform: platform, rawHardwareId: rawHardwareId);
+    RustLib.instance.api.crateApiDeriveMobileHardwareFingerprint(
+      platform: platform,
+      rawHardwareId: rawHardwareId,
+    );
 
 /// Compute canonical `botseat-core::SpacePartitionKey` SHA-256 hex digest.
-String computePartitionKeySha256(
-        {required MobileSpaceKind spaceKind,
-        required String serverUrl,
-        String? enterpriseId,
-        String? userId}) =>
-    RustLib.instance.api.crateApiComputePartitionKeySha256(
-        spaceKind: spaceKind, serverUrl: serverUrl, enterpriseId: enterpriseId, userId: userId);
+String computePartitionKeySha256({
+  required MobileSpaceKind spaceKind,
+  required String serverUrl,
+  String? enterpriseId,
+  String? userId,
+}) => RustLib.instance.api.crateApiComputePartitionKeySha256(
+  spaceKind: spaceKind,
+  serverUrl: serverUrl,
+  enterpriseId: enterpriseId,
+  userId: userId,
+);
 
 /// Compute legacy Kotlin `SpaceAccess.kt` partition hash (for migration & vector verification).
-String computeLegacyKotlinPartitionSha256(
-        {required MobileSpaceKind spaceKind,
-        required String serverUrl,
-        String? enterpriseId,
-        String? userId}) =>
-    RustLib.instance.api.crateApiComputeLegacyKotlinPartitionSha256(
-        spaceKind: spaceKind, serverUrl: serverUrl, enterpriseId: enterpriseId, userId: userId);
+String computeLegacyKotlinPartitionSha256({
+  required MobileSpaceKind spaceKind,
+  required String serverUrl,
+  String? enterpriseId,
+  String? userId,
+}) => RustLib.instance.api.crateApiComputeLegacyKotlinPartitionSha256(
+  spaceKind: spaceKind,
+  serverUrl: serverUrl,
+  enterpriseId: enterpriseId,
+  userId: userId,
+);
 
 /// One-shot idempotent migration from legacy Android `EncryptedSharedPreferences`.
 Future<MigrationReport> migrateLegacyAndroid({required LegacyAndroidMigrationPayload payload}) =>
@@ -196,9 +222,10 @@ Future<void> voiceNotifyAudioInterruption({required String kind}) =>
 Stream<LiveVoiceEvent> subscribeLiveVoice() => RustLib.instance.api.crateApiSubscribeLiveVoice();
 
 /// Enable or disable mobile browser network sharing (`POST /api/v0/machines/enroll` + `BrowserNetworkProviderEngine`).
-Future<EgressStatusSnapshot> egressSetEnabled(
-        {required bool enabled, required String deviceLabel}) =>
-    RustLib.instance.api.crateApiEgressSetEnabled(enabled: enabled, deviceLabel: deviceLabel);
+Future<EgressStatusSnapshot> egressSetEnabled({
+  required bool enabled,
+  required String deviceLabel,
+}) => RustLib.instance.api.crateApiEgressSetEnabled(enabled: enabled, deviceLabel: deviceLabel);
 
 /// Return current mobile browser network sharing status snapshot.
 Future<EgressStatusSnapshot> egressStatus() => RustLib.instance.api.crateApiEgressStatus();
@@ -214,3 +241,35 @@ Future<EgressStatusSnapshot> egressNotifyNetworkChange() =>
 /// Subscribe to browser network egress status updates (`StreamSink`).
 Stream<EgressStatusSnapshot> subscribeNetworkEgress() =>
     RustLib.instance.api.crateApiSubscribeNetworkEgress();
+
+/// Connect a native RFB 3.8 over WebSocket cloud computer session (`Spec 014.3`)
+/// and stream decoded `RGBA8888` frames + lifecycle events over `StreamSink`.
+Stream<VncStreamEvent> vncConnectSession({
+  required String sessionId,
+  required VncConnectRequest req,
+}) => RustLib.instance.api.crateApiVncConnectSession(sessionId: sessionId, req: req);
+
+/// Send an RFB `PointerEvent (type=5)` over an active VNC session (non-blocking).
+void vncSendPointer({
+  required String sessionId,
+  required int x,
+  required int y,
+  required int buttonMask,
+}) => RustLib.instance.api.crateApiVncSendPointer(
+  sessionId: sessionId,
+  x: x,
+  y: y,
+  buttonMask: buttonMask,
+);
+
+/// Send an RFB `KeyEvent (type=4)` over an active VNC session (non-blocking).
+void vncSendKey({required String sessionId, required int keysym, required bool down}) =>
+    RustLib.instance.api.crateApiVncSendKey(sessionId: sessionId, keysym: keysym, down: down);
+
+/// Send an RFB `ClientCutText (type=6)` over an active VNC session.
+void vncSendClipboard({required String sessionId, required String text}) =>
+    RustLib.instance.api.crateApiVncSendClipboard(sessionId: sessionId, text: text);
+
+/// Gracefully cancel and disconnect an active VNC session.
+void vncDisconnectSession({required String sessionId}) =>
+    RustLib.instance.api.crateApiVncDisconnectSession(sessionId: sessionId);

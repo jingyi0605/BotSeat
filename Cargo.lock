@@ -749,6 +749,7 @@ dependencies = [
  "botseat-host-bridge",
  "bytes",
  "chrono",
+ "flate2",
  "flutter_rust_bridge",
  "futures-util",
  "hex",

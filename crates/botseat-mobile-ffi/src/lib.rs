@@ -13,6 +13,7 @@ pub mod space_guard;
 pub mod storage;
 pub mod sync;
 pub mod types;
+pub mod vnc;
 pub mod voice;
 
 mod frb_generated;

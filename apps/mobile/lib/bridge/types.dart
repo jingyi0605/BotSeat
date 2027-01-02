@@ -4,6 +4,7 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 /// Lightweight summary returned from `GET /api/v0/client-bootstrap`.
@@ -120,11 +121,7 @@ class ChannelSummary {
   final String name;
   final String kind;
 
-  const ChannelSummary({
-    required this.id,
-    required this.name,
-    required this.kind,
-  });
+  const ChannelSummary({required this.id, required this.name, required this.kind});
 
   @override
   int get hashCode => id.hashCode ^ name.hashCode ^ kind.hashCode;
@@ -186,7 +183,6 @@ enum EnterpriseConnectionState {
   blocked,
   enterpriseOnline,
   enterprisePausedOffline,
-  ;
 }
 
 /// Heartbeat event emitted over `StreamSink` to verify live FFI streaming in Stage 1.
@@ -195,11 +191,7 @@ class HeartbeatEvent {
   final PlatformInt64 timestampMs;
   final String coreVersion;
 
-  const HeartbeatEvent({
-    required this.seq,
-    required this.timestampMs,
-    required this.coreVersion,
-  });
+  const HeartbeatEvent({required this.seq, required this.timestampMs, required this.coreVersion});
 
   @override
   int get hashCode => seq.hashCode ^ timestampMs.hashCode ^ coreVersion.hashCode;
@@ -332,11 +324,7 @@ class MobileInitConfig {
 }
 
 /// Mobile space kind mirrored from `botseat_core::enums::SpaceType`.
-enum MobileSpaceKind {
-  personal,
-  enterprise,
-  ;
-}
+enum MobileSpaceKind { personal, enterprise }
 
 /// Space & authenticated session metadata stored per partition.
 class MobileSpaceSession {
@@ -403,10 +391,7 @@ class NativeHeader {
   final String name;
   final String value;
 
-  const NativeHeader({
-    required this.name,
-    required this.value,
-  });
+  const NativeHeader({required this.name, required this.value});
 
   @override
   int get hashCode => name.hashCode ^ value.hashCode;
@@ -525,15 +510,7 @@ class OutboxMessageEntry {
 }
 
 /// Monotonic lifecycle of a durable outbox message (`design.md` §3.3.1).
-enum OutboxStatus {
-  pending,
-  uploading,
-  sending,
-  failedRetryable,
-  failedTerminal,
-  reconciled,
-  ;
-}
+enum OutboxStatus { pending, uploading, sending, failedRetryable, failedTerminal, reconciled }
 
 /// Event pushed over `subscribe_projections`.
 class ProjectionDelta {
@@ -733,13 +710,7 @@ enum SyncState {
   longPollingFallback,
   offlineCached,
   authRequired,
-  ;
 }
 
 /// Web providers access mode in enterprise spaces.
-enum WebProvidersPolicy {
-  editable,
-  readOnly,
-  hidden,
-  ;
-}
+enum WebProvidersPolicy { editable, readOnly, hidden }

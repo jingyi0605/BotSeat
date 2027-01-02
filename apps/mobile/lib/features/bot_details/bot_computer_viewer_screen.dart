@@ -1,9 +1,17 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:botseat_mobile/bridge/error.dart' as ffi_err;
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/computer/vnc_gesture_engine.dart';
+import 'package:botseat_mobile/features/computer/vnc_overlay_controls.dart';
+import 'package:botseat_mobile/features/computer/vnc_session_controller.dart';
+import 'package:botseat_mobile/features/computer/vnc_viewport_controller.dart';
+import 'package:botseat_mobile/features/computer/x11_keysyms.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -359,80 +367,268 @@ class _DesktopPreviewPlaceholderPainter extends CustomPainter {
   bool shouldRepaint(_DesktopPreviewPlaceholderPainter oldDelegate) => false;
 }
 
-/// `/bot/:id/computer` — Enlarged Cloud Computer viewer with real `/screen/frame`
-/// polling, human takeover/release lease (`POST /screen/takeover`), tap-to-click /
-/// text input (`POST /screen/actions`), and clipboard sync (`POST /screen/clipboard`).
+/// `/bot/:id/computer` — Enlarged Cloud Computer viewer with native Rust RFB 3.8
+/// real-time streaming (automatic PNG polling fallback), viewport pinch-to-zoom /
+/// lock / Pan-and-Scan, RustDesk/Vento-style trackpad & direct-touch dual mode,
+/// ToDesk-style draggable virtual mouse button overlay, edge-docked floating capsule,
+/// sticky modifier shortcut bar, and full-screen landscape toggle (`Spec 014.3`).
 class BotComputerViewerScreen extends StatefulWidget {
   const BotComputerViewerScreen({
     super.key,
     required this.botId,
     this.pollInterval = kScreenFramePollInterval,
+    this.transportFactory,
   });
 
   final String botId;
   final Duration pollInterval;
 
+  /// Optional test hook to inject a custom [VncTransportAdapter].
+  final VncTransportAdapter Function(LiveBackendService live)? transportFactory;
+
   @override
   State<BotComputerViewerScreen> createState() => _BotComputerViewerScreenState();
 }
 
-class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with WidgetsBindingObserver {
+class _BotComputerViewerScreenState extends State<BotComputerViewerScreen>
+    with WidgetsBindingObserver {
   final String _controlId = 'mobile-${DateTime.now().microsecondsSinceEpoch}';
   final TextEditingController _inputCtrl = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
 
-  Uint8List? _frameBytes;
-  int _screenWidth = 1280;
-  int _screenHeight = 800;
-  bool _unavailable = false;
+  late final VncViewportController _viewport;
+  late final VncGestureEngine _gestureEngine;
+  late final StickyModifiersController _modifiers;
+  VncSessionController? _vncSession;
+
   bool _controlling = false;
   int? _generation;
   bool _pending = false;
   bool _clipBusy = false;
+  bool _fullscreen = false;
+  bool _fullscreenKeyboardVisible = false;
   String? _notice;
   String? _error;
 
   bool _appForeground = true;
-  bool _inFlight = false;
-  bool _pollingActive = false;
-  int _pollEpoch = 0;
-  Timer? _pollTimer;
+  bool _started = false;
+  int _lastPointerMask = 0;
   LiveBackendService? _liveService;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _loadStatus();
-      _startPolling();
-    });
+    _viewport = VncViewportController();
+    _gestureEngine = VncGestureEngine(
+      viewport: _viewport,
+      onEmitPointer: _handleEmitPointer,
+      onHaptic: _handleGestureHaptic,
+    );
+    _modifiers = StickyModifiersController(onEmitKey: _handleEmitKey);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _liveService = LiveBackendService.maybeOf(AppScope.read(context));
+    final controller = AppScope.of(context);
+    _liveService = LiveBackendService.maybeOf(controller);
+    if (!_started) {
+      _started = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _ensureSessionStarted();
+      });
+    } else {
+      _enforceLiveEnterprisePolicy(controller);
+      if (_vncSession == null &&
+          controller.isLive &&
+          _liveService != null &&
+          !_isViewBlockedByPolicy(controller)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _ensureSessionStarted();
+        });
+      }
+    }
+  }
+
+  void _enforceLiveEnterprisePolicy(AppController controller) {
+    if (_isViewBlockedByPolicy(controller)) {
+      if (_controlling) {
+        _releaseAllLocalInputs(emit: false);
+        _gestureEngine.setControlling(false);
+        final live = _liveService;
+        final prevGen = _generation;
+        if (controller.isLive && live != null) {
+          unawaited(
+            live
+                .setScreenTakeover(
+                  widget.botId,
+                  active: false,
+                  controlId: _controlId,
+                  generation: prevGen,
+                )
+                .catchError((_) => null),
+          );
+        }
+        _controlling = false;
+        _generation = null;
+        _fullscreenKeyboardVisible = false;
+      }
+      if (_fullscreen) {
+        _fullscreen = false;
+        _restoreSystemOrientation();
+      }
+      if (_vncSession != null) {
+        _vncSession!.removeListener(_onSessionChanged);
+        _vncSession!.dispose();
+        _vncSession = null;
+      }
+      return;
+    }
+
+    if (_isControlBlockedByPolicy(controller) && _controlling) {
+      _releaseAllLocalInputs(emit: true);
+      _gestureEngine.setControlling(false);
+      final live = _liveService;
+      final prevGen = _generation;
+      if (controller.isLive && live != null) {
+        unawaited(
+          live
+              .setScreenTakeover(
+                widget.botId,
+                active: false,
+                controlId: _controlId,
+                generation: prevGen,
+              )
+              .catchError((_) => null),
+        );
+      }
+      _controlling = false;
+      _generation = null;
+      _fullscreenKeyboardVisible = false;
+      unawaited(_vncSession?.reconfigureControl(controlId: null, generation: null));
+    }
+  }
+
+  bool _isViewBlockedByPolicy(AppController controller) {
+    final policy = controller.enterpriseEffectivePolicy;
+    return policy != null && (!policy.allowComputerView || !policy.allowComputerVnc);
+  }
+
+  bool _isControlBlockedByPolicy(AppController controller) {
+    if (controller.enterpriseFailClosed) return true;
+    final policy = controller.enterpriseEffectivePolicy;
+    return policy != null && (!policy.allowComputerControl || !policy.allowComputerTakeover);
+  }
+
+  void _ensureSessionStarted() {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (!controller.isLive || live == null || _isViewBlockedByPolicy(controller)) {
+      return;
+    }
+    if (_vncSession != null) return;
+    final adapter = widget.transportFactory?.call(live) ?? LiveVncTransportAdapter(live: live);
+    final session = VncSessionController(
+      botId: widget.botId,
+      transport: adapter,
+      fallbackPollInterval: widget.pollInterval,
+      onDesktopResized: (w, h) {
+        _viewport.updateRemoteSize(w, h);
+        _gestureEngine.clampCursorToRemoteBounds();
+      },
+      onServerClipboard: (text) {
+        if (!mounted || !_controlling) return;
+        unawaited(Clipboard.setData(ClipboardData(text: text)));
+      },
+      onControlError: _handleActionError,
+    )..addListener(_onSessionChanged);
+    _vncSession = session;
+    unawaited(session.start());
+  }
+
+  void _onSessionChanged() {
+    if (!mounted) return;
+    final session = _vncSession;
+    if (session != null) {
+      _viewport.updateRemoteSize(session.remoteWidth, session.remoteHeight);
+    }
+    setState(() {});
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final fg = state == AppLifecycleState.resumed;
+    // Transient `inactive` states (MIUI screenshot overlay, notification shade, volume panel,
+    // soft keyboard transitions) should release stuck buttons without tearing down the VNC socket.
+    if (state == AppLifecycleState.inactive) {
+      _releaseAllLocalInputs(emit: _controlling);
+      return;
+    }
+    final isBackground = state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+    final fg = !isBackground;
     if (fg != _appForeground) {
       _appForeground = fg;
       if (fg) {
-        _startPolling();
+        if (_vncSession == null) {
+          _ensureSessionStarted();
+        } else {
+          unawaited(_vncSession?.resume());
+        }
       } else {
-        _stopPolling();
+        _releaseAllLocalInputs(emit: _controlling);
+        _vncSession?.pause();
       }
     }
+  }
+
+  void _restoreSystemOrientation() {
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    unawaited(SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]));
+  }
+
+  Future<void> _setFullscreen(bool enable) async {
+    if (_fullscreen == enable) return;
+    setState(() {
+      _fullscreen = enable;
+      if (!enable) _fullscreenKeyboardVisible = false;
+    });
+    if (enable) {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      if (!mounted || !_fullscreen) return;
+      final shortestSide = MediaQuery.sizeOf(context).shortestSide;
+      if (shortestSide < 600) {
+        await SystemChrome.setPreferredOrientations(const <DeviceOrientation>[
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+      }
+    } else {
+      _restoreSystemOrientation();
+    }
+    playHaptic(HapticEffect.selection);
+  }
+
+  void _releaseAllLocalInputs({required bool emit}) {
+    _gestureEngine.releaseAllButtons(emitIfActive: emit);
+    _modifiers.releaseAll(emit: emit);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _stopPolling();
+    _releaseAllLocalInputs(emit: _controlling);
+    if (_fullscreen) {
+      _restoreSystemOrientation();
+    }
+    _vncSession?.removeListener(_onSessionChanged);
+    _vncSession?.dispose();
+    _gestureEngine.dispose();
+    _viewport.dispose();
+    _modifiers.dispose();
     _inputCtrl.dispose();
     _inputFocus.dispose();
     final live = _liveService;
@@ -451,93 +647,60 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
     super.dispose();
   }
 
-  Future<void> _loadStatus() async {
-    final controller = AppScope.read(context);
-    final live = LiveBackendService.maybeOf(controller);
-    if (!controller.isLive || live == null) return;
-    try {
-      final status = await live.fetchBotScreenStatus(widget.botId);
-      if (!mounted || status == null) return;
-      setState(() {
-        final w = (status['width'] as num?)?.toInt();
-        final h = (status['height'] as num?)?.toInt();
-        if (w != null && w > 0) _screenWidth = w;
-        if (h != null && h > 0) _screenHeight = h;
-      });
-    } catch (_) {}
+  void _handleGestureHaptic(VncGestureHaptic kind) {
+    switch (kind) {
+      case VncGestureHaptic.lightTap:
+        playHaptic(HapticEffect.lightTap);
+      case VncGestureHaptic.mediumImpact:
+        playHaptic(HapticEffect.mediumImpact);
+      case VncGestureHaptic.selection:
+        playHaptic(HapticEffect.selection);
+    }
   }
 
-  void _startPolling() {
-    if (!mounted || !_appForeground || _pollingActive) return;
-    final controller = AppScope.read(context);
-    if (!controller.isLive || LiveBackendService.maybeOf(controller) == null) return;
-    _pollingActive = true;
-    final epoch = ++_pollEpoch;
-    unawaited(_fetchOneFrame(epoch));
+  void _handleEmitPointer(int x, int y, int buttonMask) {
+    if (!_controlling || _generation == null) return;
+    _vncSession?.sendPointer(x, y, buttonMask);
+    // Auto-release single-shot sticky modifiers (e.g. Ctrl+Click) once a mouse button releases.
+    final releasedButton = (_lastPointerMask & 0x07) != 0 && (buttonMask & 0x07) == 0;
+    _lastPointerMask = buttonMask;
+    if (releasedButton && !_gestureEngine.isDragging) {
+      _modifiers.releaseArmed();
+    }
   }
 
-  void _stopPolling() {
-    _pollingActive = false;
-    _pollEpoch++;
-    _pollTimer?.cancel();
-    _pollTimer = null;
-  }
-
-  Future<void> _fetchOneFrame(int epoch) async {
-    if (!_pollingActive || epoch != _pollEpoch || _inFlight || !mounted) return;
-    final controller = AppScope.read(context);
-    final live = LiveBackendService.maybeOf(controller);
-    if (!controller.isLive || live == null) {
-      _stopPolling();
+  void _handleEmitKey(int keysym, bool down) {
+    if (!_controlling || _generation == null) return;
+    final session = _vncSession;
+    if (session != null && session.isStreaming) {
+      session.sendKey(keysym, down);
       return;
     }
-    _inFlight = true;
-    try {
-      final bytes = await live.fetchBotScreenFrame(widget.botId);
-      if (!mounted || epoch != _pollEpoch) return;
-      if (bytes != null && bytes.isNotEmpty) {
-        setState(() {
-          _frameBytes = bytes;
-          _unavailable = false;
-        });
-      } else {
-        setState(() {
-          _frameBytes = null;
-          _unavailable = true;
-        });
-      }
-    } catch (_) {
-      if (mounted && epoch == _pollEpoch) {
-        setState(() {
-          _frameBytes = null;
-          _unavailable = true;
-        });
-      }
-    } finally {
-      _inFlight = false;
-      // Hand polling over to the current epoch if a stop/start cycle happened mid-request.
-      if (mounted && _pollingActive) {
-        final next = _pollEpoch;
-        _pollTimer?.cancel();
-        _pollTimer = Timer(widget.pollInterval, () {
-          if (mounted && _pollingActive && next == _pollEpoch) {
-            unawaited(_fetchOneFrame(next));
-          }
-        });
+    // Fallback HTTP `/screen/actions` key dispatch on key-down when RFB stream is not active.
+    if (down) {
+      final keyName = _keysymToActionKeyName(keysym);
+      if (keyName != null) {
+        unawaited(_sendFallbackKey(keyName));
       }
     }
   }
 
-  void _refreshSoon() {
-    if (!_pollingActive) return;
-    final epoch = _pollEpoch;
-    _pollTimer?.cancel();
-    _pollTimer = Timer(const Duration(milliseconds: 220), () {
-      if (mounted && _pollingActive && epoch == _pollEpoch) {
-        unawaited(_fetchOneFrame(epoch));
-      }
-    });
-  }
+  String? _keysymToActionKeyName(int keysym) => switch (keysym) {
+        X11Keysym.returnKey => 'Return',
+        X11Keysym.escape => 'Escape',
+        X11Keysym.tab => 'Tab',
+        X11Keysym.backSpace => 'BackSpace',
+        X11Keysym.deleteKey => 'Delete',
+        X11Keysym.up => 'Up',
+        X11Keysym.down => 'Down',
+        X11Keysym.left => 'Left',
+        X11Keysym.right => 'Right',
+        X11Keysym.home => 'Home',
+        X11Keysym.end => 'End',
+        X11Keysym.pageUp => 'Page_Up',
+        X11Keysym.pageDown => 'Page_Down',
+        _ => null,
+      };
 
   void _showNotice(String msg) {
     setState(() => _notice = msg);
@@ -546,17 +709,37 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
     });
   }
 
+  void _handleActionError(Object err) {
+    final isLeaseLost = err is ffi_err.MobileError &&
+        (err.httpStatus == 409 || err.code.contains('stale') || err.code.contains('required'));
+    final msg = FfiSignInDelegate.formatMobileError(err);
+    if (!mounted) return;
+    if (isLeaseLost || msg.contains('409') || msg.contains('stale')) {
+      _releaseAllLocalInputs(emit: false);
+      _gestureEngine.setControlling(false);
+      setState(() {
+        _controlling = false;
+        _generation = null;
+        _error = msg;
+      });
+      unawaited(_vncSession?.reconfigureControl(controlId: null, generation: null));
+    } else {
+      setState(() => _error = msg);
+    }
+  }
+
   Future<void> _toggleTakeover() async {
     if (_pending) return;
     final controller = AppScope.read(context);
     final live = LiveBackendService.maybeOf(controller);
-    if (controller.enterpriseFailClosed) return;
+    if (_isControlBlockedByPolicy(controller)) return;
     setState(() {
       _pending = true;
       _error = null;
     });
     try {
       if (_controlling) {
+        _releaseAllLocalInputs(emit: true);
         if (controller.isLive && live != null) {
           await live.setScreenTakeover(
             widget.botId,
@@ -566,10 +749,14 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
           );
         }
         if (mounted) {
+          _gestureEngine.setControlling(false);
           setState(() {
             _controlling = false;
             _generation = null;
+            _fullscreenKeyboardVisible = false;
           });
+          unawaited(_vncSession?.reconfigureControl(controlId: null, generation: null));
+          playHaptic(HapticEffect.selection);
         }
       } else {
         int? nextGen = 1;
@@ -582,10 +769,14 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
           );
         }
         if (mounted) {
+          final gen = nextGen ?? 1;
           setState(() {
             _controlling = true;
-            _generation = nextGen ?? 1;
+            _generation = gen;
           });
+          _gestureEngine.setControlling(true);
+          unawaited(_vncSession?.reconfigureControl(controlId: _controlId, generation: gen));
+          playHaptic(HapticEffect.success);
         }
       }
     } catch (err) {
@@ -597,35 +788,21 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
     }
   }
 
-  Future<void> _handleScreenTap(TapUpDetails details, Size boxSize) async {
-    if (!_controlling || _generation == null || boxSize.width <= 0 || boxSize.height <= 0) return;
-    final controller = AppScope.read(context);
-    final live = LiveBackendService.maybeOf(controller);
-    if (!controller.isLive || live == null) return;
-    final x = ((details.localPosition.dx / boxSize.width).clamp(0.0, 1.0) * _screenWidth).round();
-    final y = ((details.localPosition.dy / boxSize.height).clamp(0.0, 1.0) * _screenHeight).round();
-    try {
-      setState(() => _error = null);
-      await live.sendBotScreenAction(
-        widget.botId,
-        action: 'click',
-        controlId: _controlId,
-        generation: _generation!,
-        x: x,
-        y: y,
-      );
-      _refreshSoon();
-    } catch (err) {
-      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
-    }
-  }
-
   Future<void> _sendTypedText() async {
     final text = _inputCtrl.text;
     if (!_controlling || _generation == null || text.isEmpty) return;
     final controller = AppScope.read(context);
     final live = LiveBackendService.maybeOf(controller);
     _inputCtrl.clear();
+
+    // Pure ASCII over live RFB stream uses low-latency RFB KeyEvent directly;
+    // CJK/IME text or fallback polling uses `/screen/actions` `type` for 100% reliable delivery.
+    final session = _vncSession;
+    if (session != null && session.isStreaming && X11Keysym.isPureAsciiInput(text)) {
+      _modifiers.sendAsciiText(text);
+      return;
+    }
+
     if (!controller.isLive || live == null) return;
     try {
       setState(() => _error = null);
@@ -636,13 +813,12 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
         generation: _generation!,
         text: text,
       );
-      _refreshSoon();
     } catch (err) {
-      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      _handleActionError(err);
     }
   }
 
-  Future<void> _sendKey(String key) async {
+  Future<void> _sendFallbackKey(String key) async {
     if (!_controlling || _generation == null) return;
     final controller = AppScope.read(context);
     final live = LiveBackendService.maybeOf(controller);
@@ -656,9 +832,8 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
         generation: _generation!,
         key: key,
       );
-      _refreshSoon();
     } catch (err) {
-      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      _handleActionError(err);
     }
   }
 
@@ -685,7 +860,7 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
       }
       if (mounted) _showNotice(s.tr('已复制云电脑剪贴板', 'Copied from cloud computer'));
     } catch (err) {
-      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      _handleActionError(err);
     } finally {
       if (mounted) setState(() => _clipBusy = false);
     }
@@ -704,6 +879,10 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       final text = data?.text ?? '';
       if (text.isEmpty) return;
+      final session = _vncSession;
+      if (session != null && session.isStreaming && X11Keysym.isPureAsciiInput(text)) {
+        session.sendClipboard(text);
+      }
       if (controller.isLive && live != null) {
         await live.botScreenClipboard(
           widget.botId,
@@ -712,14 +891,410 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
           generation: _generation!,
           text: text,
         );
-        _refreshSoon();
       }
       if (mounted) _showNotice(s.tr('已粘贴到云电脑', 'Pasted to cloud computer'));
     } catch (err) {
-      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      _handleActionError(err);
     } finally {
       if (mounted) setState(() => _clipBusy = false);
     }
+  }
+
+  Widget _buildDesktopFrameWidget(bool isLive) {
+    if (!isLive) {
+      return const CustomPaint(
+        key: ValueKey<String>('computer-viewer-demo-placeholder'),
+        painter: _DesktopPreviewPlaceholderPainter(),
+        child: SizedBox.expand(),
+      );
+    }
+    final session = _vncSession;
+    final liveImage = session?.liveImage;
+    if (liveImage != null) {
+      return RawImage(
+        key: const ValueKey<String>('computer-viewer-live-frame'),
+        image: liveImage,
+        fit: BoxFit.fill,
+        filterQuality: FilterQuality.medium,
+      );
+    }
+    final pngBytes = session?.fallbackPngBytes;
+    if (pngBytes != null && pngBytes.isNotEmpty) {
+      return Image.memory(
+        pngBytes,
+        key: const ValueKey<String>('computer-viewer-live-frame'),
+        fit: BoxFit.fill,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => const SizedBox.expand(),
+      );
+    }
+    final s = S.of(context);
+    final st = session?.state ?? VncSessionState.idle;
+    final label = switch (st) {
+      VncSessionState.unavailable => s.tr('云电脑画面暂不可用，请点右上角刷新重试', 'Cloud computer unavailable — tap refresh to retry'),
+      VncSessionState.reconnecting => s.tr('正在重连云电脑实时画面…', 'Reconnecting live desktop…'),
+      _ => s.tr('正在连接云电脑画面…', 'Connecting cloud desktop…'),
+    };
+    return SizedBox.expand(
+      key: const ValueKey<String>('computer-viewer-live-empty'),
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              color: Color(0xB3FFFFFF),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openVirtualKeyboard() {
+    if (!_controlling) return;
+    if (_fullscreen) {
+      if (!_fullscreenKeyboardVisible) {
+        setState(() => _fullscreenKeyboardVisible = true);
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _inputFocus.requestFocus();
+        unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+      });
+    } else {
+      if (_inputFocus.hasFocus) {
+        _inputFocus.unfocus();
+        unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+      } else {
+        _inputFocus.requestFocus();
+        unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+      }
+    }
+    playHaptic(HapticEffect.selection);
+  }
+
+  Widget _buildInteractiveCanvas({
+    required bool isLive,
+    required bool rounded,
+    required bool showBorder,
+    bool showFullscreenCornerButton = false,
+  }) {
+    final s = S.of(context);
+    final p = BotSeatTheme.of(context).palette;
+    return LayoutBuilder(
+      builder: (ctx, constraints) {
+        final canvasSize = constraints.biggest;
+        if (canvasSize.width > 0 && canvasSize.height > 0) {
+          _viewport.syncViewportSizeSilently(canvasSize);
+        }
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(rounded ? BotSeatMetrics.cardRadius : 0),
+          child: Container(
+            key: const ValueKey<String>('computer-viewer-canvas'),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                begin: Alignment(-0.8, -0.9),
+                end: Alignment(0.8, 0.9),
+                colors: <Color>[Color(0xFF1C263B), Color(0xFF0E1420)],
+                stops: <double>[0.0, 0.75],
+              ),
+              border: showBorder
+                  ? (_controlling
+                      ? Border.all(color: p.warn, width: 1.5)
+                      : Border.all(color: p.hairline, width: 0.5))
+                  : null,
+              borderRadius: rounded ? BorderRadius.circular(BotSeatMetrics.cardRadius) : null,
+            ),
+            child: ListenableBuilder(
+              listenable: Listenable.merge(<Listenable>[_viewport, _gestureEngine]),
+              builder: (context, _) {
+                final imgRect = _viewport.renderedRect;
+                final cursorScreen = _viewport.remoteToScreen(_gestureEngine.cursor);
+                return Stack(
+                  clipBehavior: Clip.hardEdge,
+                  children: <Widget>[
+                    // Raw multi-touch surface covering the entire canvas.
+                    // EagerGestureRecognizer claims pointer events so ShellPage's ListView never
+                    // steals vertical trackpad drags, pinches, or two-finger scrolls.
+                    Positioned.fill(
+                      child: RawGestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        gestures: <Type, GestureRecognizerFactory>{
+                          EagerGestureRecognizer:
+                              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+                            () => EagerGestureRecognizer(),
+                            (_) {},
+                          ),
+                        },
+                        child: Listener(
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: _gestureEngine.handlePointerDown,
+                          onPointerMove: _gestureEngine.handlePointerMove,
+                          onPointerUp: _gestureEngine.handlePointerUp,
+                          onPointerCancel: _gestureEngine.handlePointerCancel,
+                          child: Stack(
+                            children: <Widget>[
+                              if (!imgRect.isEmpty)
+                                Positioned.fromRect(
+                                  rect: imgRect,
+                                  child: _buildDesktopFrameWidget(isLive),
+                                )
+                              else
+                                Positioned.fill(child: _buildDesktopFrameWidget(isLive)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    // High-contrast virtual cursor while controlling
+                    if (_controlling && !imgRect.isEmpty)
+                      VncVirtualCursor(
+                        screenPosition: cursorScreen,
+                        isPressed:
+                            _gestureEngine.isLeftPressed || _gestureEngine.isClickPulseVisual,
+                        isDragLocked: _gestureEngine.isDragging,
+                      ),
+                    // Zoom badge when scaled > 1.0x
+                    if (_viewport.isZoomed)
+                      Positioned(
+                        left: 10,
+                        top: 10,
+                        child: IgnorePointer(
+                          child: Container(
+                            key: const ValueKey<String>('vnc-zoom-badge'),
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0xB30E1420),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: const Color(0x33FFFFFF),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              '${_viewport.scale.toStringAsFixed(1)}x',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFFFFFFFF),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    // Bottom-right fullscreen landscape toggle button inside the canvas
+                    if (showFullscreenCornerButton)
+                      Positioned(
+                        right: 10,
+                        bottom: 10,
+                        child: Listener(
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: (_) {},
+                          child: GestureDetector(
+                            key: const ValueKey<String>('computer-viewer-fullscreen-btn'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => unawaited(_setFullscreen(true)),
+                            child: Semantics(
+                              button: true,
+                              label: s.tr('全屏横屏', 'Fullscreen landscape'),
+                              child: Container(
+                                height: 34,
+                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xC9141C2B),
+                                  borderRadius: BorderRadius.circular(17),
+                                  border: Border.all(color: const Color(0x40FFFFFF), width: 0.8),
+                                  boxShadow: const <BoxShadow>[
+                                    BoxShadow(
+                                      color: Color(0x40000000),
+                                      blurRadius: 8,
+                                      offset: Offset(0, 3),
+                                    ),
+                                  ],
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    const Icon(
+                                      BotSeatIcons.display,
+                                      size: 15,
+                                      color: Color(0xFFFFFFFF),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      s.tr('全屏', 'Full'),
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFFFFFFFF),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildFullscreenBody(AppController controller, bool isLive) {
+    final s = S.of(context);
+    final p = BotSeatTheme.of(context).palette;
+    final media = MediaQuery.of(context);
+    final safePad = media.padding;
+    final bottomInset = media.viewInsets.bottom;
+    final unavailable = isLive && (_vncSession?.state == VncSessionState.unavailable);
+    final canTakeover =
+        !_pending && !_isControlBlockedByPolicy(controller) && !(isLive && unavailable && !_controlling);
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          unawaited(_setFullscreen(false));
+        }
+      },
+      child: ColoredBox(
+        key: const ValueKey<String>('computer-viewer-fullscreen-root'),
+        color: const Color(0xFF0A0F18),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final fullSize = constraints.biggest;
+            return Stack(
+              children: <Widget>[
+                // Full-bleed interactive canvas
+                Positioned.fill(
+                  child: _buildInteractiveCanvas(
+                    isLive: isLive,
+                    rounded: false,
+                    showBorder: false,
+                  ),
+                ),
+                // Top-center subtle status / notice / error banner when relevant
+                if (_notice != null ||
+                    _error != null ||
+                    _vncSession?.state == VncSessionState.reconnecting)
+                  Positioned(
+                    top: safePad.top + 8,
+                    left: safePad.left + 64,
+                    right: safePad.right + 64,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: _error != null
+                              ? p.danger.withValues(alpha: 0.92)
+                              : const Color(0xCC141C2B),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Text(
+                          _error ??
+                              _notice ??
+                              s.tr('正在重连云电脑实时画面…', 'Reconnecting live desktop…'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFFFFFFFF),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                // Edge-snapping floating control capsule
+                ListenableBuilder(
+                  listenable: Listenable.merge(<Listenable>[_viewport, _gestureEngine]),
+                  builder: (context, _) => VncFloatingControlCapsule(
+                    boundsSize: fullSize,
+                    safePadding: safePad,
+                    controlling: _controlling,
+                    canTakeover: canTakeover,
+                    mode: _gestureEngine.mode,
+                    keyboardBarVisible: _fullscreenKeyboardVisible,
+                    zoomScale: _viewport.scale,
+                    fullscreen: true,
+                    onToggleTakeover: _toggleTakeover,
+                    onToggleMode: _gestureEngine.toggleMode,
+                    onToggleKeyboardBar: () {
+                      final next = !_fullscreenKeyboardVisible;
+                      if (!next) {
+                        _modifiers.releaseAll(emit: _controlling);
+                        _inputFocus.unfocus();
+                        unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+                        setState(() => _fullscreenKeyboardVisible = false);
+                      } else {
+                        _openVirtualKeyboard();
+                      }
+                    },
+                    onResetZoom: _viewport.resetZoom,
+                    onToggleFullscreen: () => unawaited(_setFullscreen(false)),
+                  ),
+                ),
+                // Bottom compact shortcut & input bar above soft keyboard in fullscreen
+                if (_controlling && _fullscreenKeyboardVisible)
+                  Positioned(
+                    left: safePad.left,
+                    right: safePad.right,
+                    bottom: math.max(safePad.bottom, bottomInset),
+                    child: VncShortcutKeyBar(
+                      modifiers: _modifiers,
+                      textController: _inputCtrl,
+                      focusNode: _inputFocus,
+                      clipBusy: _clipBusy,
+                      compact: true,
+                      onSubmitText: _sendTypedText,
+                      onCopyFromBox: _copyFromBox,
+                      onPasteToBox: _pasteToBox,
+                      onClose: () {
+                        _modifiers.releaseAll(emit: _controlling);
+                        _inputFocus.unfocus();
+                        setState(() => _fullscreenKeyboardVisible = false);
+                      },
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  String _statusPillLabel(S s, AppController controller, bool isLive) {
+    final vncState = _vncSession?.state ?? VncSessionState.idle;
+    if (isLive && vncState == VncSessionState.unavailable) {
+      return s.tr('云电脑不可用', 'Unavailable');
+    }
+    if (_controlling) {
+      if (isLive && vncState == VncSessionState.reconnecting) {
+        return s.tr('重连中 · 控制中', 'Reconnecting · Control');
+      }
+      return s.tr('你正在控制', 'You have control');
+    }
+    if (_isControlBlockedByPolicy(controller)) {
+      return s.tr('只读（策略禁止接管）', 'Read-only (Policy)');
+    }
+    if (isLive && vncState == VncSessionState.streaming) {
+      return s.tr('实时观看', 'Live view');
+    }
+    if (isLive && (vncState == VncSessionState.connecting || vncState == VncSessionState.reconnecting)) {
+      return s.tr('连接实时流…', 'Connecting…');
+    }
+    return s.tr('只读观看', 'Watching');
   }
 
   @override
@@ -731,69 +1306,65 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
     final bot = controller.botById(widget.botId);
     final botName = bot?.name.resolve(s.locale) ?? s.tr('机器人', 'Bot');
     final isLive = controller.isLive;
-    final bytes = _frameBytes;
-    final aspect = (_screenWidth > 0 && _screenHeight > 0) ? _screenWidth / _screenHeight : 16 / 10;
+
+    if (_fullscreen) {
+      return _buildFullscreenBody(controller, isLive);
+    }
+
+    final vncState = _vncSession?.state ?? VncSessionState.idle;
+    final unavailable = isLive && vncState == VncSessionState.unavailable;
+    final aspect = (_viewport.remoteWidth > 0 && _viewport.remoteHeight > 0)
+        ? _viewport.remoteWidth / _viewport.remoteHeight
+        : 16 / 10;
+    final screenH = MediaQuery.sizeOf(context).height;
+    final canvasHeight = (screenH * 0.42).clamp(240.0, 440.0);
 
     return ShellPage(
       background: ShellBackground.plain,
       title: s.tr('$botName · 云电脑', '$botName · Computer'),
+      trailing: <Widget>[
+        GlassIconCapsuleButton(
+          key: const ValueKey<String>('computer-viewer-refresh-btn'),
+          icon: BotSeatIcons.refresh,
+          semanticLabel: s.tr('重连画面', 'Reconnect stream'),
+          onPressed: () {
+            if (isLive) {
+              unawaited(_vncSession?.reconnectNow());
+            }
+          },
+        ),
+      ],
       children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(BotSeatMetrics.cardInset, 4, BotSeatMetrics.cardInset, 12),
-          child: AspectRatio(
-            aspectRatio: aspect.clamp(1.2, 2.0),
-            child: LayoutBuilder(
-              builder: (ctx, constraints) {
-                Widget screenBody;
-                if (isLive) {
-                  if (bytes != null && bytes.isNotEmpty) {
-                    screenBody = Image.memory(
-                      bytes,
-                      key: const ValueKey<String>('computer-viewer-live-frame'),
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, __, ___) => const SizedBox.expand(),
-                    );
-                  } else {
-                    screenBody = const SizedBox.expand(
-                      key: ValueKey<String>('computer-viewer-live-empty'),
-                    );
-                  }
-                } else {
-                  screenBody = const CustomPaint(
-                    key: ValueKey<String>('computer-viewer-demo-placeholder'),
-                    painter: _DesktopPreviewPlaceholderPainter(),
-                    child: SizedBox.expand(),
-                  );
-                }
-
-                return GestureDetector(
-                  key: const ValueKey<String>('computer-viewer-canvas'),
-                  onTapUp: _controlling ? (details) => _handleScreenTap(details, constraints.biggest) : null,
-                  child: Container(
-                    clipBehavior: Clip.antiAlias,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(BotSeatMetrics.cardRadius),
-                      gradient: const LinearGradient(
-                        begin: Alignment(-0.8, -0.9),
-                        end: Alignment(0.8, 0.9),
-                        colors: <Color>[Color(0xFF2A3A5C), Color(0xFF131A2C)],
-                        stops: <double>[0.0, 0.7],
+        // Interactive zoomable & trackpad-enabled desktop viewport with bottom-right fullscreen button
+        if (!_isViewBlockedByPolicy(controller))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              BotSeatMetrics.cardInset,
+              4,
+              BotSeatMetrics.cardInset,
+              10,
+            ),
+            child: SizedBox(
+              height: _controlling ? canvasHeight : null,
+              child: _controlling
+                  ? _buildInteractiveCanvas(
+                      isLive: isLive,
+                      rounded: true,
+                      showBorder: true,
+                      showFullscreenCornerButton: true,
+                    )
+                  : AspectRatio(
+                      aspectRatio: aspect.clamp(1.2, 2.0),
+                      child: _buildInteractiveCanvas(
+                        isLive: isLive,
+                        rounded: true,
+                        showBorder: true,
+                        showFullscreenCornerButton: true,
                       ),
-                      border: _controlling
-                          ? Border.all(color: p.warn, width: 1.5)
-                          : Border.all(color: p.hairline, width: 0.5),
                     ),
-                    child: screenBody,
-                  ),
-                );
-              },
             ),
           ),
-        ),
-        if (controller.enterpriseEffectivePolicy != null &&
-            (!controller.enterpriseEffectivePolicy!.allowComputerView ||
-                !controller.enterpriseEffectivePolicy!.allowComputerVnc))
+        if (_isViewBlockedByPolicy(controller))
           ShellNotice(
             tone: NoticeTone.danger,
             message: s.tr(
@@ -801,25 +1372,32 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
               'Enterprise policy prohibits viewing cloud computer screens on mobile.',
             ),
           ),
+        // Status pill + primary takeover button
         Padding(
-          padding: const EdgeInsets.fromLTRB(BotSeatMetrics.cardInset, 2, BotSeatMetrics.cardInset, 0),
+          padding: const EdgeInsets.fromLTRB(
+            BotSeatMetrics.cardInset,
+            2,
+            BotSeatMetrics.cardInset,
+            0,
+          ),
           child: Row(
             children: <Widget>[
               StatusPill(
                 key: const ValueKey<String>('computer-viewer-status-pill'),
-                label: isLive && _unavailable
-                    ? s.tr('云电脑不可用', 'Unavailable')
-                    : (_controlling
-                        ? s.tr('你正在控制', 'You have control')
-                        : (controller.enterpriseEffectivePolicy != null &&
-                                (!controller.enterpriseEffectivePolicy!.allowComputerControl ||
-                                    !controller.enterpriseEffectivePolicy!.allowComputerTakeover)
-                            ? s.tr('只读（策略禁止接管）', 'Read-only (Policy)')
-                            : s.tr('只读观看', 'Watching'))),
-                tone: isLive && _unavailable
+                label: _statusPillLabel(s, controller, isLive),
+                tone: unavailable
                     ? StatusTone.overdue
                     : (_controlling ? StatusTone.pendingDecision : StatusTone.success),
               ),
+              const SizedBox(width: 8),
+              if (isLive && vncState == VncSessionState.streaming)
+                Text(
+                  'RFB',
+                  style: theme.typography.caption.copyWith(
+                    color: p.ok,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               const Spacer(),
               PrimaryActionPill(
                 key: const ValueKey<String>('computer-viewer-takeover-btn'),
@@ -827,109 +1405,105 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
                 secondary: _controlling,
                 compact: true,
                 onPressed: (_pending ||
-                        controller.enterpriseFailClosed ||
-                        (isLive && _unavailable && !_controlling) ||
-                        (!_controlling &&
-                            controller.enterpriseEffectivePolicy != null &&
-                            (!controller.enterpriseEffectivePolicy!.allowComputerControl ||
-                                !controller.enterpriseEffectivePolicy!.allowComputerTakeover)))
+                        _isControlBlockedByPolicy(controller) ||
+                        (isLive && unavailable && !_controlling))
                     ? null
                     : _toggleTakeover,
               ),
             ],
           ),
         ),
+        // Quick interaction controls strip (mode, virtual mouse pad, zoom/lock, fullscreen)
+        const SizedBox(height: 8),
+        ListenableBuilder(
+          listenable: Listenable.merge(<Listenable>[_viewport, _gestureEngine]),
+          builder: (context, _) {
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
+              child: Row(
+                children: <Widget>[
+                  if (_controlling) ...<Widget>[
+                    ChipPill(
+                      key: const ValueKey<String>('computer-viewer-mode-btn'),
+                      label: _gestureEngine.mode == VncInteractionMode.trackpad
+                          ? s.tr('触控板模式', 'Trackpad')
+                          : s.tr('直触模式', 'Direct touch'),
+                      icon: _gestureEngine.mode == VncInteractionMode.trackpad
+                          ? BotSeatIcons.target
+                          : BotSeatIcons.hand,
+                      selected: _gestureEngine.mode == VncInteractionMode.trackpad,
+                      onTap: () {
+                        _gestureEngine.toggleMode();
+                        playHaptic(HapticEffect.selection);
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    ChipPill(
+                      key: const ValueKey<String>('computer-viewer-keyboard-btn'),
+                      label: s.tr('虚拟键盘', 'Keyboard'),
+                      icon: BotSeatIcons.key,
+                      selected: _inputFocus.hasFocus,
+                      onTap: _openVirtualKeyboard,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  ChipPill(
+                    key: const ValueKey<String>('computer-viewer-zoom-reset-btn'),
+                    label: _viewport.isZoomed
+                        ? s.tr('复位 ${_viewport.scale.toStringAsFixed(1)}x', 'Reset ${_viewport.scale.toStringAsFixed(1)}x')
+                        : s.tr('缩放 1.0x', 'Zoom 1.0x'),
+                    icon: BotSeatIcons.zoom,
+                    selected: _viewport.isZoomed,
+                    onTap: () {
+                      if (_viewport.isZoomed) {
+                        _viewport.resetZoom();
+                      } else {
+                        _viewport.zoomAt(
+                          2.0,
+                          Offset(_viewport.viewportSize.width / 2, _viewport.viewportSize.height / 2),
+                          force: true,
+                        );
+                      }
+                      playHaptic(HapticEffect.selection);
+                    },
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
         if (_notice != null) ShellNotice(tone: NoticeTone.success, message: _notice!),
         if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
         if (_controlling) ...<Widget>[
-          const SizedBox(height: 12),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
-            child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: Container(
-                    height: 40,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    decoration: BoxDecoration(
-                      color: p.surface,
-                      borderRadius: BorderRadius.circular(11),
-                    ),
-                    alignment: Alignment.centerLeft,
-                    child: Stack(
-                      alignment: Alignment.centerLeft,
-                      children: <Widget>[
-                        ValueListenableBuilder<TextEditingValue>(
-                          valueListenable: _inputCtrl,
-                          builder: (_, v, __) => v.text.isEmpty
-                              ? Text(
-                                  s.tr('输入文字并发送到云电脑…', 'Type text to send…'),
-                                  style: theme.typography.secondary,
-                                )
-                              : const SizedBox.shrink(),
-                        ),
-                        BotSeatTextInput(
-                          key: const ValueKey<String>('computer-viewer-text-input'),
-                          controller: _inputCtrl,
-                          focusNode: _inputFocus,
-                          onSubmitted: (_) => _sendTypedText(),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                PrimaryActionPill(
-                  key: const ValueKey<String>('computer-viewer-send-text-btn'),
-                  label: s.tr('发送', 'Send'),
-                  compact: true,
-                  onPressed: _sendTypedText,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
-            child: Row(
-              children: <Widget>[
-                ChipPill(
-                  key: const ValueKey<String>('computer-viewer-key-return'),
-                  label: 'Enter',
-                  onTap: () => _sendKey('Return'),
-                ),
-                const SizedBox(width: 6),
-                ChipPill(
-                  key: const ValueKey<String>('computer-viewer-key-escape'),
-                  label: 'Esc',
-                  onTap: () => _sendKey('Escape'),
-                ),
-                const SizedBox(width: 6),
-                ChipPill(
-                  key: const ValueKey<String>('computer-viewer-copy-btn'),
-                  label: s.tr('从云电脑复制', 'Copy from box'),
-                  icon: BotSeatIcons.copy,
-                  onTap: _clipBusy ? null : _copyFromBox,
-                ),
-                const SizedBox(width: 6),
-                ChipPill(
-                  key: const ValueKey<String>('computer-viewer-paste-btn'),
-                  label: s.tr('粘贴到云电脑', 'Paste to box'),
-                  onTap: _clipBusy ? null : _pasteToBox,
-                ),
-              ],
-            ),
+          const SizedBox(height: 6),
+          VncShortcutKeyBar(
+            modifiers: _modifiers,
+            textController: _inputCtrl,
+            focusNode: _inputFocus,
+            clipBusy: _clipBusy,
+            onSubmitText: _sendTypedText,
+            onCopyFromBox: _copyFromBox,
+            onPasteToBox: _pasteToBox,
           ),
         ],
         Padding(
-          padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 12, BotSeatMetrics.pagePaddingX, 0),
+          padding: const EdgeInsets.fromLTRB(
+            BotSeatMetrics.pagePaddingX,
+            8,
+            BotSeatMetrics.pagePaddingX,
+            12,
+          ),
           child: Text(
             _controlling
-                ? s.tr('点击画面可发送鼠标点击，也可输入文字或同步剪贴板；离开页面时会自动归还控制权。',
-                    'Tap screen to click, type text, or sync clipboard. Leaving releases control automatically.')
-                : s.tr('接管后机器人会暂停桌面操作，退出放大查看时会自动归还控制权。',
-                    'Taking control pauses the bot on its computer; closing this view hands control back.'),
+                ? s.tr(
+                    '触控板模式：单指移光标、轻点左键、双击按住拖拽、双指轻点右键、双指滑动滚轮、双指捏合缩放；支持一键切换全屏横屏操作。',
+                    'Trackpad: 1-finger move/tap, double-tap drag, 2-finger right-click/scroll/zoom. Switch to Fullscreen anytime.',
+                  )
+                : s.tr(
+                    '支持双指缩放与全屏横屏观看；接管后机器人会暂停桌面操作，离开页面时会自动归还控制权。',
+                    'Pinch to zoom or enter fullscreen. Taking control pauses the bot; closing releases control automatically.',
+                  ),
             style: theme.typography.caption.copyWith(color: p.muted),
           ),
         ),
