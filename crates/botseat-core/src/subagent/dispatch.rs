@@ -47,6 +47,7 @@ pub const BASE_PARENT_ONLY_TOOLS: &[&str] = &[
     "UpdateProfile",
     "UpdateAvatar",
     "UpdateRoutine",
+    "RequestRoutineWebhookSecret",
     "UpdateSkill",
     "FindEnterpriseColleagues",
     "ListEnterpriseDelegations",

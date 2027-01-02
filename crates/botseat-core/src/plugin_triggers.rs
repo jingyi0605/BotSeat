@@ -379,34 +379,11 @@ pub fn validate_plugin_event_trigger(cfg: &PluginEventTriggerConfig) -> Result<(
     Ok(())
 }
 
-/// Recursively validate any `type = "plugin"` entries inside a routine's `trigger_config`
-/// (single trigger, `{ "type": "group", "listeners": [...] }`, or bare JSON array).
+/// Recursively validate a routine's `trigger_config` across all supported trigger types
+/// (`plugin`, `webhook`, `email`, `slack`, `github`, `origin`, `microsoftTeams`, `linear`,
+/// `sentry`, `pagerduty`, `cron`, `group`, or bare JSON array).
 pub fn validate_routine_trigger_value(trigger_cfg: &Value) -> Result<(), CoreError> {
-    if let Some(arr) = trigger_cfg.as_array() {
-        for item in arr {
-            validate_routine_trigger_value(item)?;
-        }
-        return Ok(());
-    }
-    if trigger_cfg.get("type").and_then(Value::as_str) == Some("group")
-        && let Some(listeners) = trigger_cfg.get("listeners").and_then(Value::as_array)
-    {
-        for item in listeners {
-            validate_routine_trigger_value(item)?;
-        }
-        return Ok(());
-    }
-    if trigger_cfg.get("type").and_then(Value::as_str) == Some("plugin") {
-        let parsed: PluginEventTriggerConfig = serde_json::from_value(trigger_cfg.clone())
-            .map_err(|e| {
-                CoreError::validation(
-                    "invalid_plugin_trigger",
-                    format!("Invalid plugin trigger configuration: {e}"),
-                )
-            })?;
-        validate_plugin_event_trigger(&parsed)?;
-    }
-    Ok(())
+    crate::routine::validate_routine_trigger_config(trigger_cfg)
 }
 
 /// Evaluate whether a validated `type = "plugin"` trigger matches an incoming plugin event.

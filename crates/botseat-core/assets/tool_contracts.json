@@ -2757,6 +2757,33 @@
       },
       "name": "RequestCredentialReadApproval"
     },
+    "RequestRoutineWebhookSecret": {
+      "description": "Request one-time owner approval via an interactive chat card to obtain a routine's webhook callback URL and bearer secret so you can configure an external service or local script on the user's behalf. Omit `approvalId` to send the approval card (shows the routine name, webhook URL, and your reason). Once the user approves, call this tool again with the granted `approvalId` to consume the single-use approval and retrieve the webhook URL, bearer token, and Authorization header. Never echo raw bearer secrets in ordinary chat replies, and do not re-request after denial unless the user asks.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "approvalId": {
+            "description": "Optional approved request UUID returned after the user clicks Approve on the card. Supply it to consume the single-use approval and read the webhook secret.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Plain-language explanation displayed on the approval card describing where and why the webhook secret will be configured (required when requesting approval).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "routineId": {
+            "description": "Routine UUID or slug owned by this bot whose webhook secret is needed.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "routineId"
+        ],
+        "type": "object"
+      },
+      "name": "RequestRoutineWebhookSecret"
+    },
     "RequestUserForm": {
       "description": "Present a Secure Form card whenever a webpage requires the user to enter information directly—such as sign-in details, shipping addresses, or phone numbers. Always use this form rather than asking for credentials in chat or escalating to request_box_help for plain text entry; reserve request_box_help for passkeys, QR scans, 3DS challenges, device prompts, and custom controls a form cannot represent. For staged sign-ins (for instance, entering an email before clicking Continue reveals the password input), issue a separate form per screen and include only inputs currently visible: hidden next-step inputs return fillFailed and discard what the user entered. After resuming, advance the page yourself (e.g. click Continue) before opening the next form. Submitting this card causes the host to populate the live box browser directly without returning any user input to this conversation; your turn pauses until the user submits or cancels, then resumes with a status-only receipt (filled, fill failed, or not filled per field). Never capture a screenshot to inspect what landed in a secret field—screenshots record raw unredacted pixels, whereas structured snapshots mask secrets. Treat the status receipt itself as verification for secrets (retrying via a fresh form and target or escalating to request_box_help on failure), and check non-secret outcomes via a fresh snapshot or another form. By default the host leaves the page's submit button untouched so you trigger it on resume, unless you enable submitAfterFill for single-use verification codes. Always supply the browser bar's destination domain and attach a target (`[ref=eN]` from the latest snapshot or browser subagent report, CSS selector, or label) for each field the page needs (mandatory for secrets). Cross-origin iframes and shadow DOM elements are supported, so submit the form instead of assuming failure. Before displaying the card, the host preflights every target: if every target is unreachable, the call fails immediately with per-field reasons before the user types anything (treat that as final and switch to request_box_help); if only a subset fails, the card omits those fields and reports them.",
       "inputSchema": {

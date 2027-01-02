@@ -586,6 +586,7 @@ dependencies = [
  "chrono",
  "hex",
  "proptest",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

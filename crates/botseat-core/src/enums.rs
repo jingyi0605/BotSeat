@@ -633,6 +633,7 @@ string_enum! {
         ExternalDraft => "external_draft",
         HostAction => "host_action",
         ImessageSend => "imessage_send",
+        RoutineWebhookSecret => "routine_webhook_secret",
     }
 }
 

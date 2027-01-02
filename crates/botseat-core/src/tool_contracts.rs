@@ -491,6 +491,7 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "RenameMcpAccount",
     "RequestCookieOriginApproval",
     "RequestCredentialReadApproval",
+    "RequestRoutineWebhookSecret",
     "RestartMcpServers",
     "RetireMemory",
     "SearchIMessages",
