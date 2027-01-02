@@ -125,6 +125,7 @@ string_enum! {
         OnlineDirectoryStats => "online_directory_stats",
         PersonalComputerSeed => "personal_computer_seed",
         PushRoute => "push_route",
+        StoragePolicy => "storage_policy",
     }
 }
 
