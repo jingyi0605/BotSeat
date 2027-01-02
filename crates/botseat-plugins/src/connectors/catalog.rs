@@ -1,7 +1,7 @@
 //! Complete built-in plugin catalog: 14 core connector families + `T3 Code` (`FP-099`),
 //! totaling 25 standardized `PluginManifest` definitions with English & Chinese localization.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use botseat_core::CoreError;
@@ -261,19 +261,40 @@ fn notify_manifest(
     }
 }
 
+static BUILTIN_CATALOG_CACHE: OnceLock<Vec<PluginManifest>> = OnceLock::new();
+static BUILTIN_CATALOG_INDEX: OnceLock<HashMap<String, usize>> = OnceLock::new();
+
+fn cached_builtin_catalog() -> &'static [PluginManifest] {
+    BUILTIN_CATALOG_CACHE
+        .get_or_init(|| {
+            let mut list = builtin_manifests_without_locales();
+            for manifest in &mut list {
+                for (key, locale, json) in BUILTIN_LOCALE_FILES {
+                    if *key == manifest.key {
+                        apply_locale_overlay(manifest, locale, json)
+                            .expect("built-in plugin locale file must be valid");
+                    }
+                }
+            }
+            list
+        })
+        .as_slice()
+}
+
+fn cached_builtin_catalog_index() -> &'static HashMap<String, usize> {
+    BUILTIN_CATALOG_INDEX.get_or_init(|| {
+        cached_builtin_catalog()
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| (m.key.clone(), idx))
+            .collect()
+    })
+}
+
 /// Build the complete list of built-in `PluginManifest` definitions (14 core families + `t3-code`),
 /// with the per-plugin `plugins/<key>/locales/*.json` overlays merged in.
 pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
-    let mut list = builtin_manifests_without_locales();
-    for manifest in &mut list {
-        for (key, locale, json) in BUILTIN_LOCALE_FILES {
-            if *key == manifest.key {
-                apply_locale_overlay(manifest, locale, json)
-                    .expect("built-in plugin locale file must be valid");
-            }
-        }
-    }
-    list
+    cached_builtin_catalog().to_vec()
 }
 
 fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
@@ -3846,11 +3867,10 @@ fn build_builtin_tool_display_texts() -> BTreeMap<(String, String), PluginToolDi
     out
 }
 
-/// Find a built-in plugin manifest by key.
+/// Find a built-in plugin manifest by key using the cached O(1) index.
 pub fn find_builtin_manifest(plugin_key: &str) -> Option<PluginManifest> {
-    builtin_plugin_catalog()
-        .into_iter()
-        .find(|m| m.key == plugin_key)
+    let idx = *cached_builtin_catalog_index().get(plugin_key)?;
+    cached_builtin_catalog().get(idx).cloned()
 }
 
 /// Validate every single manifest in the built-in catalog:
@@ -4174,5 +4194,18 @@ mod category_tests {
                 .unwrap()
                 .contains("主人邮箱")
         );
+    }
+
+    #[test]
+    fn cached_find_builtin_manifest_matches_full_catalog() {
+        let catalog = builtin_plugin_catalog();
+        for manifest in &catalog {
+            let found = find_builtin_manifest(&manifest.key)
+                .unwrap_or_else(|| panic!("missing cached manifest for {}", manifest.key));
+            assert_eq!(found.key, manifest.key);
+            assert_eq!(found.version, manifest.version);
+            assert_eq!(found.connections.len(), manifest.connections.len());
+        }
+        assert!(find_builtin_manifest("non-existent-plugin-key").is_none());
     }
 }

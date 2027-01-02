@@ -3,7 +3,7 @@
 
 pub mod environment_control;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
@@ -198,6 +198,110 @@ impl ComputerAppState {
     pub fn with_infer_stream_backend(mut self, backend: Arc<dyn StreamInferBackend>) -> Self {
         self.infer_stream_backend = backend;
         self
+    }
+
+    pub async fn active_run_bot_ids(&self) -> BTreeSet<String> {
+        self.active_runs
+            .lock()
+            .await
+            .values()
+            .map(|(bot_id, _)| bot_id.clone())
+            .collect()
+    }
+
+    /// Maximum concurrent active virtual desktops before proactive LRU eviction kicks in.
+    /// Defaults to `(container_memory / 1.5 GiB).clamp(2, 8)` unless overridden via
+    /// `BOTSEAT_MAX_ACTIVE_DESKTOPS` (`0` disables the concurrency cap).
+    pub fn max_active_desktops(&self) -> usize {
+        if let Ok(raw) = std::env::var("BOTSEAT_MAX_ACTIVE_DESKTOPS")
+            && let Ok(v) = raw.trim().parse::<usize>()
+        {
+            return v;
+        }
+        let sample = self.telemetry.sample();
+        let mem_bytes = sample.resources.memory_total_bytes;
+        let per_desktop_budget: u64 = 1536 * 1024 * 1024;
+        ((mem_bytes / per_desktop_budget) as usize).clamp(2, 8)
+    }
+
+    /// Container memory usage percentage threshold at which LRU browser/desktop eviction triggers.
+    /// Defaults to `78.0%` unless overridden via `BOTSEAT_MEMORY_EVICT_PERCENT` (`0` disables).
+    pub fn memory_evict_high_watermark_percent(&self) -> f64 {
+        if let Ok(raw) = std::env::var("BOTSEAT_MEMORY_EVICT_PERCENT")
+            && let Ok(v) = raw.trim().parse::<f64>()
+            && v.is_finite()
+            && v >= 0.0
+        {
+            return v;
+        }
+        78.0
+    }
+
+    /// Combined set of bot IDs that MUST NOT be evicted right now (active agent runs, active
+    /// human VNC viewers, active human takeover leases, plus an optional incoming `reserve_bot`).
+    pub async fn protected_desktop_bot_ids(&self, reserve_bot: Option<&str>) -> BTreeSet<String> {
+        let mut protected = self.screens.protected_bot_ids();
+        protected.extend(self.active_run_bot_ids().await);
+        if let Some(bot) = reserve_bot {
+            protected.insert(bot.to_owned());
+        }
+        protected
+    }
+
+    /// Proactively shed LRU unprotected Chromium/desktop slots when launching a new slot would
+    /// exceed `max_active_desktops` or when container memory is above the high watermark.
+    pub async fn evict_for_pressure_or_cap(&self, reserve_for_bot: Option<&str>) {
+        let max_slots = self.max_active_desktops();
+        let high_watermark = self.memory_evict_high_watermark_percent();
+        let active_cnt = self.screens.active_and_launching_count();
+        let mem_pct = self.telemetry.sample().resources.memory_percent;
+
+        let incoming = usize::from(reserve_for_bot.is_some());
+        let projected_cnt = active_cnt.saturating_add(incoming);
+        let over_cap = max_slots > 0 && projected_cnt > max_slots;
+        let over_mem = high_watermark > 0.0 && mem_pct >= high_watermark;
+        if !over_cap && !over_mem {
+            return;
+        }
+
+        let protected = self.protected_desktop_bot_ids(reserve_for_bot).await;
+        // Under memory pressure alone (not over slot cap), first try evicting one LRU Chromium
+        // instance before tearing down an entire desktop slot.
+        if over_mem
+            && !over_cap
+            && let Some(evicted_bot) = self.browser_runtime.evict_lru_instance(&protected).await
+        {
+            tracing::info!(
+                bot_id = %evicted_bot,
+                memory_percent = mem_pct,
+                high_watermark,
+                "Shed LRU Chromium under memory pressure"
+            );
+            return;
+        }
+
+        let slots_to_evict = if over_cap {
+            projected_cnt.saturating_sub(max_slots).max(1)
+        } else {
+            1
+        };
+        let reaping = self
+            .screens
+            .begin_evict_lru_slots(slots_to_evict, &protected);
+        for slot_guard in reaping {
+            let bot_id = slot_guard.bot_id().to_owned();
+            let _ = self.browser_runtime.stop_bot(&bot_id).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = slot_guard.finish();
+            })
+            .await;
+            tracing::info!(
+                bot_id = %bot_id,
+                memory_percent = mem_pct,
+                max_slots,
+                "Evicted LRU virtual desktop slot for resource cap/pressure"
+            );
+        }
     }
 
     pub async fn cancel_active_runs(&self, bot_ids: Option<&[String]>) -> Vec<String> {
@@ -1620,12 +1724,24 @@ async fn ensure_screen_with_authority(
     profile_mode: BrowserProfileMode,
     desktop_required: bool,
 ) -> Result<crate::screen::ScreenSession, CoreError> {
-    let existed = state.screens.get_screen(bot_id).is_some();
+    let existed_or_launching = state.screens.is_active_or_launching(bot_id);
+    if !existed_or_launching && desktop_required {
+        state.evict_for_pressure_or_cap(Some(bot_id)).await;
+    }
     let display = state.display_settings.get().await;
-    let session = state
-        .screens
-        .ensure_screen(bot_id, display, profile_mode, desktop_required)?;
-    if !existed && session.browser_profile_mode == BrowserProfileMode::Shared {
+    let screens = Arc::clone(&state.screens);
+    let bot_id_owned = bot_id.to_owned();
+    let session = tokio::task::spawn_blocking(move || {
+        screens.ensure_screen(&bot_id_owned, display, profile_mode, desktop_required)
+    })
+    .await
+    .map_err(|e| {
+        CoreError::unavailable(
+            "screen_spawn_failed",
+            format!("screen spawn task failed: {e}"),
+        )
+    })??;
+    if !existed_or_launching && session.browser_profile_mode == BrowserProfileMode::Shared {
         let _ = state.profile_authority.hydrate_slot(
             FsPath::new(&session.browser_profile_dir),
             BrowserProfileMode::Shared,
@@ -1662,7 +1778,11 @@ async fn delete_screen(
     }
     let prior = state.screens.get_screen(&bot_id);
     let _ = state.browser_runtime.stop_bot(&bot_id).await;
-    let destroyed = state.screens.destroy_screen(&bot_id);
+    let screens = Arc::clone(&state.screens);
+    let bot_id_owned = bot_id.clone();
+    let destroyed = tokio::task::spawn_blocking(move || screens.destroy_screen(&bot_id_owned))
+        .await
+        .unwrap_or(false);
     if destroyed
         && let Some(session) = prior
         && session.browser_profile_mode == BrowserProfileMode::Shared
@@ -2034,6 +2154,25 @@ fn default_browser_bot_id() -> String {
     "default".to_owned()
 }
 
+/// Pick a local ephemeral port strictly outside the desktop slot debug port range
+/// (`BROWSER_DEBUG_PORT_BASE..BROWSER_DEBUG_PORT_BASE+MAX_SCREENS`) so headless Chromium
+/// instances never collide with or sweep a desktop slot's Chromium.
+fn allocate_headless_debug_port() -> u16 {
+    let slot_range = BROWSER_DEBUG_PORT_BASE
+        ..BROWSER_DEBUG_PORT_BASE.saturating_add(crate::screen::broker::MAX_SCREENS);
+    for _ in 0..8 {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0))
+            && let Ok(addr) = listener.local_addr()
+        {
+            let port = addr.port();
+            if !slot_range.contains(&port) {
+                return port;
+            }
+        }
+    }
+    BROWSER_DEBUG_PORT_BASE.saturating_add(crate::screen::broker::MAX_SCREENS)
+}
+
 async fn post_browser_call(
     State(state): State<ComputerAppState>,
     headers: HeaderMap,
@@ -2043,14 +2182,18 @@ async fn post_browser_call(
         return core_error_response(e);
     }
     let profile_mode = header_browser_profile_mode(&headers).unwrap_or(BrowserProfileMode::Shared);
-    if state.screens.get_screen(&req.bot_id).is_none() && header_desktop_required(&headers) {
-        let _ = ensure_screen_with_authority(&state, &req.bot_id, profile_mode, true).await;
+    let desktop_required = header_desktop_required(&headers);
+    if state.screens.get_screen(&req.bot_id).is_none()
+        && desktop_required
+        && let Err(e) = ensure_screen_with_authority(&state, &req.bot_id, profile_mode, true).await
+    {
+        return core_error_response(e);
     }
     let session = state.screens.get_screen(&req.bot_id);
     let debug_port = session
         .as_ref()
         .map(|s| s.browser_debug_port)
-        .unwrap_or(BROWSER_DEBUG_PORT_BASE);
+        .unwrap_or_else(allocate_headless_debug_port);
     let display = session
         .as_ref()
         .filter(|s| s.live_x11)
@@ -2063,7 +2206,7 @@ async fn post_browser_call(
         .as_ref()
         .map(|s| PathBuf::from(&s.browser_profile_dir))
         .unwrap_or_else(|| {
-            crate::screen::broker::resolve_slot_browser_profile_dir(&req.bot_id, 0, effective_mode)
+            crate::screen::broker::resolve_headless_browser_profile_dir(&req.bot_id)
         });
 
     let tool_req = BrowserToolRequest {
