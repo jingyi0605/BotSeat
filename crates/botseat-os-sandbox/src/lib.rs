@@ -12,7 +12,12 @@ pub mod launcher;
 pub mod platform;
 pub mod probe;
 pub mod proxy;
+pub mod workspace_storage;
 
 pub use launcher::{OsSandboxLauncher, OsSandboxSpawnSpec, SandboxedChild};
 pub use probe::{OsSandboxProbeReport, probe_os_sandbox};
 pub use proxy::{OsSandboxNetworkProxy, ProxyHandle};
+pub use workspace_storage::{
+    OsSandboxCleanupReport, OsSandboxDirStats, OsSandboxWorkspaceStats,
+    cleanup_os_sandbox_artifacts_sync, measure_os_sandbox_workspace_sync,
+};

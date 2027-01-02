@@ -32,6 +32,7 @@ pub mod session_reference;
 pub mod space;
 pub mod space_env;
 pub mod storage;
+pub mod storage_policy;
 pub mod subagent;
 pub mod task_overview;
 pub mod tool_contracts;
