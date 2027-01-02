@@ -751,6 +751,118 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
         "block"
     );
 
+    // 8c. Batch permission and loading-mode endpoints atomically update multiple tools without clobbering siblings or other owners
+    let (st_batch_perm, batch_perm) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/plugins/tool-catalog/permissions",
+        &cookie,
+        Some(json!({
+            "toolIds": ["notion:search", "notion:create_page", " notion:search ", ""],
+            "mode": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st_batch_perm, StatusCode::OK);
+    assert_eq!(batch_perm["ok"], true);
+    assert_eq!(batch_perm["updatedCount"], 2);
+    assert_eq!(batch_perm["mode"], "allow");
+
+    let (r_batch_pin_a, r_batch_pin_b) = tokio::join!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/api/v0/plugins/tool-catalog/pins",
+            &cookie,
+            Some(json!({
+                "toolIds": ["notion:search", "notion:create_page"],
+                "mode": "lazy"
+            })),
+        ),
+        send_json(
+            &app,
+            Method::PUT,
+            "/api/v0/plugins/tool-catalog/pins",
+            &cookie,
+            Some(json!({
+                "toolIds": ["slack:post_message"],
+                "mode": "pin"
+            })),
+        ),
+    );
+    assert_eq!(r_batch_pin_a.0, StatusCode::OK);
+    assert_eq!(r_batch_pin_a.1["ok"], true);
+    assert_eq!(r_batch_pin_a.1["updatedCount"], 2);
+    assert_eq!(r_batch_pin_b.0, StatusCode::OK);
+    assert_eq!(r_batch_pin_b.1["ok"], true);
+    assert_eq!(r_batch_pin_b.1["updatedCount"], 1);
+
+    let tc_after_batch = IdentityRepo::new(app.pool.clone())
+        .get_setting(botseat_core::enums::SettingsNamespace::ToolCatalog)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["permissions"]["demo:tool_a"],
+        "allow"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["permissions"]["notion:search"],
+        "allow"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["permissions"]["notion:create_page"],
+        "allow"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["other-user-s10"]["permissions"]["demo:tool_b"],
+        "block"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["lazyCatalog"]["pinOverrides"]["notion:search"],
+        "lazy"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["lazyCatalog"]["pinOverrides"]["notion:create_page"],
+        "lazy"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["lazyCatalog"]["pinOverrides"]["slack:post_message"],
+        "pin"
+    );
+    assert_eq!(
+        tc_after_batch.value["owners"]["owner-s10-srv"]["lazyCatalog"]["threshold"],
+        15
+    );
+
+    // Batch reset back to auto removes pin overrides while keeping untouched pins
+    let (st_batch_auto, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/plugins/tool-catalog/pins",
+        &cookie,
+        Some(json!({
+            "toolIds": ["notion:search", "notion:create_page"],
+            "mode": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st_batch_auto, StatusCode::OK);
+    let tc_after_auto = IdentityRepo::new(app.pool.clone())
+        .get_setting(botseat_core::enums::SettingsNamespace::ToolCatalog)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tc_after_auto.value["owners"]["owner-s10-srv"]["lazyCatalog"]["pinOverrides"]
+            .get("notion:search")
+            .is_none()
+    );
+    assert_eq!(
+        tc_after_auto.value["owners"]["owner-s10-srv"]["lazyCatalog"]["pinOverrides"]["demo:tool_a"],
+        "pin"
+    );
+
     // LazyToolCatalog view with low threshold=2 folds remaining tools into 3 meta-tools
     let (st_cat, cat_res) = send_json(
         &app,

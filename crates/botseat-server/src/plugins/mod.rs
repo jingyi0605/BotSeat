@@ -482,6 +482,125 @@ pub async fn save_owner_lazy_catalog_config(
     Ok(cfg_val)
 }
 
+/// Atomically persist one or more per-owner `ToolPinMode` overrides (and optional threshold)
+/// into `system_settings(namespace = 'tool_catalog')` using a single PostgreSQL
+/// `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` statement (zero lost updates under concurrency).
+pub async fn save_owner_tool_pin_overrides(
+    pool: &PgPool,
+    owner_user_id: &str,
+    tool_ids: &[String],
+    mode: botseat_plugins::lazy_catalog::ToolPinMode,
+    threshold: Option<usize>,
+) -> ApiResult<Value> {
+    let default_threshold = LazyCatalogConfig::default().threshold as i64;
+    let next_threshold = threshold.map(|t| t.max(1) as i64);
+
+    let mut clean_ids: Vec<String> = Vec::with_capacity(tool_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(tool_ids.len());
+    for raw in tool_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            clean_ids.push(trimmed.to_string());
+        }
+    }
+
+    let is_auto = mode == botseat_plugins::lazy_catalog::ToolPinMode::Auto;
+    let patch_val = if is_auto {
+        json!({})
+    } else {
+        let mode_val = serde_json::to_value(mode).unwrap_or_else(|_| json!("auto"));
+        let mut patch = serde_json::Map::with_capacity(clean_ids.len());
+        for id in &clean_ids {
+            patch.insert(id.clone(), mode_val.clone());
+        }
+        Value::Object(patch)
+    };
+    let remove_keys: Vec<String> = if is_auto { clean_ids } else { Vec::new() };
+
+    let row: (Value,) = sqlx::query_as(
+        r#"
+        INSERT INTO system_settings (namespace, value, updated_at)
+        VALUES (
+            $1,
+            jsonb_build_object(
+                'owners',
+                jsonb_build_object(
+                    $2::text,
+                    jsonb_build_object(
+                        'lazyCatalog',
+                        jsonb_build_object(
+                            'threshold', COALESCE($5::bigint, $6::bigint),
+                            'pinOverrides', $3::jsonb
+                        )
+                    )
+                )
+            ),
+            now()
+        )
+        ON CONFLICT (namespace) DO UPDATE SET
+            value = jsonb_set(
+                CASE
+                    WHEN jsonb_typeof(system_settings.value) = 'object'
+                         AND jsonb_typeof(system_settings.value->'owners') = 'object'
+                    THEN system_settings.value
+                    ELSE jsonb_build_object('owners', '{}'::jsonb)
+                END,
+                ARRAY['owners', $2::text],
+                COALESCE(
+                    CASE
+                        WHEN jsonb_typeof(system_settings.value->'owners'->$2::text) = 'object'
+                        THEN system_settings.value->'owners'->$2::text
+                        ELSE '{}'::jsonb
+                    END,
+                    '{}'::jsonb
+                ) || jsonb_build_object(
+                    'lazyCatalog',
+                    COALESCE(
+                        CASE
+                            WHEN jsonb_typeof(system_settings.value->'owners'->$2::text->'lazyCatalog') = 'object'
+                            THEN system_settings.value->'owners'->$2::text->'lazyCatalog'
+                            ELSE '{}'::jsonb
+                        END,
+                        '{}'::jsonb
+                    )
+                    || jsonb_build_object(
+                        'threshold',
+                        CASE
+                            WHEN $5::bigint IS NOT NULL THEN to_jsonb($5::bigint)
+                            WHEN jsonb_typeof(system_settings.value->'owners'->$2::text->'lazyCatalog'->'threshold') = 'number'
+                            THEN system_settings.value->'owners'->$2::text->'lazyCatalog'->'threshold'
+                            ELSE to_jsonb($6::bigint)
+                        END,
+                        'pinOverrides',
+                        (
+                            COALESCE(
+                                CASE
+                                    WHEN jsonb_typeof(system_settings.value->'owners'->$2::text->'lazyCatalog'->'pinOverrides') = 'object'
+                                    THEN system_settings.value->'owners'->$2::text->'lazyCatalog'->'pinOverrides'
+                                    ELSE '{}'::jsonb
+                                END,
+                                '{}'::jsonb
+                            ) - $4::text[]
+                        ) || $3::jsonb
+                    )
+                ),
+                true
+            ),
+            updated_at = now()
+        RETURNING value->'owners'->$2::text->'lazyCatalog'
+        "#,
+    )
+    .bind(SettingsNamespace::ToolCatalog.as_str())
+    .bind(owner_user_id)
+    .bind(&patch_val)
+    .bind(&remove_keys)
+    .bind(next_threshold)
+    .bind(default_threshold)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0)
+}
+
 /// Resolve or materialize the on-disk content-addressed root directory (`PLUGIN_ROOT`)
 /// for an installed plugin package (`Spec 010.6`). Returns `None` for manifest-only/built-in plugins.
 pub async fn resolve_installed_package_root(
@@ -664,15 +783,27 @@ pub async fn resolve_persistent_connector_transport(
     Ok(Some(transport))
 }
 
-/// Atomically persist a per-owner `ToolPermissionMode` override into `system_settings(namespace = 'tool_catalog')`
-/// using a single PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` with `jsonb_set` (zero lost updates under concurrency, `P2-1`).
-pub async fn save_owner_tool_permission(
+/// Atomically persist one or more per-owner `ToolPermissionMode` overrides into
+/// `system_settings(namespace = 'tool_catalog')` using a single PostgreSQL
+/// `INSERT ... ON CONFLICT DO UPDATE` with JSONB merge (`||`) (zero lost updates under concurrency).
+pub async fn save_owner_tool_permissions(
     pool: &PgPool,
     owner_user_id: &str,
-    tool_id: &str,
-    mode: ToolPermissionMode,
+    updates: &[(String, ToolPermissionMode)],
 ) -> ApiResult<()> {
-    let mode_val = serde_json::to_value(mode).unwrap_or_else(|_| json!("ask"));
+    let mut patch = serde_json::Map::with_capacity(updates.len());
+    for (tool_id, mode) in updates {
+        let trimmed = tool_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mode_val = serde_json::to_value(mode).unwrap_or_else(|_| json!("ask"));
+        patch.insert(trimmed.to_string(), mode_val);
+    }
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let patch_val = Value::Object(patch);
     sqlx::query(
         r#"
         INSERT INTO system_settings (namespace, value, updated_at)
@@ -682,7 +813,7 @@ pub async fn save_owner_tool_permission(
                 'owners',
                 jsonb_build_object(
                     $2::text,
-                    jsonb_build_object('permissions', jsonb_build_object($3::text, $4::jsonb))
+                    jsonb_build_object('permissions', $3::jsonb)
                 )
             ),
             now()
@@ -712,7 +843,7 @@ pub async fn save_owner_tool_permission(
                             ELSE '{}'::jsonb
                         END,
                         '{}'::jsonb
-                    ) || jsonb_build_object($3::text, $4::jsonb)
+                    ) || $3::jsonb
                 ),
                 true
             ),
@@ -721,11 +852,21 @@ pub async fn save_owner_tool_permission(
     )
     .bind(SettingsNamespace::ToolCatalog.as_str())
     .bind(owner_user_id)
-    .bind(tool_id)
-    .bind(&mode_val)
+    .bind(&patch_val)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Atomically persist a per-owner `ToolPermissionMode` override into `system_settings(namespace = 'tool_catalog')`
+/// using a single PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` with `jsonb_set` (zero lost updates under concurrency, `P2-1`).
+pub async fn save_owner_tool_permission(
+    pool: &PgPool,
+    owner_user_id: &str,
+    tool_id: &str,
+    mode: ToolPermissionMode,
+) -> ApiResult<()> {
+    save_owner_tool_permissions(pool, owner_user_id, &[(tool_id.to_string(), mode)]).await
 }
 
 /// Clear every per-owner tool approval and loading-mode override so all plugin tools
@@ -1347,8 +1488,16 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
             put(webhooks_and_catalog::set_tool_pin_override),
         )
         .route(
+            "/api/plugins/tool-catalog/pins",
+            put(webhooks_and_catalog::set_tool_pin_overrides_batch),
+        )
+        .route(
             "/api/plugins/tool-catalog/permission",
             put(webhooks_and_catalog::set_tool_permission_override),
+        )
+        .route(
+            "/api/plugins/tool-catalog/permissions",
+            put(webhooks_and_catalog::set_tool_permission_overrides_batch),
         )
         .route(
             "/api/plugins/tool-catalog/reset",
