@@ -8,6 +8,7 @@ import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
+import '../chat/a2a_timeline.dart';
 import '../settings/shell_kit.dart';
 
 enum _SearchScope { all, channels, messages, library }
@@ -65,7 +66,8 @@ class _MessageSearchScreenState extends State<MessageSearchScreen> {
         ? <ChatMessage>[
             for (final c in controller.conversations)
               for (final m in controller.messagesFor(c.id))
-                if (m.text.zh.isNotEmpty &&
+                if (!isA2AMessage(m) &&
+                    m.text.zh.isNotEmpty &&
                     (q.isEmpty || m.text.zh.toLowerCase().contains(q) || m.text.en.toLowerCase().contains(q)))
                   m,
           ]

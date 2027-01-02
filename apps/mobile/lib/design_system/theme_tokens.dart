@@ -951,4 +951,5 @@ abstract final class BotSeatIcons {
   static const IconData outbox = IconData(0xf247, fontFamily: _f);
   static const IconData shield = IconData(0xf379, fontFamily: _f);
   static const IconData image = IconData(0xf120, fontFamily: _f);
+  static const IconData swapHoriz = IconData(0xf01fa, fontFamily: _f);
 }
