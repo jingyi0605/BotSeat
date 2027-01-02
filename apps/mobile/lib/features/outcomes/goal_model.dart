@@ -160,6 +160,9 @@ GroupedOutcomes groupOutcomesLikeDesktop(List<OutcomeRecord> rows, DateTime now)
     return p != 0 ? p : compareWhen(a, b);
   });
 
+  DateTime recencyTime(OutcomeRecord o) => o.updatedAt ?? outcomeWhenDate(o) ?? DateTime.fromMillisecondsSinceEpoch(0);
+  inProgress.sort((a, b) => recencyTime(b).compareTo(recencyTime(a)));
+
   final attendingIds = needsMe.map((o) => o.id).toSet();
   final upcoming = rows.where((o) {
     if (isFinishedOutcome(o) || attendingIds.contains(o.id)) return false;
@@ -306,13 +309,86 @@ LocalizedText outcomeKindLabel(String kind) => switch (kind) {
       _ => const LocalizedText('目标', 'Goal'),
     };
 
-/// Maps a server `GET /api/v0/outcomes` summary or detail JSON object to
-/// [OutcomeRecord], matching desktop's `outcomeRecord` + `resolveHumanAttention`.
-OutcomeRecord parseOutcomeRecordFromWire(Map o) {
+/// Sorts plugin work items newest-first by `updatedAt DESC` so "In progress"
+/// and "Recently completed" always show the latest activity at the top.
+List<PluginWorkItem> sortPluginWorkLatestFirst(Iterable<PluginWorkItem> items) {
+  final list = items.toList(growable: false)
+    ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+  return list;
+}
+
+/// Verified contract revision awaiting approval (matches desktop `approvalTarget`).
+/// Returns `null` when the planner is still revising or no proposal is pending.
+int? outcomeApprovalTarget(OutcomeRecord o) {
+  if (isPlanningOutcome(o)) return null;
+  if (o.isDetailSnapshot) {
+    if (o.contractRevisionStatus != 'pending_approval') return null;
+    if (o.pendingContractRevision != null && o.pendingContractRevision != o.latestRevision.number) {
+      return null;
+    }
+    return o.latestRevision.number;
+  }
+  if ((o.pendingContractRevision ?? 0) > 0) return o.pendingContractRevision;
+  if (o.contractRevisionStatus == 'pending_approval') return o.latestRevision.number;
+  if (const <String>{'contract_review', 'pending_approval'}.contains(o.rawStatus)) {
+    return o.latestRevision.number;
+  }
+  return null;
+}
+
+/// Computes the next due date for a postpone preset without ever moving an
+/// existing later due date earlier ("延期不提前原期限").
+DateTime postponeDateForOption(DateTime now, PostponeOption option, DateTime? currentDue) {
+  final base = currentDue ?? DateTime(now.year, now.month, now.day, 23, 59, 59);
+  final candidate = option.apply(now, base);
+  if (currentDue == null) return candidate;
+  return candidate.isAfter(currentDue) ? candidate : currentDue;
+}
+
+/// Localized work-item status label matching desktop `workStatuses`.
+LocalizedText workItemStatusLabel(String rawStatus) {
+  return switch (rawStatus.toLowerCase()) {
+    'queued' || 'pending' => const LocalizedText('稍后开始', 'Queued'),
+    'ready' => const LocalizedText('已就绪', 'Ready'),
+    'todo' => const LocalizedText('待办', 'To-do'),
+    'running' || 'in_progress' => const LocalizedText('进行中', 'In progress'),
+    'submitted' || 'review_pending' => const LocalizedText('待审核', 'Pending review'),
+    'paused' => const LocalizedText('已暂停', 'Paused'),
+    'failed' => const LocalizedText('异常', 'Failed'),
+    'rejected' => const LocalizedText('已驳回', 'Rejected'),
+    'cancelled' => const LocalizedText('已取消', 'Cancelled'),
+    'completed' || 'accepted' || 'done' => const LocalizedText('已完成', 'Done'),
+    'scheduled' => const LocalizedText('定时开始', 'Scheduled'),
+    'waiting_dependency' || 'waiting_human' => const LocalizedText('等待前置', 'Waiting'),
+    _ => const LocalizedText('等待中', 'Waiting'),
+  };
+}
+
+/// Whether a human work item can submit a receipt (`'receipt'`) or be restarted
+/// (`'restart'`) right now (matches desktop `humanActionMode`).
+String? workItemHumanActionMode(OutcomeRecord o, WorkItemRecord wi) {
+  if (!wi.isHuman) return null;
+  if (wi.pendingReceiptId != null && wi.pendingReceiptId!.isNotEmpty) return null;
+  if (const <String>{'completed', 'accepted', 'cancelled', 'done'}.contains(wi.status)) {
+    return null;
+  }
+  final effective = (wi.displayState ?? wi.status).toLowerCase();
+  return switch (effective) {
+    'ready' || 'pending' || 'in_progress' || 'paused' => 'receipt',
+    'rejected' => 'restart',
+    _ => null,
+  };
+}
+
+/// Maps a server `GET /api/v0/outcomes` summary or `GET /api/v0/outcomes/{id}`
+/// detail JSON object to [OutcomeRecord], matching desktop's `outcomeRecord` +
+/// `resolveHumanAttention` + `criterionReview`.
+OutcomeRecord parseOutcomeRecordFromWire(Map o, {OutcomeRecord? existing}) {
   final id = (o['id'] ?? '').toString();
   final kind = (o['kind'] ?? 'standard').toString();
   final rawTitle = (o['title'] ?? '未命名目标').toString();
-  final summary = o['summary']?.toString() ?? o['description']?.toString();
+  final description = o['description']?.toString();
+  final summary = o['summary']?.toString() ?? description;
   final botId = (o['botId'] ?? o['leadBotId'] ?? '').toString();
   final currentContractRev = (o['currentContractRevision'] as num?)?.toInt() ?? 0;
   final pendingContractRev = (o['pendingContractRevision'] as num?)?.toInt();
@@ -323,13 +399,15 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
   final triageStatus = o['triageStatus']?.toString();
   final urgency = o['urgency']?.toString();
   final parentOutcomeId = o['parentOutcomeId']?.toString();
+  final prereviewTurnId = (o['prereviewTurnId'] ?? o['prereview_turn_id'])?.toString();
+  final isDetailSnapshot = o.containsKey('revisionsCount') || o.containsKey('workItems') || o.containsKey('criteria');
   final tags = (o['tags'] as List? ?? const <dynamic>[]).map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
 
   // Resolve active vs awaiting proposal revision (matches desktop `withProposal`).
   final rawContractRev = o['contractRevision'] is Map ? o['contractRevision'] as Map : null;
   final rawProposal = o['proposal'] is Map ? o['proposal'] as Map : null;
-  final effectiveRev =
-      (rawProposal != null && rawProposal['id'] != rawContractRev?['id']) ? rawProposal : rawContractRev;
+  final useProposal = rawProposal != null && rawProposal['id'] != rawContractRev?['id'];
+  final effectiveRev = useProposal ? rawProposal : rawContractRev;
   final contractRevStatus = effectiveRev?['status']?.toString();
 
   final rawWorkItems = (o['workItems'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
@@ -385,6 +463,85 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
   final updatedAt = parseOutcomeDate(o['updatedAt']?.toString());
   final acceptedAt = parseOutcomeDate(o['acceptedAt']?.toString());
 
+  // Parse work items (plus owner-created proposal `deliverables.plan` fallback).
+  final planKeyToTitle = <String, String>{};
+  for (final w in revWorkItems) {
+    final pk = w['planKey']?.toString();
+    final t = w['title']?.toString();
+    if (pk != null && pk.isNotEmpty && t != null && t.isNotEmpty) {
+      planKeyToTitle[pk] = t;
+    }
+  }
+  final parsedWorkItems = <WorkItemRecord>[];
+  for (final w in revWorkItems) {
+    final wid = (w['id'] ?? '').toString();
+    if (wid.isEmpty) continue;
+    final deps = (w['dependsOn'] as List? ?? const <dynamic>[])
+        .map((k) => planKeyToTitle[k.toString()] ?? k.toString())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final wiTitle = (w['title'] ?? w['planKey'] ?? '工作项').toString();
+    final wiInstructions = w['instructions']?.toString();
+    final wiSummary = (w['statusReason'] ?? wiInstructions ?? '').toString();
+    final prevWi = existing?.workItems.where((x) => x.id == wid).firstOrNull;
+    parsedWorkItems.add(
+      WorkItemRecord(
+        id: wid,
+        outcomeId: id,
+        title: LocalizedText.same(wiTitle),
+        executorType: (w['executorType'] ?? w['executor_type'] ?? 'bot').toString().toLowerCase(),
+        status: (w['status'] ?? 'pending').toString().toLowerCase(),
+        displayState: w['displayState']?.toString().toLowerCase(),
+        botId: w['botId']?.toString(),
+        summary: LocalizedText.same(wiSummary),
+        dueAt: parseOutcomeDate(w['dueAt']?.toString()),
+        scheduledAt: parseOutcomeDate(w['scheduledAt']?.toString()),
+        instructions: wiInstructions,
+        prerequisites: deps,
+        pendingReceiptId: prevWi?.pendingReceiptId,
+        receipt: prevWi?.receipt,
+      ),
+    );
+  }
+  if (parsedWorkItems.isEmpty && contractRevStatus == 'pending_approval') {
+    final deliverables = effectiveRev?['deliverables'];
+    final plan = deliverables is Map ? deliverables['plan'] : null;
+    if (plan is List) {
+      final planTitles = <String, String>{};
+      for (final t in plan.whereType<Map>()) {
+        final k = t['key']?.toString();
+        final title = t['title']?.toString();
+        if (k != null && k.isNotEmpty && title != null && title.isNotEmpty) {
+          planTitles[k] = title;
+        }
+      }
+      for (final t in plan.whereType<Map>()) {
+        final key = (t['key'] ?? '').toString();
+        final title = (t['title'] ?? '').toString();
+        if (key.isEmpty || title.isEmpty) continue;
+        final deps = (t['dependsOn'] as List? ?? const <dynamic>[])
+            .map((k) => planTitles[k.toString()] ?? k.toString())
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false);
+        parsedWorkItems.add(
+          WorkItemRecord(
+            id: 'plan:$key',
+            outcomeId: id,
+            title: LocalizedText.same(title),
+            executorType: (t['executorType'] ?? 'bot').toString().toLowerCase(),
+            status: 'todo',
+            botId: t['botId']?.toString(),
+            summary: LocalizedText.same((t['instructions'] ?? '').toString()),
+            dueAt: parseOutcomeDate(t['dueAt']?.toString()),
+            scheduledAt: parseOutcomeDate(t['startAt']?.toString()),
+            instructions: t['instructions']?.toString(),
+            prerequisites: deps,
+          ),
+        );
+      }
+    }
+  }
+
   final totalWork = revWorkItems.length;
   final doneWork = revWorkItems
       .where((w) => const <String>{'completed', 'accepted', 'cancelled', 'done'}.contains(w['status']))
@@ -396,11 +553,54 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
   final revNumber = (effectiveRev?['revision'] as num?)?.toInt() ??
       ((pendingContractRev != null && pendingContractRev > currentContractRev) ? pendingContractRev : currentContractRev);
   final goalStatement = effectiveRev?['goalStatement']?.toString() ?? summary ?? '';
+  final rawCriteria = (useProposal
+          ? (effectiveRev?['criteria'] as List? ?? const <dynamic>[])
+          : (o['criteria'] as List? ?? effectiveRev?['criteria'] as List? ?? const <dynamic>[]))
+      .whereType<Map>()
+      .toList();
+  final rawReviews = useProposal ? const <Map>[] : (o['reviews'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
+  final rawEvidence =
+      useProposal ? const <Map>[] : (o['evidence'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
+
   final clauses = <LocalizedText>[];
-  final rawCriteria = (o['criteria'] as List? ?? effectiveRev?['criteria'] as List? ?? const <dynamic>[]).whereType<Map>();
+  final parsedCriteria = <OutcomeCriterionRecord>[];
   for (final c in rawCriteria) {
+    final cid = (c['id'] ?? '').toString();
     final stmt = (c['statement'] ?? '').toString().trim();
     if (stmt.isNotEmpty) clauses.add(LocalizedText.same(stmt));
+    if (cid.isEmpty && stmt.isEmpty) continue;
+    final matchingReviews = rawReviews
+        .where((r) => (r['criterion_id'] ?? r['criterionId'])?.toString() == cid)
+        .toList()
+      ..sort((a, b) => ((b['sequence'] as num?)?.toInt() ?? 0).compareTo((a['sequence'] as num?)?.toInt() ?? 0));
+    final latestResult = matchingReviews.isNotEmpty ? matchingReviews.first['result']?.toString() : null;
+    final evIds = rawEvidence
+        .where((e) {
+          final ecid = (e['criterion_id'] ?? e['criterionId'])?.toString();
+          final cred = (e['credibility'] ?? '').toString();
+          return ecid == cid &&
+              const <String>{'human_confirmed', 'deterministic_check', 'external_record'}.contains(cred);
+        })
+        .map((e) => (e['id'] ?? '').toString())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final req = c['required'] != false;
+    final method = (c['verification_method'] ?? c['verificationMethod'])?.toString();
+    final missingEvidence = req &&
+        method == 'deterministic_check' &&
+        evIds.isEmpty &&
+        latestResult != 'WAIVED_BY_APPROVED_CHANGE';
+    parsedCriteria.add(
+      OutcomeCriterionRecord(
+        id: cid,
+        statement: stmt,
+        required: req,
+        verificationMethod: method,
+        latestResult: latestResult,
+        evidenceIds: evIds,
+        missingEvidence: missingEvidence,
+      ),
+    );
   }
   if (clauses.isEmpty && goalStatement.trim().isNotEmpty && goalStatement.trim() != rawTitle.trim()) {
     clauses.add(LocalizedText.same(goalStatement.trim()));
@@ -415,7 +615,7 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
 
   // Map evidence items if present in detail payload.
   final evidence = <EvidenceItem>[];
-  for (final e in (o['evidence'] as List? ?? const <dynamic>[]).whereType<Map>()) {
+  for (final e in rawEvidence) {
     final cred = (e['credibility'] ?? '').toString();
     final level = switch (cred) {
       'deterministic_check' => CredibilityLevel.verified,
@@ -427,6 +627,7 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
     evidence.add(
       EvidenceItem(
         id: (e['id'] ?? 'ev-${evidence.length}').toString(),
+        criterionId: (e['criterion_id'] ?? e['criterionId'])?.toString(),
         title: LocalizedText.same((e['source_type'] ?? e['sourceType'] ?? '证据').toString()),
         level: level,
         note: LocalizedText.same((e['content_summary'] ?? e['contentSummary'] ?? '').toString()),
@@ -434,22 +635,96 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
     );
   }
 
-  final phase = _phaseFromWireStatus(status, pendingContractRev: pendingContractRev, contractRevStatus: contractRevStatus);
+  // Map deliverables / outputs if present in detail payload.
+  final outputs = <OutcomeOutputRecord>[];
+  for (final out in (o['outputs'] as List? ?? const <dynamic>[]).whereType<Map>()) {
+    final oid = (out['id'] ?? 'out-${outputs.length}').toString();
+    outputs.add(
+      OutcomeOutputRecord(
+        id: oid,
+        workItemId: (out['work_item_id'] ?? out['workItemId'])?.toString(),
+        title: (out['title'] ?? '交付物 #${outputs.length + 1}').toString(),
+        content: out['content']?.toString(),
+        assetSha256: (out['asset_sha256'] ?? out['assetSha256'])?.toString(),
+      ),
+    );
+  }
+
+  // Map decisions if present in detail payload.
+  final decisions = <DecisionRecord>[];
+  for (final d in (o['decisions'] as List? ?? const <dynamic>[]).whereType<Map>()) {
+    final did = (d['id'] ?? '').toString();
+    if (did.isEmpty) continue;
+    final rawStatus = (d['status'] ?? 'open').toString().toLowerCase();
+    final dStatus = switch (rawStatus) {
+      'resolved' => DecisionStatus.resolved,
+      'withdrawn' || 'expired' => DecisionStatus.withdrawn,
+      _ => DecisionStatus.open,
+    };
+    final optsRaw = d['options'] as List? ?? const <dynamic>[];
+    final opts = <DecisionOption>[
+      for (final opt in optsRaw.whereType<Map>())
+        if ((opt['optionId'] ?? opt['option_id'] ?? opt['id'] ?? '').toString().isNotEmpty)
+          DecisionOption(
+            id: (opt['optionId'] ?? opt['option_id'] ?? opt['id']).toString(),
+            label: LocalizedText.same((opt['label'] ?? opt['title'] ?? opt['optionId'] ?? '').toString()),
+            hint: (opt['description'] ?? opt['hint'] ?? opt['resolutionEffect'])?.toString().trim().isNotEmpty == true
+                ? LocalizedText.same((opt['description'] ?? opt['hint'] ?? opt['resolutionEffect']).toString().trim())
+                : null,
+          ),
+    ];
+    final res = d['resolution'] is Map ? d['resolution'] as Map : null;
+    final problem = (d['problem_summary'] ?? d['problemSummary'] ?? d['title'] ?? rawTitle).toString();
+    final contextText = _buildDecisionContextText(d);
+    decisions.add(
+      DecisionRecord(
+        id: did,
+        outcomeId: id,
+        expectedContractRevision: currentContractRev,
+        title: LocalizedText.same(problem),
+        context: LocalizedText.same(contextText),
+        botId: botId.isEmpty ? null : botId,
+        options: opts,
+        status: dStatus,
+        chosenOptionId: (res?['optionId'] ?? res?['option_id'] ?? d['resolvedOptionId'] ?? d['resolved_option_id'])?.toString(),
+        rationale: (res?['customText'] ?? res?['custom_text'])?.toString(),
+      ),
+    );
+  }
+
+  final preserveDetail = !isDetailSnapshot && existing != null && existing.isDetailSnapshot;
+  final mergedContractRevStatus = preserveDetail ? (contractRevStatus ?? existing.contractRevisionStatus) : contractRevStatus;
+  final mergedRevisions = preserveDetail ? existing.revisions : revisions;
+  final mergedStepsDone = preserveDetail && totalWork == 0 ? existing.stepsDone : stepsDone;
+  final mergedStepsTotal = preserveDetail && totalWork == 0 ? existing.stepsTotal : stepsTotal;
+  final mergedContractRev = preserveDetail
+      ? existing.contractRevision
+      : (revNumber > 0 ? revNumber : (currentContractRev > 0 ? currentContractRev : 1));
+  final phase = _phaseFromWireStatus(
+    status,
+    pendingContractRev: pendingContractRev,
+    contractRevStatus: mergedContractRevStatus,
+  );
 
   return OutcomeRecord(
     id: id,
+    needsMeId: existing?.needsMeId,
     title: LocalizedText.same(rawTitle),
     botId: botId,
     phase: phase,
     origin: kind == 'todo' ? OutcomeOrigin.todo : OutcomeOrigin.planner,
     due: due,
-    stepsDone: stepsDone,
-    stepsTotal: stepsTotal,
-    revisions: revisions,
+    stepsDone: mergedStepsDone,
+    stepsTotal: mergedStepsTotal,
+    revisions: mergedRevisions,
     statusLine: summary != null && summary.trim().isNotEmpty ? LocalizedText.same(summary.trim()) : null,
     approvedRevision: currentContractRev > 0 ? currentContractRev : null,
     revising: planningActive,
-    evidence: evidence,
+    contractRevision: mergedContractRev,
+    prereviewTurnId: (prereviewTurnId != null && prereviewTurnId.isNotEmpty) ? prereviewTurnId : existing?.prereviewTurnId,
+    workItems: isDetailSnapshot ? parsedWorkItems : (preserveDetail ? existing.workItems : parsedWorkItems),
+    transcript: existing?.transcript ?? const <TranscriptEntry>[],
+    evidence: isDetailSnapshot ? evidence : (preserveDetail ? existing.evidence : evidence),
     kind: kind,
     rawStatus: status,
     dueAtRaw: dueAtRaw,
@@ -458,18 +733,40 @@ OutcomeRecord parseOutcomeRecordFromWire(Map o) {
     updatedAt: updatedAt,
     acceptedAt: acceptedAt,
     summary: summary,
+    description: description,
     urgency: urgency,
     parentOutcomeId: parentOutcomeId,
     triageStatus: triageStatus,
     currentContractRevision: currentContractRev,
     pendingContractRevision: pendingContractRev,
-    contractRevisionStatus: contractRevStatus,
+    contractRevisionStatus: mergedContractRevStatus,
     planningActive: planningActive,
     planningFailed: planningFailed,
     actionableHumanCount: actionableHumanCount,
     serverRevision: serverRev,
     tags: tags,
+    criteria: isDetailSnapshot ? parsedCriteria : (preserveDetail ? existing.criteria : parsedCriteria),
+    outputs: isDetailSnapshot ? outputs : (preserveDetail ? existing.outputs : outputs),
+    decisions: isDetailSnapshot ? decisions : (preserveDetail ? existing.decisions : decisions),
+    plannerTurns: existing?.plannerTurns ?? const <OutcomePlannerTurn>[],
+    isDetailSnapshot: isDetailSnapshot || preserveDetail,
   );
+}
+
+String _buildDecisionContextText(Map d) {
+  final direct = (d['context'] ?? d['summary'] ?? d['prompt'])?.toString().trim();
+  if (direct != null && direct.isNotEmpty) return direct;
+  final parts = <String>[
+    for (final key in const <String>[
+      'completed_summary',
+      'completedSummary',
+      'next_step_summary',
+      'nextStepSummary',
+      'recommendation',
+    ])
+      if (d[key] != null && d[key].toString().trim().isNotEmpty) d[key].toString().trim(),
+  ];
+  return parts.join('\n');
 }
 
 OutcomePhase _phaseFromWireStatus(

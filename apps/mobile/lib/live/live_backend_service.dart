@@ -49,7 +49,11 @@ class LiveBackendService extends ChangeNotifier {
   static LiveBackendService? maybeOf(AppController controller) => _attached[controller];
 
   final AppController controller;
-  late final LiveOutcomeGateway outcomes = LiveOutcomeGateway(controller: controller);
+  late final LiveOutcomeGateway outcomes = LiveOutcomeGateway(
+    controller: controller,
+    request: apiRequest,
+    onRefreshWorkspace: refreshOutcomes,
+  );
   late final LivePluginsGateway plugins = LivePluginsGateway(controller: controller);
   late final LivePushAndShareGateway pushAndShare = LivePushAndShareGateway(
     controller: controller,
@@ -83,6 +87,7 @@ class LiveBackendService extends ChangeNotifier {
   Timer? _refreshDebounce;
   bool _fullRefreshPending = false;
   bool _activityRefreshPending = false;
+  bool _scheduleRefreshPending = false;
   final _activityWatchers = <String, int>{};
   final _activityRequests = <String, Object>{};
 
@@ -542,6 +547,7 @@ class LiveBackendService extends ChangeNotifier {
     _refreshDebounce = null;
     _fullRefreshPending = false;
     _activityRefreshPending = false;
+    _scheduleRefreshPending = false;
     _activityRequests.clear();
     final projSub = _projSub;
     _projSub = null;
@@ -556,25 +562,34 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
-  void _scheduleRefresh({required bool full, bool activity = false}) {
+  void _scheduleRefresh({required bool full, bool activity = false, bool schedule = false}) {
     // A message arriving just after a run transition must not cancel its refresh.
     _fullRefreshPending |= full;
     _activityRefreshPending |= activity;
+    _scheduleRefreshPending |= schedule;
     _refreshDebounce ??= Timer(const Duration(milliseconds: 250), () async {
       _refreshDebounce = null;
       final refreshAll = _fullRefreshPending;
       final refreshActivity = _activityRefreshPending;
+      final refreshSched = _scheduleRefreshPending;
       _fullRefreshPending = false;
       _activityRefreshPending = false;
+      _scheduleRefreshPending = false;
       if (refreshAll) {
         await syncActiveSpace();
       } else {
-        if (refreshActivity) _refreshWatchedActivity();
+        if (refreshActivity) {
+          _refreshWatchedActivity();
+          await _syncActiveRuns();
+        }
         final active = _activeChannelId;
         if (active != null) {
           await loadChannelHistory(active);
         }
-        await _syncOutcomesAndPluginWork();
+        await _syncOutcomesAndPluginWork(includeActiveRuns: !refreshActivity);
+        if (refreshSched) {
+          await _syncSchedule();
+        }
         await syncOutboxFromCore();
       }
     });
@@ -702,6 +717,16 @@ class LiveBackendService extends ChangeNotifier {
       }
     } else if (delta.topic == 'snapshot.required') {
       _scheduleRefresh(full: true);
+    } else if (delta.topic.startsWith('goal.') ||
+        delta.topic == 'plugin_work.changed' ||
+        delta.topic == 'todo.updated') {
+      _scheduleRefresh(
+        activity: false,
+        full: false,
+        schedule: delta.topic == 'goal.schedule.changed' ||
+            delta.topic == 'goal.updated' ||
+            delta.topic == 'todo.updated',
+      );
     } else if (delta.topic.startsWith('message.') ||
         delta.topic.startsWith('channel.') ||
         activity ||
@@ -3547,60 +3572,47 @@ class LiveBackendService extends ChangeNotifier {
 
   /// Fetches full outcome detail (`GET /api/v0/outcomes/{id}`) and stores it
   /// in [OutcomesStore].
-  Future<OutcomeRecord?> fetchOutcomeDetail(String outcomeId) async {
-    if (!controller.isLive) return OutcomesStore.of(controller).outcomeById(outcomeId);
-    try {
-      final raw = await ffi.apiRequest(
-        method: 'GET',
-        apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}',
-      );
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return null;
-      final record = parseOutcomeRecordFromWire(decoded);
-      OutcomesStore.of(controller).upsertLiveOutcome(record);
-      return record;
-    } catch (err) {
-      debugPrint('[LiveBackendService] fetchOutcomeDetail($outcomeId) failed: $err');
-      return OutcomesStore.of(controller).outcomeById(outcomeId);
-    }
-  }
+  Future<OutcomeRecord?> fetchOutcomeDetail(String outcomeId) =>
+      outcomes.loadOutcomeDetail(OutcomesStore.of(controller), outcomeId);
 
-  Future<void> completeOutcomeTodo(String outcomeId) async {
+  Future<void> completeOutcomeTodo(String outcomeId, {int? expectedRevision}) async {
     if (!controller.isLive) return;
-    await ffi.apiRequest(
+    await apiRequest(
       method: 'POST',
       apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/actions',
       bodyJson: jsonEncode(<String, Object?>{
         'action': 'complete',
-        'clientRequestId': 'mob-complete-${DateTime.now().microsecondsSinceEpoch}',
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        'clientRequestId': _nextClientId('mob-complete'),
       }),
     );
     await _syncOutcomesAndPluginWork();
   }
 
-  Future<void> updateOutcomeDueDate(String outcomeId, DateTime due) async {
+  Future<void> updateOutcomeDueDate(String outcomeId, DateTime? due) async {
     if (!controller.isLive) return;
-    await ffi.apiRequest(
+    await apiRequest(
       method: 'PUT',
       apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/due',
       bodyJson: jsonEncode(<String, Object?>{
-        'dueAt': due.toUtc().toIso8601String(),
-        'clientRequestId': 'mob-due-${DateTime.now().microsecondsSinceEpoch}',
+        'dueAt': due?.toUtc().toIso8601String(),
+        'clientRequestId': _nextClientId('mob-due'),
       }),
     );
     await _syncOutcomesAndPluginWork();
   }
 
-  Future<void> convertOutcomeToGoal(String outcomeId, int expectedRevision) async {
+  Future<void> convertOutcomeToGoal(String outcomeId, int expectedRevision, {String? botId}) async {
     if (!controller.isLive) return;
-    await ffi.apiRequest(
+    await apiRequest(
       method: 'POST',
       apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/convert',
       bodyJson: jsonEncode(<String, Object?>{
         'targetKind': 'standard',
         'expectedRevision': expectedRevision,
+        if (botId != null && botId.isNotEmpty) 'botId': botId,
         'autoPlan': true,
-        'clientRequestId': 'mob-convert-${DateTime.now().microsecondsSinceEpoch}',
+        'clientRequestId': _nextClientId('mob-convert'),
       }),
     );
     await _syncOutcomesAndPluginWork();
@@ -3608,7 +3620,7 @@ class LiveBackendService extends ChangeNotifier {
 
   Future<void> acknowledgePluginWork(String id, int revision) async {
     if (!controller.isLive) return;
-    await ffi.apiRequest(
+    await apiRequest(
       method: 'POST',
       apiPath: '/api/v0/plugin-work/${Uri.encodeComponent(id)}/acknowledge',
       bodyJson: jsonEncode(<String, Object?>{'revision': revision}),
@@ -3616,22 +3628,23 @@ class LiveBackendService extends ChangeNotifier {
     await _syncOutcomesAndPluginWork();
   }
 
-  Future<void> submitOutcomeIntake(String text) async {
+  Future<void> submitOutcomeIntake(String text, {String? botId, bool botSpecified = false}) async {
     if (!controller.isLive) return;
-    await ffi.apiRequest(
+    await apiRequest(
       method: 'POST',
       apiPath: '/api/v0/outcomes/intake',
       bodyJson: jsonEncode(<String, Object?>{
         'text': text,
-        'clientRequestId': 'mob-intake-${DateTime.now().microsecondsSinceEpoch}',
+        if (botId != null && botId.isNotEmpty) 'botId': botId,
+        if (botSpecified) 'botSpecified': true,
+        'clientRequestId': _nextClientId('mob-intake'),
       }),
     );
     await _syncOutcomesAndPluginWork();
   }
 
   /// Parses raw `GET /api/v0/plugin-work?includeAll=true` JSON into [PluginWorkItem]s
-  /// using desktop's `PluginActivity.tsx` semantics.
-  @visibleForTesting
+  /// using desktop's `PluginActivity.tsx` semantics, sorted newest-first.
   static List<PluginWorkItem> parsePluginWorkJson(String rawJson) {
     final decoded = jsonDecode(rawJson);
     final list = decoded is Map
@@ -3646,19 +3659,21 @@ class LiveBackendService extends ChangeNotifier {
       final title = (summary['title'] ?? plugin).toString().trim();
       final detail = summary['detail']?.toString().trim();
       final workspace = summary['workspace']?.toString().trim();
-      final rev = (summary['revision'] as num?)?.toInt() ?? 1;
-      final ackRev = (summary['acknowledgedRevision'] as num?)?.toInt() ?? 0;
+      final rawRev = (summary['revision'] as num?)?.toInt();
+      final ackRev = (summary['acknowledgedRevision'] as num?)?.toInt();
       final needsMeVisible = summary['needsMeVisible'] != false;
       final attention = raw['attention']?.toString().trim();
       final state = (raw['state'] ?? 'working').toString().trim().toLowerCase();
-      final updatedAt = DateTime.tryParse((raw['updatedAt'] ?? '').toString())?.toLocal() ?? DateTime.now();
+      final updatedAt = DateTime.tryParse((raw['updatedAt'] ?? '').toString())?.toLocal() ??
+          DateTime.fromMillisecondsSinceEpoch(0);
       out.add(
         PluginWorkItem(
           id: id,
           plugin: LocalizedText.same(plugin.toUpperCase()),
           title: LocalizedText.same(title.isEmpty ? plugin : title),
-          revision: rev,
+          revision: rawRev ?? 1,
           acknowledgedRevision: ackRev,
+          hasServerRevision: rawRev != null,
           history: detail != null && detail.isNotEmpty
               ? <LocalizedText>[LocalizedText.same(detail)]
               : const <LocalizedText>[],
@@ -3670,15 +3685,15 @@ class LiveBackendService extends ChangeNotifier {
           workspace: workspace,
           agentType: raw['agentType']?.toString(),
           outcomeId: summary['outcomeId']?.toString(),
+          requestRunId: summary['requestRunId']?.toString(),
         ),
       );
     }
-    return out;
+    return sortPluginWorkLatestFirst(out);
   }
 
   /// Applies parsed server outcomes and plugin work to both [OutcomesStore] and
   /// [AppController] using desktop's exact `groupOutcomesLikeDesktop` rules.
-  @visibleForTesting
   static void applyDesktopAlignedOutcomes({
     required AppController controller,
     required List<OutcomeRecord> records,
@@ -3733,11 +3748,21 @@ class LiveBackendService extends ChangeNotifier {
         ),
     ];
 
+    final representedRunIds = <String>{
+      for (final w in pluginRunning)
+        if (w.requestRunId != null && w.requestRunId!.isNotEmpty) w.requestRunId!,
+      for (final w in pluginAttention)
+        if (w.requestRunId != null && w.requestRunId!.isNotEmpty) w.requestRunId!,
+    };
+    final liveActivityCount = controller.tasks
+        .where((t) => t.origin != 'outcome' && !representedRunIds.contains(t.id) && controller.botById(t.botId) != null)
+        .length;
+
     controller.applyOutcomes(
       inProgressSummaries,
       OutcomeStats(
         needsMe: needsMeItems.length,
-        inProgress: grouped.inProgress.length + pluginRunning.length,
+        inProgress: grouped.inProgress.length + liveActivityCount + pluginRunning.length,
         dueThisWeek: dueThisWeek,
         doneThisWeek: grouped.recentDone.length,
         acceptedGoals: grouped.acceptedGoalsCount,
@@ -3760,15 +3785,45 @@ class LiveBackendService extends ChangeNotifier {
     return LocalizedText.same('${dt.month}/${dt.day}$clock');
   }
 
-  Future<void> _syncOutcomesAndPluginWork() async {
+  Future<void> _syncActiveRuns() async {
+    try {
+      final raw = await apiRequest(method: 'GET', apiPath: '/api/v0/activity');
+      final decoded = jsonDecode(raw);
+      final items = decoded is Map
+          ? (decoded['items'] as List? ?? const <dynamic>[])
+          : (decoded is List ? decoded : const <dynamic>[]);
+      final tasks = activeTasksFromRuns(items);
+      controller.applyTasks(tasks);
+      final runningBotIds = tasks.map((t) => t.botId).toSet();
+      if (controller.bots.isNotEmpty) {
+        var changed = false;
+        final updatedBots = <BotProfile>[
+          for (final b in controller.bots)
+            if (b.working != runningBotIds.contains(b.id)) ...<BotProfile>[
+              (() {
+                changed = true;
+                return b.copyWith(working: runningBotIds.contains(b.id));
+              })(),
+            ] else
+              b,
+        ];
+        if (changed) controller.applyBots(updatedBots);
+      }
+    } catch (err) {
+      debugPrint('[LiveBackendService] _syncActiveRuns failed: $err');
+    }
+  }
+
+  Future<void> _syncOutcomesAndPluginWork({bool includeActiveRuns = true}) async {
+    final store = OutcomesStore.of(controller);
     try {
       final rawItems = <Map>[];
       String? cursor;
-      for (var page = 0; page < 10; page++) {
+      for (var page = 0; page < 50; page++) {
         final query = cursor == null || cursor.isEmpty
             ? 'includeArchived=true&limit=100'
             : 'includeArchived=true&limit=100&cursor=${Uri.encodeQueryComponent(cursor)}';
-        final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes?$query');
+        final raw = await apiRequest(method: 'GET', apiPath: '/api/v0/outcomes?$query');
         final decoded = jsonDecode(raw);
         final list = decoded is Map
             ? (decoded['items'] as List? ?? decoded['outcomes'] as List? ?? const <dynamic>[])
@@ -3782,7 +3837,11 @@ class LiveBackendService extends ChangeNotifier {
       // Match desktop `api-client.ts`: reconcile ambiguous `human_action_pending` summaries.
       final records = <OutcomeRecord>[];
       for (final row in rawItems) {
-        var parsed = parseOutcomeRecordFromWire(row);
+        final id = (row['id'] ?? '').toString();
+        final existing = id.isEmpty ? null : store.outcomeById(id);
+        final rowRev = (row['revision'] as num?)?.toInt() ?? 1;
+        final reusableExisting = (existing != null && existing.serverRevision == rowRev) ? existing : null;
+        var parsed = parseOutcomeRecordFromWire(row, existing: reusableExisting);
         final needsReconcile = parsed.kind == 'standard' &&
             parsed.rawStatus == 'human_action_pending' &&
             parsed.pendingContractRevision == null &&
@@ -3790,13 +3849,13 @@ class LiveBackendService extends ChangeNotifier {
             (row['workItems'] is! List || (row['workItems'] as List).isEmpty);
         if (needsReconcile && parsed.id.isNotEmpty) {
           try {
-            final detailRaw = await ffi.apiRequest(
+            final detailRaw = await apiRequest(
               method: 'GET',
               apiPath: '/api/v0/outcomes/${Uri.encodeComponent(parsed.id)}',
             );
             final detailDecoded = jsonDecode(detailRaw);
             if (detailDecoded is Map) {
-              parsed = parseOutcomeRecordFromWire(detailDecoded);
+              parsed = parseOutcomeRecordFromWire(detailDecoded, existing: reusableExisting);
             }
           } catch (_) {}
         }
@@ -3806,19 +3865,25 @@ class LiveBackendService extends ChangeNotifier {
       List<PluginWorkItem> pluginWork = const <PluginWorkItem>[];
       if (!controller.enterpriseFailClosed) {
         try {
-          final pwRaw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugin-work?includeAll=true');
+          final pwRaw = await apiRequest(method: 'GET', apiPath: '/api/v0/plugin-work?includeAll=true');
           pluginWork = parsePluginWorkJson(pwRaw);
         } catch (_) {
           pluginWork = const <PluginWorkItem>[];
         }
       }
 
+      if (includeActiveRuns) {
+        await _syncActiveRuns();
+      }
+
+      store.setSyncError(null);
       applyDesktopAlignedOutcomes(
         controller: controller,
         records: records,
         pluginWork: pluginWork,
       );
     } catch (err) {
+      store.setSyncError(err.toString());
       debugPrint('[LiveBackendService] _syncOutcomesAndPluginWork failed: $err');
     }
   }
@@ -3856,8 +3921,19 @@ class LiveBackendService extends ChangeNotifier {
         kind != CalendarEventKind.routine &&
         (allDay ? DateTime(dt.year, dt.month, dt.day).isBefore(todayStart) : dt.isBefore(clock));
 
+    final idStr = (e['id'] ?? 'ev-$index').toString();
+    final outcomeId = (e['outcomeId'] ?? e['outcome_id'])?.toString().trim();
+    var workItemId = (e['workItemId'] ?? e['work_item_id'])?.toString().trim();
+    if ((workItemId == null || workItemId.isEmpty) &&
+        rawKind == 'human_task' &&
+        idStr.startsWith('human_task:')) {
+      final rest = idStr.substring('human_task:'.length);
+      final candidate = rest.split(':').first.trim();
+      if (candidate.isNotEmpty) workItemId = candidate;
+    }
+
     return CalendarEvent(
-      id: (e['id'] ?? 'ev-$index').toString(),
+      id: idStr,
       date: dt,
       timeLabel: timeLabel,
       title: LocalizedText.same(title.isEmpty ? '日程' : title),
@@ -3865,12 +3941,14 @@ class LiveBackendService extends ChangeNotifier {
       meta: LocalizedText.same(metaParts.join(' · ')),
       botId: (e['botId'] ?? e['bot_id'])?.toString(),
       overdue: overdue,
+      outcomeId: (outcomeId != null && outcomeId.isNotEmpty) ? outcomeId : null,
+      workItemId: (workItemId != null && workItemId.isNotEmpty) ? workItemId : null,
     );
   }
 
   Future<void> _syncSchedule() async {
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/schedule');
+      final raw = await apiRequest(method: 'GET', apiPath: '/api/v0/schedule');
       final decoded = jsonDecode(raw);
       final list = decoded is Map
           ? (decoded['items'] as List? ?? decoded['events'] as List? ?? const <dynamic>[])
