@@ -166,12 +166,32 @@ pub fn resolve_cursor_monitor(app: &AppHandle) -> DesktopResult<ResolvedMonitor>
     Err(DesktopError::internal("No active display monitor detected"))
 }
 
+#[cfg(target_os = "macos")]
+fn run_on_main_thread_sync(window: &WebviewWindow, f: impl FnOnce(WebviewWindow) + Send + 'static) {
+    if objc2::MainThreadMarker::new().is_some() {
+        f(window.clone());
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let win_clone = window.clone();
+        if window
+            .run_on_main_thread(move || {
+                f(win_clone);
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+}
+
 /// Configures an overlay window as a floating, non-activating panel visible across all Spaces and
 /// full-screen apps so clicking never pulls the `main` window to front. On macOS the window must
 /// have been created through [`crate::overlay_panel::build_overlay_panel_window`] so it is a real
 /// `NSPanel`; its class is never changed here (swapping the class of a live window breaks KVO and
 /// aborts the app when the window is destroyed). Keyboard focus follows Tao's `focusable` flag.
-/// Strictly dispatches all AppKit mutations onto the macOS main thread (`run_on_main_thread`).
+/// Strictly dispatches all AppKit mutations synchronously onto the macOS main thread so the panel
+/// flags are guaranteed to be active before any subsequent show/focus call.
 pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
     let _ = window.set_always_on_top(true);
     let _ = window.set_visible_on_all_workspaces(true);
@@ -180,8 +200,7 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
 
     #[cfg(target_os = "macos")]
     {
-        let win_clone = window.clone();
-        let _ = window.run_on_main_thread(move || {
+        run_on_main_thread_sync(window, move |win_clone| {
             use objc2::msg_send;
             use objc2::runtime::AnyObject;
 
@@ -195,8 +214,9 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
             unsafe {
                 // NSWindowCollectionBehaviorCanJoinAllSpaces (1<<0) |
                 // NSWindowCollectionBehaviorStationary (1<<4) |
+                // NSWindowCollectionBehaviorIgnoresCycle (1<<6) |
                 // NSWindowCollectionBehaviorFullScreenAuxiliary (1<<8)
-                let behavior: usize = (1 << 0) | (1 << 4) | (1 << 8);
+                let behavior: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
                 let _: () = msg_send![ns_win, setCollectionBehavior: behavior];
                 let level: isize = 3; // NSFloatingWindowLevel
                 let _: () = msg_send![ns_win, setLevel: level];
@@ -217,6 +237,84 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
                 let _: () = msg_send![ns_win, setStyleMask: non_activating];
             }
         });
+    }
+}
+
+/// Shows a floating overlay panel without activating the application or stealing keyboard focus.
+/// On macOS this uses `orderFrontRegardless` (mirroring Electron's `showInactive()`), so the panel
+/// appears over any Space or full-screen app without switching back to the main window's Space.
+pub fn show_overlay_panel_inactive(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        run_on_main_thread_sync(window, |win_clone| {
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+
+            let Ok(raw) = win_clone.ns_window() else {
+                return;
+            };
+            let ns_win = raw as *mut AnyObject;
+            if ns_win.is_null() {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![ns_win, orderFrontRegardless];
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window.show();
+    }
+}
+
+/// Shows a focusable non-activating overlay panel on the current Space (including over full-screen
+/// apps) and makes it key for keyboard input **without** activating the owning application.
+///
+/// Unlike `window.set_focus()` in Tao (which calls `[NSApp activateIgnoringOtherApps: YES]` and
+/// forces macOS to switch back to the main window's Space), calling `orderFrontRegardless` +
+/// `makeKeyAndOrderFront:nil` on a `BotSeatTaoPanel` with `NSWindowStyleMaskNonactivatingPanel`
+/// delivers immediate keyboard input right over whatever window or full-screen app the user is in.
+pub fn show_and_focus_overlay_panel(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let win_for_wv = window.clone();
+        run_on_main_thread_sync(window, |win_clone| {
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+
+            let Ok(raw) = win_clone.ns_window() else {
+                return;
+            };
+            let ns_win = raw as *mut AnyObject;
+            if ns_win.is_null() {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![ns_win, orderFrontRegardless];
+                let _: () = msg_send![ns_win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+            }
+        });
+        let _ = window.with_webview(move |webview| {
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+
+            let Ok(raw) = win_for_wv.ns_window() else {
+                return;
+            };
+            let ns_win = raw as *mut AnyObject;
+            let wk = webview.inner() as *mut AnyObject;
+            if !ns_win.is_null() && !wk.is_null() {
+                unsafe {
+                    let _: bool = msg_send![ns_win, makeFirstResponder: wk];
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 

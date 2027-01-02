@@ -137,9 +137,14 @@ mod macos {
         builder.add_ivar::<Bool>(c"focusable");
         let panel = builder.register();
 
-        // Copy TaoWindow's own overrides (canBecomeKeyWindow, canBecomeMainWindow, sendEvent:).
-        // They read the `focusable` ivar and call `[self superclass]`, which resolves to NSPanel.
+        // Copy TaoWindow's own overrides (canBecomeKeyWindow, sendEvent:), except
+        // `canBecomeMainWindow`: an NSPanel must never become the application's main window
+        // (inheriting NSPanel's `NO` prevents AppKit from activating the app / switching Spaces).
+        let can_become_main = sel!(canBecomeMainWindow);
         for method in tao_window.instance_methods().iter() {
+            if method.name() == can_become_main {
+                continue;
+            }
             unsafe {
                 ffi::class_addMethod(
                     ptr::from_ref(panel).cast_mut(),
