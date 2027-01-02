@@ -693,3 +693,150 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
         .unwrap();
     assert!(max_seq.unwrap_or(0) >= 10003);
 }
+
+#[tokio::test]
+async fn sandbox_workspace_splits_runtime_and_cleans_only_artifacts() {
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+
+    let ws_root = &app.state.config.workspace_root;
+    let bot_uuid = new_uuid_v7().to_string();
+    std::fs::create_dir_all(ws_root.join(&bot_uuid).join(".botseat-home")).unwrap();
+    std::fs::write(
+        ws_root
+            .join(&bot_uuid)
+            .join(".botseat-home")
+            .join("env.conf"),
+        vec![1u8; 4096],
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_root.join(&bot_uuid).join("workspace")).unwrap();
+    std::fs::write(
+        ws_root
+            .join(&bot_uuid)
+            .join("workspace")
+            .join("report.docx"),
+        vec![2u8; 10_000],
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_root.join(&bot_uuid).join(".botseat-tmp")).unwrap();
+    std::fs::write(
+        ws_root.join(&bot_uuid).join(".botseat-tmp").join("tmp.dat"),
+        vec![3u8; 2_000],
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_root.join("tools").join("workspace")).unwrap();
+    std::fs::write(ws_root.join("tools").join("helper"), vec![4u8; 6_000]).unwrap();
+    std::fs::write(
+        ws_root.join("tools").join("workspace").join("keep.txt"),
+        vec![4u8; 1_000],
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_root.join("generated-images")).unwrap();
+    std::fs::write(
+        ws_root.join("generated-images").join("chart.png"),
+        vec![5u8; 5_000],
+    )
+    .unwrap();
+
+    let resp = app.send(get_req("/api/storage/summary", &bearer)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let summary = response_json(resp).await;
+    assert_eq!(
+        summary["sandboxSummary"]["runtimeBytes"],
+        4096 + 6000 + 1000
+    );
+    assert_eq!(summary["sandboxSummary"]["runtimeFileCount"], 3);
+    assert_eq!(
+        summary["sandboxSummary"]["artifactBytes"],
+        10_000 + 2_000 + 5_000
+    );
+    assert_eq!(summary["sandboxSummary"]["artifactFileCount"], 3);
+
+    let resp = app
+        .send(json_req(
+            Method::POST,
+            "/api/storage/cleanup/sandbox",
+            &bearer,
+            json!({ "olderThanDays": null }),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sb_clean = response_json(resp).await;
+    assert_eq!(sb_clean["deletedFiles"], 3);
+    assert_eq!(sb_clean["freedBytes"], 17_000);
+
+    assert!(
+        ws_root
+            .join(&bot_uuid)
+            .join(".botseat-home")
+            .join("env.conf")
+            .is_file()
+    );
+    assert!(ws_root.join("tools").join("helper").is_file());
+    assert!(
+        ws_root
+            .join("tools")
+            .join("workspace")
+            .join("keep.txt")
+            .is_file()
+    );
+    assert!(ws_root.join(&bot_uuid).join("workspace").is_dir());
+    assert!(ws_root.join(&bot_uuid).join(".botseat-tmp").is_dir());
+
+    let summary_after =
+        response_json(app.send(get_req("/api/storage/summary", &bearer)).await).await;
+    assert_eq!(
+        summary_after["sandboxSummary"]["runtimeBytes"],
+        4096 + 6000 + 1000
+    );
+    assert_eq!(summary_after["sandboxSummary"]["artifactBytes"], 0);
+    assert_eq!(summary_after["sandboxSummary"]["artifactFileCount"], 0);
+}
+
+#[tokio::test]
+async fn enterprise_sandbox_cleanup_is_readonly() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use botseat_server::auth::hub_proxy::{HubProxyContext, encode_ed25519_public_key_pem};
+    use common::ENTERPRISE_CAPS_HEADER;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pem = encode_ed25519_public_key_pem(kp.public_key().as_ref());
+
+    let app = TestApp::new_enterprise("ent-storage", Some(pem)).await;
+    let ctx = HubProxyContext {
+        enterprise_id: "ent-storage".to_owned(),
+        member_id: "emp-storage-1".to_owned(),
+        session_id: "sess-storage-1".to_owned(),
+        auth_version: None,
+        member_type: None,
+        trace_id: None,
+        issued_at: chrono::Utc::now().to_rfc3339(),
+        username: Some("emp-storage-1".to_owned()),
+        display_name: None,
+        email: None,
+        client_type: None,
+    };
+    let ctx_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(kp.sign(ctx_b64.as_bytes()).as_ref());
+
+    let sb_resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/storage/cleanup/sandbox")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "olderThanDays": null }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(sb_resp.status(), StatusCode::FORBIDDEN);
+}

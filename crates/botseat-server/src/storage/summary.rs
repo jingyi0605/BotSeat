@@ -5,6 +5,7 @@ use std::path::Path;
 
 use axum::extract::State;
 use axum::{Extension, Json};
+use botseat_os_sandbox::{OsSandboxWorkspaceStats, measure_os_sandbox_workspace_sync};
 use chrono::Utc;
 use sqlx::Row;
 use uuid::Uuid;
@@ -13,8 +14,8 @@ use crate::auth::AuthContext;
 use crate::error::ApiResult;
 use crate::state::AppState;
 use crate::storage::{
-    AttachmentsStorageSummary, BotStorageItem, DirStats, LogsStorageSummary, StorageBreakdownItem,
-    StorageCategoryView, StorageSummaryView, is_sha256_hex, is_sha256_shard,
+    AttachmentsStorageSummary, BotStorageItem, DirStats, LogsStorageSummary, SandboxStorageSummary,
+    StorageBreakdownItem, StorageCategoryView, StorageSummaryView, is_sha256_hex, is_sha256_shard,
     measure_dir_excluding_sync, measure_dir_sync,
 };
 
@@ -80,7 +81,7 @@ struct ServerDiskSnapshot {
     plugin_media_stats: DirStats,
     voice_models_stats: DirStats,
     plugin_state_stats: DirStats,
-    os_sandbox_stats: DirStats,
+    os_sandbox_stats: OsSandboxWorkspaceStats,
 }
 
 /// `GET /api/storage/summary`
@@ -408,7 +409,7 @@ pub async fn get_storage_summary(
         plugin_media_stats: DirStats::default(),
         voice_models_stats: DirStats::default(),
         plugin_state_stats: DirStats::default(),
-        os_sandbox_stats: DirStats::default(),
+        os_sandbox_stats: OsSandboxWorkspaceStats::default(),
     });
 
     let referenced_asset_count = db_total_asset_count.saturating_sub(db_orphan_asset_count);
@@ -435,8 +436,12 @@ pub async fn get_storage_summary(
         .files
         .saturating_add(disk.plugin_state_stats.files);
 
-    let sandbox_bytes = disk.os_sandbox_stats.bytes;
-    let sandbox_count = disk.os_sandbox_stats.files;
+    let sandbox_runtime_bytes = disk.os_sandbox_stats.runtime.bytes;
+    let sandbox_runtime_count = disk.os_sandbox_stats.runtime.files;
+    let sandbox_artifact_bytes = disk.os_sandbox_stats.artifacts.bytes;
+    let sandbox_artifact_count = disk.os_sandbox_stats.artifacts.files;
+    let sandbox_bytes = sandbox_runtime_bytes.saturating_add(sandbox_artifact_bytes);
+    let sandbox_count = sandbox_runtime_count.saturating_add(sandbox_artifact_count);
 
     let categories = vec![
         StorageCategoryView {
@@ -549,12 +554,19 @@ pub async fn get_storage_summary(
             id: "sandbox_workspace".to_owned(),
             bytes: sandbox_bytes,
             item_count: sandbox_count,
-            cleanable: false,
-            breakdown: vec![StorageBreakdownItem {
-                key: "os_sandbox".to_owned(),
-                bytes: sandbox_bytes,
-                item_count: sandbox_count,
-            }],
+            cleanable: true,
+            breakdown: vec![
+                StorageBreakdownItem {
+                    key: "os_sandbox_runtime".to_owned(),
+                    bytes: sandbox_runtime_bytes,
+                    item_count: sandbox_runtime_count,
+                },
+                StorageBreakdownItem {
+                    key: "os_sandbox_artifacts".to_owned(),
+                    bytes: sandbox_artifact_bytes,
+                    item_count: sandbox_artifact_count,
+                },
+            ],
         },
     ];
 
@@ -587,6 +599,12 @@ pub async fn get_storage_summary(
             plugin_log_count,
             routine_execution_count,
             total_bytes: logs_db_bytes,
+        },
+        sandbox_summary: SandboxStorageSummary {
+            runtime_bytes: sandbox_runtime_bytes,
+            runtime_file_count: sandbox_runtime_count,
+            artifact_bytes: sandbox_artifact_bytes,
+            artifact_file_count: sandbox_artifact_count,
         },
     }))
 }
@@ -668,7 +686,7 @@ fn scan_server_disk(
         voice_models_dir.to_path_buf(),
         voice_runtime_dir.to_path_buf(),
     ];
-    let os_sandbox_stats = measure_dir_excluding_sync(workspace_root, &workspace_excludes);
+    let os_sandbox_stats = measure_os_sandbox_workspace_sync(workspace_root, &workspace_excludes);
 
     ServerDiskSnapshot {
         temp_upload_stats,

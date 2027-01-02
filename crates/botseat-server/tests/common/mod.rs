@@ -144,13 +144,17 @@ pub struct TestApp {
 impl TestApp {
     pub async fn new_personal() -> Self {
         let tmp = TempDir::new().expect("create temp asset dir");
-        let cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+        let assets = tmp.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create isolated assets dir");
+        let cfg = ServerConfig::for_tests(assets);
         Self::with_config(cfg, tmp).await
     }
 
     pub async fn new_enterprise(enterprise_id: &str, hub_pub_pem: Option<String>) -> Self {
         let tmp = TempDir::new().expect("create temp asset dir");
-        let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+        let assets = tmp.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create isolated assets dir");
+        let mut cfg = ServerConfig::for_tests(assets);
         cfg.space_env = ResolvedSpaceEnv {
             server_kind: ServerKind::EnterpriseEmployeeInstance,
             space_type: SpaceType::Enterprise,
