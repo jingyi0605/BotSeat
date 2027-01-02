@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ClipboardCopy, ClipboardPaste, Hand, Maximize2, Minimize2, Monitor, Undo2 } from "lucide-react";
+import {
+  ClipboardCopy,
+  ClipboardPaste,
+  Hand,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  PictureInPicture2,
+  Undo2,
+} from "lucide-react";
 import { Badge, Button, IconButton, Spinner } from "../../components/ui";
 import { Tooltip } from "../../components/ui/Tooltip";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
-import type { Locale } from "../../lib/theme";
+import { hostBridge, type BotScreenPolicySnapshot } from "../../lib/host-bridge";
+import type { AccentColor, AppearanceMode, Locale } from "../../lib/theme";
 import { useEnterprisePolicy } from "../../stores/enterprise-policy";
 
 export interface VncTakeoverViewProps {
@@ -15,6 +25,10 @@ export interface VncTakeoverViewProps {
   locale: Locale;
   enterprisePaused: boolean;
   compact?: boolean;
+  /** `"standalone"` renders directly as a full-window viewer inside a dedicated desktop window. */
+  mode?: "inline" | "standalone";
+  /** Explicit policy snapshot used by standalone windows (synced from the main window). */
+  policyOverride?: BotScreenPolicySnapshot;
 }
 
 /** Control lease held by the human viewer; bound to the VNC ticket so input is accepted. */
@@ -202,10 +216,11 @@ function VncCanvas({
 }
 
 /**
- * Bot computer panel for the right inspector. Opens on a static screen placeholder so the
- * inspector slides in without a VNC handshake; clicking it starts the read-only live preview.
- * Clicking the live preview opens the full-window viewer, where the owner can take control
- * (bot pauses) or hand it back.
+ * Bot computer panel for the right inspector (or standalone desktop viewer when `mode="standalone"`).
+ * Opens on a static screen placeholder so the inspector slides in without a VNC handshake;
+ * clicking it starts the read-only live preview. Clicking the live preview opens the full-window
+ * viewer, where the owner can take control (bot pauses), hand it back, or pop it out into a
+ * standalone desktop window.
  */
 export function VncTakeoverView({
   api,
@@ -213,7 +228,10 @@ export function VncTakeoverView({
   botName,
   locale,
   enterprisePaused,
+  mode = "inline",
+  policyOverride,
 }: VncTakeoverViewProps) {
+  const standalone = mode === "standalone";
   const t = (key: AppMessageKey) => translate(locale, key);
   const enterprisePolicy = useEnterprisePolicy();
   const [grant, setGrant] = useState<ControlGrant | null>(null);
@@ -224,15 +242,34 @@ export function VncTakeoverView({
   const [clipBusy, setClipBusy] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [openPopoutBotIds, setOpenPopoutBotIds] = useState<string[]>([]);
   // Keyed by bot so switching bots drops back to the placeholder in the same render,
   // before a stale `live` could mount a canvas (and request a ticket) for the new bot.
   const [liveBotId, setLiveBotId] = useState<string | null>(null);
-  const live = liveBotId === botId;
+  const poppedOut = !standalone && openPopoutBotIds.includes(botId);
+  const live = standalone || liveBotId === botId;
+  const viewerOpen = standalone || fullscreen;
   const grantRef = useRef<ControlGrant | null>(null);
   grantRef.current = grant;
   const controlIdRef = useRef(newControlId());
   /** Bumped whenever the bot changes, so late takeover responses can be recognised as stale. */
   const epochRef = useRef(0);
+  const popoutBusyRef = useRef(false);
+
+  const policyAllowView = policyOverride
+    ? policyOverride.allowView
+    : enterprisePolicy?.computerAccess?.allowView !== false &&
+      enterprisePolicy?.computerAccess?.allowVnc !== false;
+  const policyAllowTakeover = policyOverride
+    ? policyOverride.allowTakeover
+    : enterprisePolicy?.computerAccess?.allowControl !== false &&
+      enterprisePolicy?.computerAccess?.allowTakeover !== false;
+  const policyAllowClipboardCopy = policyOverride
+    ? policyOverride.allowClipboardCopy
+    : enterprisePolicy?.fileTransfer?.allowClipboardCopy !== false;
+  const policyAllowClipboardPaste = policyOverride
+    ? policyOverride.allowClipboardPaste
+    : enterprisePolicy?.fileTransfer?.allowClipboardPaste !== false;
 
   const handleState = useCallback((state: CanvasState) => {
     setCanvasState(state);
@@ -254,6 +291,27 @@ export function VncTakeoverView({
     [api, botId],
   );
 
+  // Track which bots currently have an open standalone screen window on desktop.
+  useEffect(() => {
+    if (standalone || !hostBridge.isDesktop) return;
+    let active = true;
+    void hostBridge
+      .listOpenBotScreenWindows?.()
+      .then((ids) => {
+        if (active && Array.isArray(ids)) setOpenPopoutBotIds(ids);
+      })
+      .catch(() => {});
+    const unsub = hostBridge.subscribeBotScreenEvents?.({
+      onWindowsChanged: (ids) => {
+        if (active) setOpenPopoutBotIds(ids);
+      },
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [standalone]);
+
   // Closing the window also returns control (best effort; the page is going away).
   useEffect(() => {
     const onHide = () => void release(grantRef.current);
@@ -274,6 +332,12 @@ export function VncTakeoverView({
     }
   }, [release]);
 
+  // If this bot is popped out into a standalone window, dismiss the in-app fullscreen overlay.
+  useEffect(() => {
+    if (!poppedOut || !fullscreen) return;
+    exitFullscreen();
+  }, [poppedOut, fullscreen, exitFullscreen]);
+
   // Switching bots or closing the panel hands control back to the bot.
   useEffect(() => {
     controlIdRef.current = newControlId();
@@ -290,25 +354,33 @@ export function VncTakeoverView({
     };
   }, [botId, release]);
 
+  // If enterprise policy revokes viewing/takeover while holding control, release immediately.
+  useEffect(() => {
+    if ((policyAllowView && policyAllowTakeover) || !grant) return;
+    const current = grant;
+    setGrant(null);
+    void release(current);
+  }, [policyAllowView, policyAllowTakeover, grant, release]);
+
   // Gated on `live` so a previous bot's result never shows before the reset effect runs.
   const missing = live && (canvasState === "notConfigured" || canvasState === "unassigned");
   useEffect(() => {
     if (!missing) return;
-    setFullscreen(false);
+    if (!standalone) setFullscreen(false);
     if (grant) {
       void release(grant);
       setGrant(null);
     }
-  }, [missing, grant, release]);
+  }, [missing, grant, release, standalone]);
 
   useEffect(() => {
-    if (!fullscreen) return;
+    if (standalone || !fullscreen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") exitFullscreen();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [fullscreen, exitFullscreen]);
+  }, [standalone, fullscreen, exitFullscreen]);
 
   const copyFromBox = useCallback(async () => {
     if (!api?.screenClipboard || !grant || clipBusy) return;
@@ -359,9 +431,9 @@ export function VncTakeoverView({
     [api, botId, clipBusy, grant, locale],
   );
 
-  // Sync local clipboard on paste events while holding fullscreen human control.
+  // Sync local clipboard on paste events while holding human control.
   useEffect(() => {
-    if (!fullscreen || !grant || !api?.screenClipboard) return;
+    if (!viewerOpen || !grant || !api?.screenClipboard) return;
     const onPaste = (event: ClipboardEvent) => {
       const text = event.clipboardData?.getData("text/plain");
       if (text) {
@@ -370,9 +442,74 @@ export function VncTakeoverView({
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [api, fullscreen, grant, pasteToBox]);
+  }, [api, viewerOpen, grant, pasteToBox]);
 
-  if (missing) {
+  const openStandaloneWindow = useCallback(async () => {
+    if (
+      !api ||
+      !policyAllowView ||
+      !hostBridge.isDesktop ||
+      !hostBridge.openBotScreenWindow ||
+      popoutBusyRef.current
+    ) {
+      return;
+    }
+    popoutBusyRef.current = true;
+    setError(null);
+    const currentGrant = grantRef.current;
+    if (currentGrant) {
+      epochRef.current += 1;
+      setGrant(null);
+      await release(currentGrant);
+    }
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const appearance: AppearanceMode = root?.dataset.theme === "dark" ? "dark" : "light";
+    const rawAccent = root?.dataset.accent;
+    const accent: AccentColor =
+      rawAccent === "blue" || rawAccent === "purple" || rawAccent === "green"
+        ? rawAccent
+        : "black";
+    try {
+      await hostBridge.openBotScreenWindow({
+        botId,
+        botName,
+        locale,
+        appearance,
+        accent,
+        enterprisePaused,
+        baseUrl: api.getBaseUrl?.() ?? "",
+        supportsClipboard: Boolean(api.screenClipboard),
+        policy: {
+          allowView: policyAllowView,
+          allowTakeover: policyAllowTakeover,
+          allowClipboardCopy: policyAllowClipboardCopy,
+          allowClipboardPaste: policyAllowClipboardPaste,
+        },
+      });
+      if (fullscreen) {
+        epochRef.current += 1;
+        setFullscreen(false);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error && cause.message ? cause.message : t("vncPopoutFailed"));
+    } finally {
+      popoutBusyRef.current = false;
+    }
+  }, [
+    api,
+    botId,
+    botName,
+    enterprisePaused,
+    fullscreen,
+    locale,
+    policyAllowClipboardCopy,
+    policyAllowClipboardPaste,
+    policyAllowTakeover,
+    policyAllowView,
+    release,
+  ]);
+
+  if (!standalone && missing) {
     return (
       <p role="status" className="text-center text-caption text-[var(--text-tertiary)]">
         {t(canvasState === "notConfigured" ? "vncNotConfigured" : "vncUnassigned")}
@@ -463,7 +600,7 @@ export function VncTakeoverView({
       >
         <Spinner size={18} />
         <span className="text-micro">
-          {canvasState === "checking" && !fullscreen
+          {canvasState === "checking" && !viewerOpen
             ? t("vncChecking")
             : canvasState === "reconnecting"
               ? t("vncReconnecting")
@@ -471,17 +608,6 @@ export function VncTakeoverView({
         </span>
       </div>
     );
-
-  const policyAllowView =
-    enterprisePolicy?.computerAccess?.allowView !== false &&
-    enterprisePolicy?.computerAccess?.allowVnc !== false;
-  const policyAllowTakeover =
-    enterprisePolicy?.computerAccess?.allowControl !== false &&
-    enterprisePolicy?.computerAccess?.allowTakeover !== false;
-  const policyAllowClipboardCopy =
-    enterprisePolicy?.fileTransfer?.allowClipboardCopy !== false;
-  const policyAllowClipboardPaste =
-    enterprisePolicy?.fileTransfer?.allowClipboardPaste !== false;
 
   const controlButton = policyAllowTakeover ? (
     <Button
@@ -498,17 +624,151 @@ export function VncTakeoverView({
     <Badge tone="neutral">{t("policyVncReadOnlyTakeoverBlocked")}</Badge>
   );
 
-  const canvas = api && live ? (
-    <VncCanvas
-      key={`${botId}:${attempt}`}
-      api={api}
-      botId={botId}
-      botName={botName}
-      grant={grant}
-      locale={locale}
-      onState={handleState}
-    />
-  ) : null;
+  const canPopout = !standalone && hostBridge.isDesktop && Boolean(hostBridge.openBotScreenWindow);
+
+  const canvas =
+    api && live && !poppedOut && policyAllowView && !missing ? (
+      <VncCanvas
+        key={`${botId}:${attempt}`}
+        api={api}
+        botId={botId}
+        botName={botName}
+        grant={grant}
+        locale={locale}
+        onState={handleState}
+      />
+    ) : null;
+
+  const viewerElement = (
+    <div
+      className="bs-vnc-viewer"
+      data-standalone={standalone ? "true" : undefined}
+      data-testid={standalone ? "vnc-standalone" : "vnc-fullscreen"}
+    >
+      <header className="bs-vnc-viewer-bar" data-tauri-drag-region="">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-2"
+          data-tauri-drag-region=""
+        >
+          <Monitor
+            className="w-4 h-4 shrink-0 text-[var(--text-secondary)]"
+            strokeWidth={1.75}
+          />
+          <div className="min-w-0" data-tauri-drag-region="">
+            <div
+              className="truncate text-body-sm font-medium text-[var(--text-primary)]"
+              title={t("vncControlHint")}
+              data-tauri-drag-region=""
+            >
+              {translateVars(locale, "vncCaption", { name: botName })}
+            </div>
+          </div>
+        </div>
+        {clipNotice ? (
+          <span className="hidden md:inline max-w-[200px] truncate text-micro text-emerald-600 dark:text-emerald-400">
+            {clipNotice}
+          </span>
+        ) : null}
+        {policyAllowView && !missing ? (
+          <>
+            {statusBadge}
+            {controlling && api?.screenClipboard ? (
+              <>
+                {policyAllowClipboardCopy ? (
+                  <Tooltip content={t("vncCopyFromBox")}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={clipBusy}
+                      leftIcon={<ClipboardCopy strokeWidth={1.75} />}
+                      onClick={() => void copyFromBox()}
+                    >
+                      <span className="hidden md:inline">{t("vncCopyFromBox")}</span>
+                    </Button>
+                  </Tooltip>
+                ) : null}
+                {policyAllowClipboardPaste ? (
+                  <Tooltip content={t("vncPasteToBox")}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={clipBusy}
+                      leftIcon={<ClipboardPaste strokeWidth={1.75} />}
+                      onClick={() => void pasteToBox()}
+                    >
+                      <span className="hidden md:inline">{t("vncPasteToBox")}</span>
+                    </Button>
+                  </Tooltip>
+                ) : null}
+              </>
+            ) : null}
+            {controlButton}
+          </>
+        ) : null}
+        {canPopout ? (
+          <Tooltip content={t("vncOpenPopout")}>
+            <IconButton
+              label={t("vncOpenPopout")}
+              size="sm"
+              nativeTitle={false}
+              data-testid="vnc-popout-btn"
+              onClick={() => void openStandaloneWindow()}
+            >
+              <PictureInPicture2 strokeWidth={1.75} />
+            </IconButton>
+          </Tooltip>
+        ) : null}
+        {!standalone ? (
+          <Tooltip content={t("vncExitFullscreen")}>
+            <IconButton
+              label={t("vncExitFullscreen")}
+              size="sm"
+              nativeTitle={false}
+              onClick={exitFullscreen}
+            >
+              <Minimize2 strokeWidth={1.75} />
+            </IconButton>
+          </Tooltip>
+        ) : null}
+      </header>
+      {error && (
+        <p role="alert" className="bs-vnc-viewer-error">
+          {error}
+        </p>
+      )}
+      <main
+        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden"
+        style={policyAllowView && !missing ? { background: SCREEN_BG } : undefined}
+      >
+        {!policyAllowView ? (
+          <p
+            role="status"
+            data-testid="vnc-policy-blocked"
+            className="text-center text-body-sm text-[var(--text-tertiary)]"
+          >
+            {t("policyVncViewBlocked")}
+          </p>
+        ) : missing ? (
+          <p role="status" className="text-center text-body-sm text-[var(--text-tertiary)]">
+            {t(canvasState === "notConfigured" ? "vncNotConfigured" : "vncUnassigned")}
+          </p>
+        ) : (
+          <div
+            className="bs-vnc-viewer-screen"
+            data-controlling={controlling || undefined}
+            style={{ background: SCREEN_BG }}
+          >
+            {canvas}
+            {overlay}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+
+  if (standalone) {
+    return viewerElement;
+  }
 
   const openViewer = () => {
     if (!api || !policyAllowView) return;
@@ -540,9 +800,27 @@ export function VncTakeoverView({
         className="bs-vnc-preview"
         data-controlling={controlling || undefined}
         data-placeholder={isPlaceholder || undefined}
-        style={isPlaceholder || !live ? undefined : { background: SCREEN_BG }}
+        style={isPlaceholder || !live || poppedOut ? undefined : { background: SCREEN_BG }}
       >
-        {fullscreen ? (
+        {poppedOut ? (
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label={t("vncFocusPopout")}
+            data-testid="vnc-in-popout"
+            className="bs-vnc-idle"
+            onClick={() => void openStandaloneWindow()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                void openStandaloneWindow();
+              }
+            }}
+          >
+            <PictureInPicture2 strokeWidth={1.5} />
+            <span>{t("vncInPopoutWindow")}</span>
+          </div>
+        ) : fullscreen ? (
           <div className="absolute inset-0 grid place-items-center text-micro text-white/60">
             {t("vncInFullscreen")}
           </div>
@@ -604,90 +882,13 @@ export function VncTakeoverView({
         {translateVars(locale, "vncCaption", { name: botName })}
       </p>
 
-      {fullscreen &&
-        createPortal(
-          <div className="bs-vnc-viewer" data-testid="vnc-fullscreen">
-            <header className="bs-vnc-viewer-bar" data-tauri-drag-region="">
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <Monitor
-                  className="w-4 h-4 shrink-0 text-[var(--text-secondary)]"
-                  strokeWidth={1.75}
-                />
-                <div className="min-w-0">
-                  <div className="truncate text-body-sm font-medium text-[var(--text-primary)]">
-                    {translateVars(locale, "vncCaption", { name: botName })}
-                  </div>
-                  <div className="hidden sm:block truncate text-micro text-[var(--text-tertiary)]">
-                    {t("vncControlHint")}
-                  </div>
-                </div>
-              </div>
-              {clipNotice ? (
-                <span className="hidden md:inline max-w-[200px] truncate text-micro text-emerald-600 dark:text-emerald-400">
-                  {clipNotice}
-                </span>
-              ) : null}
-              {statusBadge}
-              {controlling && api?.screenClipboard ? (
-                <>
-                  {policyAllowClipboardCopy ? (
-                    <Tooltip content={t("vncCopyFromBox")}>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={clipBusy}
-                        leftIcon={<ClipboardCopy strokeWidth={1.75} />}
-                        onClick={() => void copyFromBox()}
-                      >
-                        <span className="hidden md:inline">{t("vncCopyFromBox")}</span>
-                      </Button>
-                    </Tooltip>
-                  ) : null}
-                  {policyAllowClipboardPaste ? (
-                    <Tooltip content={t("vncPasteToBox")}>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={clipBusy}
-                        leftIcon={<ClipboardPaste strokeWidth={1.75} />}
-                        onClick={() => void pasteToBox()}
-                      >
-                        <span className="hidden md:inline">{t("vncPasteToBox")}</span>
-                      </Button>
-                    </Tooltip>
-                  ) : null}
-                </>
-              ) : null}
-              {controlButton}
-              <Tooltip content={t("vncExitFullscreen")}>
-                <IconButton
-                  label={t("vncExitFullscreen")}
-                  size="sm"
-                  nativeTitle={false}
-                  onClick={exitFullscreen}
-                >
-                  <Minimize2 strokeWidth={1.75} />
-                </IconButton>
-              </Tooltip>
-            </header>
-            {error && (
-              <p role="alert" className="bs-vnc-viewer-error">
-                {error}
-              </p>
-            )}
-            <main className="relative flex min-h-0 flex-1 items-center justify-center p-3 sm:p-5 [container-type:size]">
-              <div
-                className="bs-vnc-viewer-screen"
-                data-controlling={controlling || undefined}
-                style={{ width: "min(100cqw, 160cqh)", background: SCREEN_BG }}
-              >
-                {canvas}
-                {overlay}
-              </div>
-            </main>
-          </div>,
-          document.body,
-        )}
+      {error && !fullscreen ? (
+        <p role="alert" className="text-center text-micro text-[var(--status-danger-fg)]">
+          {error}
+        </p>
+      ) : null}
+
+      {fullscreen && createPortal(viewerElement, document.body)}
     </div>
   );
 }

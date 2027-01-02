@@ -1,4 +1,5 @@
 pub mod auth_store;
+pub mod bot_screen;
 pub mod botdock;
 pub mod branding;
 pub mod chat_drafts;
@@ -92,17 +93,26 @@ pub fn run() {
                         if tray::handle_main_close_requested(win.app_handle()) {
                             api.prevent_close();
                         } else {
+                            bot_screen::close_all_windows(win.app_handle());
                             screenbot::reset_screenbot_on_main_lifecycle(win.app_handle());
                             botdock::reset_botdock_on_main_lifecycle(win.app_handle());
                         }
                     }
                     WindowEvent::Destroyed => {
                         window_state::flush_now(win.app_handle());
+                        bot_screen::close_all_windows(win.app_handle());
                         screenbot::reset_screenbot_on_main_lifecycle(win.app_handle());
                         botdock::reset_botdock_on_main_lifecycle(win.app_handle());
                     }
                     _ => {}
                 }
+            } else if window::is_bot_screen_window_label(win.label())
+                && matches!(
+                    event,
+                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+                )
+            {
+                bot_screen::handle_window_closed(win.app_handle(), win.label());
             } else if win.label() == window::HOST_SCREEN_CONFIRM_LABEL
                 && matches!(
                     event,
@@ -127,6 +137,7 @@ pub fn run() {
             let durable_send_store = durable_send::DurableSendStore::from_app(app.handle());
             let chat_drafts_store = chat_drafts::ChatDraftsStore::from_app(app.handle());
             let screenbot_controller = screenbot::ScreenBotController::from_app(app.handle());
+            let bot_screen_controller = bot_screen::BotScreenController::default();
             let botdock_controller = botdock::BotDockController::from_app(app.handle());
             let local_deploy_manager = local_deploy::LocalDeployManager::from_app(app.handle());
             let tray_controller = tray::TrayController::default();
@@ -181,6 +192,7 @@ pub fn run() {
             app.manage(durable_send_store);
             app.manage(chat_drafts_store);
             app.manage(screenbot_controller);
+            app.manage(bot_screen_controller);
             app.manage(botdock_controller);
             app.manage(local_deploy_manager);
             app.manage(tray_controller);
@@ -309,6 +321,14 @@ pub fn run() {
             screenbot::screenbot_shortcut_status,
             screenbot::screenbot_shortcut_set,
             screenbot::screenbot_request_input_monitoring,
+            bot_screen::bot_screen_open,
+            bot_screen::bot_screen_list_open,
+            bot_screen::bot_screen_update_context,
+            bot_screen::bot_screen_close,
+            bot_screen::bot_screen_close_all,
+            bot_screen::bot_screen_get_state,
+            bot_screen::bot_screen_rpc,
+            bot_screen::bot_screen_rpc_reply,
             botdock::botdock_publish_state,
             botdock::botdock_set_enabled,
             botdock::botdock_drag_hint,
@@ -415,6 +435,7 @@ pub fn run() {
         }
         if let RunEvent::ExitRequested { .. } = event {
             window_state::capture_and_flush_now(app_handle);
+            bot_screen::close_all_windows(app_handle);
             if let Some(ctrl) = app_handle.try_state::<tray::TrayController>() {
                 ctrl.mark_quitting();
             }

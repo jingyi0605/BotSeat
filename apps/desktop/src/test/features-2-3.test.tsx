@@ -7,7 +7,7 @@ import { APP_MESSAGES } from "../i18n";
 import { BotSeatApiError, HttpWorkspaceApi } from "../lib/api-client";
 import { detectPreferredAudioFormat } from "../lib/audio-recorder";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
-import { DEFAULT_HOST_PREFS, type HostBridge } from "../lib/host-bridge";
+import { DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
 import { readPersonalSpaceName, writePersonalSpaceName } from "../lib/space-names";
 import {
   DEFAULT_IN_APP_SHORTCUTS,
@@ -664,6 +664,127 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     await screen.findByTestId("vnc-demo-desktop");
     fireEvent.click(screen.getByRole("button", { name: "点击放大查看，可接管控制" }));
     await screen.findByTestId("vnc-fullscreen");
+    unmount();
+  });
+
+  it("shows the desktop pop-out button, releases control on pop-out, and focuses an open standalone window", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const takeover = vi.spyOn(api, "setScreenTakeover");
+    let windowsChangedCb: ((botIds: string[]) => void) | undefined;
+
+    const typedBridge = hostBridge as Required<
+      Pick<
+        HostBridge,
+        "listOpenBotScreenWindows" | "subscribeBotScreenEvents" | "openBotScreenWindow"
+      >
+    >;
+    const isDesktopSpy = vi.spyOn(hostBridge, "isDesktop", "get").mockReturnValue(true);
+    const listSpy = vi
+      .spyOn(typedBridge, "listOpenBotScreenWindows")
+      .mockResolvedValue([]);
+    const subSpy = vi
+      .spyOn(typedBridge, "subscribeBotScreenEvents")
+      .mockImplementation((handlers) => {
+        windowsChangedCb = handlers.onWindowsChanged;
+        return () => {
+          windowsChangedCb = undefined;
+        };
+      });
+    const openSpy = vi
+      .spyOn(typedBridge, "openBotScreenWindow")
+      .mockImplementation(async (req) => {
+        windowsChangedCb?.([req.botId]);
+        return "bot-screen-mock";
+      });
+
+    try {
+      const { unmount } = render(
+        <TooltipProvider>
+          <VncTakeoverView
+            api={api}
+            botId="bot-duoduo"
+            botName="哆哆"
+            locale="zh-CN"
+            enterprisePaused={false}
+          />
+        </TooltipProvider>,
+      );
+
+      fireEvent.click(screen.getByTestId("vnc-load-live"));
+      await screen.findByTestId("vnc-demo-desktop");
+      fireEvent.click(screen.getByTestId("vnc-preview-open"));
+      const viewer = await screen.findByTestId("vnc-fullscreen");
+
+      // Take control in the in-app viewer first, then pop out to a standalone window.
+      fireEvent.click(within(viewer).getByRole("button", { name: "接管控制" }));
+      await within(viewer).findByText("你正在控制");
+
+      const popoutBtn = within(viewer).getByTestId("vnc-popout-btn");
+      fireEvent.click(popoutBtn);
+
+      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
+      expect(openSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          botId: "bot-duoduo",
+          botName: "哆哆",
+          locale: "zh-CN",
+          enterprisePaused: false,
+        }),
+      );
+      expect(takeover).toHaveBeenLastCalledWith(
+        "bot-duoduo",
+        expect.objectContaining({ active: false }),
+      );
+      await waitFor(() => expect(screen.queryByTestId("vnc-fullscreen")).toBeNull());
+
+      // Inline preview reflects the open standalone window and clicking focuses it.
+      const poppedCard = await screen.findByTestId("vnc-in-popout");
+      expect(poppedCard).toHaveTextContent("已在独立窗口中查看");
+      fireEvent.click(poppedCard);
+      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(2));
+
+      unmount();
+    } finally {
+      isDesktopSpy.mockRestore();
+      listSpy.mockRestore();
+      subSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
+  it("renders standalone mode directly without pop-out/exit buttons and ignores Escape", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const { unmount } = render(
+      <TooltipProvider>
+        <VncTakeoverView
+          mode="standalone"
+          api={api}
+          botId="bot-duoduo"
+          botName="哆哆"
+          locale="zh-CN"
+          enterprisePaused={false}
+          policyOverride={{
+            allowView: true,
+            allowTakeover: true,
+            allowClipboardCopy: true,
+            allowClipboardPaste: true,
+          }}
+        />
+      </TooltipProvider>,
+    );
+
+    const standalone = await screen.findByTestId("vnc-standalone");
+    await within(standalone).findByTestId("vnc-demo-desktop");
+    expect(within(standalone).queryByTestId("vnc-popout-btn")).toBeNull();
+    expect(within(standalone).queryByRole("button", { name: "退出全屏" })).toBeNull();
+
+    fireEvent.click(within(standalone).getByRole("button", { name: "接管控制" }));
+    await within(standalone).findByText("你正在控制");
+
+    // Escape must not close the standalone window or drop control (it belongs to the remote desktop).
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("vnc-standalone")).toBeTruthy();
+    expect(within(standalone).getByText("你正在控制")).toBeTruthy();
     unmount();
   });
 

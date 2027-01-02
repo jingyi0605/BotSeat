@@ -739,6 +739,66 @@ export interface HostLocationFix {
   accuracyMeters?: number | null;
 }
 
+export interface BotScreenPolicySnapshot {
+  allowView: boolean;
+  allowTakeover: boolean;
+  allowClipboardCopy: boolean;
+  allowClipboardPaste: boolean;
+}
+
+export interface BotScreenOpenRequest {
+  botId: string;
+  botName: string;
+  locale: Locale;
+  appearance: AppearanceMode;
+  accent: AccentColor;
+  enterprisePaused: boolean;
+  baseUrl: string;
+  supportsClipboard: boolean;
+  policy: BotScreenPolicySnapshot;
+}
+
+export interface BotScreenContextUpdate {
+  locale: Locale;
+  appearance: AppearanceMode;
+  accent: AccentColor;
+  enterprisePaused: boolean;
+  baseUrl: string;
+  supportsClipboard: boolean;
+  policy: BotScreenPolicySnapshot;
+  botNames: Record<string, string>;
+}
+
+export interface BotScreenWindowState extends BotScreenOpenRequest {
+  windowLabel: string;
+}
+
+export interface BotScreenRpcForwardEvent {
+  requestId: string;
+  windowLabel: string;
+  botId: string;
+  method: "issueVncTicket" | "setScreenTakeover" | "screenClipboard";
+  params: Record<string, unknown>;
+}
+
+export interface BotScreenRpcErrorPayload {
+  message: string;
+  code?: string | null;
+  status?: number | null;
+}
+
+export interface BotScreenRpcReply {
+  requestId: string;
+  ok: boolean;
+  data?: unknown;
+  error?: BotScreenRpcErrorPayload | null;
+}
+
+export interface BotScreenClosedEvent {
+  windowLabel: string;
+  botId: string;
+}
+
 export interface HostBridge {
   readonly isDesktop: boolean;
   readonly isHostedWeb: boolean;
@@ -844,6 +904,17 @@ export interface HostBridge {
       }>;
     }) => void;
     onNavigate?: (payload: { section: "chat" | "outcomes"; botId?: string }) => void;
+  }): () => void;
+  openBotScreenWindow?(request: BotScreenOpenRequest): Promise<string | null>;
+  listOpenBotScreenWindows?(): Promise<string[]>;
+  updateBotScreenContext?(update: BotScreenContextUpdate): Promise<void>;
+  closeBotScreenWindow?(botId: string): Promise<void>;
+  closeAllBotScreenWindows?(): Promise<void>;
+  replyBotScreenRpc?(reply: BotScreenRpcReply): Promise<void>;
+  subscribeBotScreenEvents?(handlers: {
+    onRpcRequest?: (payload: BotScreenRpcForwardEvent) => void;
+    onWindowsChanged?: (botIds: string[]) => void;
+    onClosed?: (payload: BotScreenClosedEvent) => void;
   }): () => void;
   // Phase 5 — Local Deploy, System Tray, OAuth, Updater & FP-100 Desktop Ecosystem
   localDeployStatus?(): Promise<LocalDeployStatusView>;
@@ -1563,6 +1634,71 @@ export const hostBridge: HostBridge = {
       register<{ section: "chat" | "outcomes"; botId?: string }>("botdock:navigate", (p) =>
         handlers.onNavigate?.(p),
       );
+    }
+    return () => {
+      disposed = true;
+      for (const u of unsubs) u();
+    };
+  },
+
+  async openBotScreenWindow(request: BotScreenOpenRequest): Promise<string | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<string>("bot_screen_open", { request });
+  },
+
+  async listOpenBotScreenWindows(): Promise<string[]> {
+    if (!isTauriDesktop()) return [];
+    return invoke<string[]>("bot_screen_list_open");
+  },
+
+  async updateBotScreenContext(update: BotScreenContextUpdate): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke("bot_screen_update_context", { update });
+  },
+
+  async closeBotScreenWindow(botId: string): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke("bot_screen_close", { botId });
+  },
+
+  async closeAllBotScreenWindows(): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke("bot_screen_close_all");
+  },
+
+  async replyBotScreenRpc(reply: BotScreenRpcReply): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke("bot_screen_rpc_reply", { reply });
+  },
+
+  subscribeBotScreenEvents(handlers): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    const unsubs: Array<() => void> = [];
+    const register = <T,>(event: string, cb: (payload: T) => void) => {
+      void listen<T>(event, (ev) => {
+        if (!disposed) cb(ev.payload);
+      }).then((u) => {
+        if (disposed) {
+          u();
+        } else {
+          unsubs.push(u);
+        }
+      });
+    };
+
+    if (handlers.onRpcRequest) {
+      register<BotScreenRpcForwardEvent>("bot-screen:rpc-request", (p) =>
+        handlers.onRpcRequest?.(p),
+      );
+    }
+    if (handlers.onWindowsChanged) {
+      register<string[]>("bot-screen:windows-changed", (ids) =>
+        handlers.onWindowsChanged?.(Array.isArray(ids) ? ids : []),
+      );
+    }
+    if (handlers.onClosed) {
+      register<BotScreenClosedEvent>("bot-screen:closed", (p) => handlers.onClosed?.(p));
     }
     return () => {
       disposed = true;
