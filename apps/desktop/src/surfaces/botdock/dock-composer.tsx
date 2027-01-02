@@ -208,12 +208,14 @@ export function DockComposer({
   roster,
   model,
   delivery,
+  visible = true,
   onClose,
 }: {
   locale: Locale;
   roster: BotDockRosterItem[];
   model: DockComposerModel;
   delivery: DockComposerDelivery;
+  visible?: boolean;
   onClose: () => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -257,6 +259,18 @@ export function DockComposer({
       window.removeEventListener("blur", blur);
     };
   }, []);
+
+  // Re-focus the textarea whenever the pre-warmed composer window transitions from hidden -> visible.
+  useEffect(() => {
+    if (!visible) {
+      setChipOpen(false);
+      setDismissed(false);
+      setIndex(0);
+      return;
+    }
+    const raf = requestAnimationFrame(() => inputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
+  }, [visible]);
 
   // Return focus for a retry after a send fails.
   useEffect(() => {

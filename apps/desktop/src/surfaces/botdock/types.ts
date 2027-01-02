@@ -2,6 +2,13 @@ import type { Locale } from "../../lib/theme";
 
 export type BotDockSurfaceKind = "dock" | "invitation" | "composer";
 
+export type DockSide = "left" | "right";
+
+export interface DockComposerAnchor {
+  right: boolean;
+  bottom: boolean;
+}
+
 export interface BotDockBotItem {
   id: string;
   name: string;

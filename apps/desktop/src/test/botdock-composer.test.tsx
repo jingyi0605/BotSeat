@@ -115,4 +115,42 @@ describe("BotDock composer (OutcomeGo composer rules)", () => {
     expect(screen.getByText("No Bots to send to yet")).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
+
+  it("renders standby capsule with side mirroring and shrinks toward the composer anchor", () => {
+    const bottomRight = render(
+      <BotDockApp
+        surface="dock"
+        initialState={state}
+        initialSide="right"
+        initialComposerAnchor={{ right: true, bottom: true }}
+      />,
+    );
+
+    const frame = bottomRight.container.querySelector(".dock-frame");
+    const dropTarget = bottomRight.container.querySelector(".dock-drop-target");
+    expect(frame).toHaveAttribute("data-standby", "true");
+    expect(frame).toHaveAttribute("data-dock-side", "right");
+    expect(dropTarget).toHaveAttribute("data-composer-open", "true");
+    expect(dropTarget).toHaveAttribute("data-composer-x", "right");
+    expect(dropTarget).toHaveAttribute("data-composer-y", "top");
+    bottomRight.unmount();
+
+    const topLeft = render(
+      <BotDockApp
+        surface="dock"
+        initialState={state}
+        initialSide="left"
+        initialComposerAnchor={{ right: false, bottom: false }}
+      />,
+    );
+    expect(topLeft.container.querySelector(".dock-frame")).toHaveAttribute("data-dock-side", "left");
+    expect(topLeft.container.querySelector(".dock-drop-target")).toHaveAttribute(
+      "data-composer-x",
+      "left",
+    );
+    expect(topLeft.container.querySelector(".dock-drop-target")).toHaveAttribute(
+      "data-composer-y",
+      "bottom",
+    );
+  });
 });

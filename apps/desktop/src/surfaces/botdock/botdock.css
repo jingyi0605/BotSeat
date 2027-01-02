@@ -36,12 +36,37 @@
 .dock-frame {
   box-sizing: border-box;
   width: max-content;
-  padding: 16px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
   position: relative;
 }
 
+.dock-frame[data-standby="true"] {
+  zoom: 1.2;
+}
+
 .dock-composer-frame {
-  padding: 10px 16px;
+  padding: 10px 22px;
+}
+
+.dock-drop-target {
+  transition: scale 160ms ease-out;
+  transform-origin: var(--dock-composer-x, right) var(--dock-composer-y, bottom);
+}
+
+.dock-drop-target[data-composer-x="left"] {
+  --dock-composer-x: left;
+}
+
+.dock-drop-target[data-composer-y="top"] {
+  --dock-composer-y: top;
+}
+
+.dock-frame[data-standby="true"] .dock-drop-target[data-composer-open] {
+  scale: calc(1 / 1.2);
 }
 
 .dock-composer-frame[data-visible] .dock-composer {
@@ -89,7 +114,7 @@ body {
 .dock-capsule:has(> .dock-home:only-child) {
   --dock-surface-shadow: var(--dock-shadow);
   width: var(--dock-capsule-size);
-  padding: 0;
+  padding: 1.5px;
 }
 
 .dock-capsule[data-running]::after {
@@ -152,6 +177,14 @@ body {
   background: center / cover no-repeat
     image-set(url("./dock-mascot-1x.webp") 1x, url("./dock-mascot-2x.webp") 2x);
   transition: filter 120ms ease;
+}
+
+.dock-home[data-custom-mascot="true"]::before {
+  display: none;
+}
+
+.dock-frame[data-dock-side="right"] .dock-home::before {
+  transform: scaleX(-1);
 }
 
 .dock-bots {
@@ -757,6 +790,9 @@ svg.dock-mini {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .dock-drop-target {
+    transition: none;
+  }
   .dock-message-motion[data-message-shake="true"] {
     animation-duration: 0s;
   }
