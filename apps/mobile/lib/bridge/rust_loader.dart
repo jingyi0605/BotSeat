@@ -67,9 +67,7 @@ class BotSeatRustLoader {
     if (Platform.isIOS || Platform.isAndroid) {
       final raw = await _platformSecurityChannel.invokeMethod<Uint8List>('getOrCreateMasterKey');
       if (raw == null || raw.length != 32 || raw.every((b) => b == 0)) {
-        throw StateError(
-          'Hardware Keychain/Keystore failed to return a valid 32-byte master key.',
-        );
+        throw StateError('Hardware Keychain/Keystore failed to return a valid 32-byte master key.');
       }
       return raw;
     }
@@ -100,8 +98,8 @@ class BotSeatRustLoader {
     final home = Platform.environment['HOME'];
     final base = (home != null && home.isNotEmpty)
         ? (Platform.isMacOS
-            ? '$home/Library/Application Support/dev.botseat.mobile'
-            : '$home/.local/share/dev.botseat.mobile')
+              ? '$home/Library/Application Support/dev.botseat.mobile'
+              : '$home/.local/share/dev.botseat.mobile')
         : '${Directory.systemTemp.path}/botseat-mobile';
     final directory = Directory(base);
     if (!directory.existsSync()) {
@@ -115,8 +113,9 @@ class BotSeatRustLoader {
   /// committed and subsequent cold starts skip scanning Keychain or legacy SharedPreferences.
   static Future<MigrationReport?> runLegacyMigrationIfSupported() async {
     if (Platform.isAndroid) {
-      final map = await _platformSecurityChannel
-          .invokeMapMethod<String, dynamic>('exportLegacyAndroidStores');
+      final map = await _platformSecurityChannel.invokeMapMethod<String, dynamic>(
+        'exportLegacyAndroidStores',
+      );
       final sessions = Map<String, String>.from(map?['sessionsEntries'] as Map? ?? const {});
       final drafts = Map<String, String>.from(map?['draftsEntries'] as Map? ?? const {});
       final outbox = Map<String, String>.from(map?['outboxEntries'] as Map? ?? const {});
@@ -129,8 +128,9 @@ class BotSeatRustLoader {
       );
     }
     if (Platform.isIOS) {
-      final map =
-          await _platformSecurityChannel.invokeMapMethod<String, dynamic>('exportLegacyIosStores');
+      final map = await _platformSecurityChannel.invokeMapMethod<String, dynamic>(
+        'exportLegacyIosStores',
+      );
       final sessionsRaw = (map?['sessions'] as List? ?? const []).cast<Map>();
       final storesRaw = (map?['diskStores'] as List? ?? const []).cast<Map>();
       final npRaw = Map<String, dynamic>.from(map?['networkProvider'] as Map? ?? const {});
@@ -189,8 +189,8 @@ class BotSeatRustLoader {
     final platform = Platform.isIOS
         ? 'ios'
         : Platform.isAndroid
-            ? 'android'
-            : 'macos';
+        ? 'android'
+        : 'macos';
 
     final isMobile = !kIsWeb && (Platform.isIOS || Platform.isAndroid);
     var handshake = await mobileInit(

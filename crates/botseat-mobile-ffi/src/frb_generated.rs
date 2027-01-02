@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 605088066;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 212833474;
 
 // Section: executor
 
@@ -1650,6 +1650,176 @@ fn wire__crate__api__upload_asset_file_impl(
         },
     )
 }
+fn wire__crate__api__vnc_connect_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vnc_connect_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            let api_req = <crate::vnc::VncConnectRequest>::sse_decode(&mut deserializer);
+            let api_sink = <StreamSink<
+                crate::vnc::VncStreamEvent,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::error::MobileError>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::vnc_connect_session(api_session_id, api_req, api_sink)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__vnc_disconnect_session_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vnc_disconnect_session",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::error::MobileError>((move || {
+                let output_ok = crate::api::vnc_disconnect_session(api_session_id)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__vnc_send_clipboard_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vnc_send_clipboard",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            let api_text = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::error::MobileError>((move || {
+                let output_ok = crate::api::vnc_send_clipboard(api_session_id, api_text)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__vnc_send_key_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vnc_send_key",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            let api_keysym = <u32>::sse_decode(&mut deserializer);
+            let api_down = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::error::MobileError>((move || {
+                let output_ok = crate::api::vnc_send_key(api_session_id, api_keysym, api_down)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__vnc_send_pointer_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vnc_send_pointer",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            let api_x = <u16>::sse_decode(&mut deserializer);
+            let api_y = <u16>::sse_decode(&mut deserializer);
+            let api_button_mask = <u8>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::error::MobileError>((move || {
+                let output_ok =
+                    crate::api::vnc_send_pointer(api_session_id, api_x, api_y, api_button_mask)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__voice_control_action_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1871,6 +2041,16 @@ impl SseDecode
 
 impl SseDecode
     for StreamSink<crate::types::SpacePolicySnapshot, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<crate::vnc::VncStreamEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2569,6 +2749,28 @@ impl SseDecode for Option<u32> {
     }
 }
 
+impl SseDecode for Option<u8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u8>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<Vec<u8>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<Vec<u8>>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for crate::types::OutboxMessageEntry {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2795,6 +2997,48 @@ impl SseDecode for () {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {}
 }
 
+impl SseDecode for crate::vnc::VncConnectRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_wsUrl = <String>::sse_decode(deserializer);
+        let mut var_protocols = <Vec<String>>::sse_decode(deserializer);
+        let mut var_password = <String>::sse_decode(deserializer);
+        let mut var_maxFps = <Option<u8>>::sse_decode(deserializer);
+        return crate::vnc::VncConnectRequest {
+            ws_url: var_wsUrl,
+            protocols: var_protocols,
+            password: var_password,
+            max_fps: var_maxFps,
+        };
+    }
+}
+
+impl SseDecode for crate::vnc::VncStreamEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_width = <u16>::sse_decode(deserializer);
+        let mut var_height = <u16>::sse_decode(deserializer);
+        let mut var_desktopName = <Option<String>>::sse_decode(deserializer);
+        let mut var_rgbaBytes = <Option<Vec<u8>>>::sse_decode(deserializer);
+        let mut var_clipboardText = <Option<String>>::sse_decode(deserializer);
+        let mut var_closeCode = <Option<u16>>::sse_decode(deserializer);
+        let mut var_reason = <Option<String>>::sse_decode(deserializer);
+        let mut var_recoverable = <bool>::sse_decode(deserializer);
+        return crate::vnc::VncStreamEvent {
+            kind: var_kind,
+            width: var_width,
+            height: var_height,
+            desktop_name: var_desktopName,
+            rgba_bytes: var_rgbaBytes,
+            clipboard_text: var_clipboardText,
+            close_code: var_closeCode,
+            reason: var_reason,
+            recoverable: var_recoverable,
+        };
+    }
+}
+
 impl SseDecode for crate::voice::VoiceSessionHandleDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2878,15 +3122,16 @@ fn pde_ffi_dispatcher_primary_impl(
         41 => wire__crate__api__subscribe_space_policy_impl(port, ptr, rust_vec_len, data_len),
         42 => wire__crate__api__switch_saved_space_impl(port, ptr, rust_vec_len, data_len),
         43 => wire__crate__api__upload_asset_file_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__voice_control_action_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__voice_notify_audio_interruption_impl(
+        44 => wire__crate__api__vnc_connect_session_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__voice_control_action_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__voice_notify_audio_interruption_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        46 => wire__crate__api__voice_start_session_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__voice_stop_session_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__voice_start_session_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__voice_stop_session_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2907,6 +3152,10 @@ fn pde_ffi_dispatcher_sync_impl(
         6 => wire__crate__api__compute_partition_key_sha256_impl(ptr, rust_vec_len, data_len),
         7 => wire__crate__api__derive_mobile_hardware_fingerprint_impl(ptr, rust_vec_len, data_len),
         8 => wire__crate__api__derive_mobile_machine_id_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__vnc_disconnect_session_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__vnc_send_clipboard_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__vnc_send_key_impl(ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__vnc_send_pointer_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3668,6 +3917,49 @@ impl flutter_rust_bridge::IntoIntoDart<crate::types::SyncState> for crate::types
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::vnc::VncConnectRequest {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.ws_url.into_into_dart().into_dart(),
+            self.protocols.into_into_dart().into_dart(),
+            self.password.into_into_dart().into_dart(),
+            self.max_fps.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::vnc::VncConnectRequest {}
+impl flutter_rust_bridge::IntoIntoDart<crate::vnc::VncConnectRequest>
+    for crate::vnc::VncConnectRequest
+{
+    fn into_into_dart(self) -> crate::vnc::VncConnectRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::vnc::VncStreamEvent {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.desktop_name.into_into_dart().into_dart(),
+            self.rgba_bytes.into_into_dart().into_dart(),
+            self.clipboard_text.into_into_dart().into_dart(),
+            self.close_code.into_into_dart().into_dart(),
+            self.reason.into_into_dart().into_dart(),
+            self.recoverable.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::vnc::VncStreamEvent {}
+impl flutter_rust_bridge::IntoIntoDart<crate::vnc::VncStreamEvent> for crate::vnc::VncStreamEvent {
+    fn into_into_dart(self) -> crate::vnc::VncStreamEvent {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::voice::VoiceSessionHandleDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -3779,6 +4071,15 @@ impl SseEncode
 
 impl SseEncode
     for StreamSink<crate::types::SpacePolicySnapshot, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
+    for StreamSink<crate::vnc::VncStreamEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4289,6 +4590,26 @@ impl SseEncode for Option<u32> {
     }
 }
 
+impl SseEncode for Option<u8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u8>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<Vec<u8>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<u8>>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for crate::types::OutboxMessageEntry {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4456,6 +4777,31 @@ impl SseEncode for u8 {
 impl SseEncode for () {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {}
+}
+
+impl SseEncode for crate::vnc::VncConnectRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.ws_url, serializer);
+        <Vec<String>>::sse_encode(self.protocols, serializer);
+        <String>::sse_encode(self.password, serializer);
+        <Option<u8>>::sse_encode(self.max_fps, serializer);
+    }
+}
+
+impl SseEncode for crate::vnc::VncStreamEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.kind, serializer);
+        <u16>::sse_encode(self.width, serializer);
+        <u16>::sse_encode(self.height, serializer);
+        <Option<String>>::sse_encode(self.desktop_name, serializer);
+        <Option<Vec<u8>>>::sse_encode(self.rgba_bytes, serializer);
+        <Option<String>>::sse_encode(self.clipboard_text, serializer);
+        <Option<u16>>::sse_encode(self.close_code, serializer);
+        <Option<String>>::sse_encode(self.reason, serializer);
+        <bool>::sse_encode(self.recoverable, serializer);
+    }
 }
 
 impl SseEncode for crate::voice::VoiceSessionHandleDto {

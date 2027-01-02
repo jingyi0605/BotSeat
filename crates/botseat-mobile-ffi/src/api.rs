@@ -15,6 +15,7 @@ use crate::types::{
     MobileHandshake, MobileInitConfig, MobileSpaceKind, MobileSpaceSession, NativePushCredentials,
     OutboxMessageEntry, ProjectionDelta, SendMessageRequest, SignInRequest, SpacePolicySnapshot,
 };
+use crate::vnc::{VncConnectRequest, VncStreamEvent};
 use crate::voice::{LiveVoiceEvent, StartLiveVoiceRequest, VoiceSessionHandleDto};
 
 #[flutter_rust_bridge::frb(init)]
@@ -423,4 +424,43 @@ pub async fn subscribe_network_egress(
         }
     }
     Ok(())
+}
+
+/// Connect a native RFB 3.8 over WebSocket cloud computer session (`Spec 014.3`)
+/// and stream decoded `RGBA8888` frames + lifecycle events over `StreamSink`.
+pub async fn vnc_connect_session(
+    session_id: String,
+    req: VncConnectRequest,
+    sink: crate::frb_generated::StreamSink<VncStreamEvent>,
+) -> Result<(), MobileError> {
+    crate::vnc::connect_session_with_emitter(session_id, req, move |ev| sink.add(ev).is_ok()).await
+}
+
+/// Send an RFB `PointerEvent (type=5)` over an active VNC session (non-blocking).
+#[flutter_rust_bridge::frb(sync)]
+pub fn vnc_send_pointer(
+    session_id: String,
+    x: u16,
+    y: u16,
+    button_mask: u8,
+) -> Result<(), MobileError> {
+    crate::vnc::send_pointer(&session_id, x, y, button_mask)
+}
+
+/// Send an RFB `KeyEvent (type=4)` over an active VNC session (non-blocking).
+#[flutter_rust_bridge::frb(sync)]
+pub fn vnc_send_key(session_id: String, keysym: u32, down: bool) -> Result<(), MobileError> {
+    crate::vnc::send_key(&session_id, keysym, down)
+}
+
+/// Send an RFB `ClientCutText (type=6)` over an active VNC session.
+#[flutter_rust_bridge::frb(sync)]
+pub fn vnc_send_clipboard(session_id: String, text: String) -> Result<(), MobileError> {
+    crate::vnc::send_clipboard(&session_id, text)
+}
+
+/// Gracefully cancel and disconnect an active VNC session.
+#[flutter_rust_bridge::frb(sync)]
+pub fn vnc_disconnect_session(session_id: String) -> Result<(), MobileError> {
+    crate::vnc::disconnect_session(&session_id)
 }
