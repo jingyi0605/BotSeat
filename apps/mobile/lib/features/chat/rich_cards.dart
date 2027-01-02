@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 
 import '../../design_system/design_system.dart';
 import '../../l10n/app_strings.dart';
+import '../settings/shell_kit.dart';
 import 'chat_state.dart';
 
 /// Shared surface for interactive rich message cards (mockup `.bub.bot.q`):
@@ -1189,4 +1190,169 @@ class MapTilePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(MapTilePainter oldDelegate) => oldDelegate.dark != dark;
+}
+
+// =============================================================================
+// 7. routine-webhook-secret single-use approval card
+// =============================================================================
+
+/// Interactive approval card presented when a bot requests one-time access to a
+/// routine's webhook URL and Bearer secret for external/local configuration.
+class WebhookSecretApprovalCard extends StatefulWidget {
+  const WebhookSecretApprovalCard({
+    super.key,
+    required this.routineName,
+    required this.callbackUrl,
+    required this.reason,
+    required this.initialState,
+    this.onApprove,
+    this.onDeny,
+  });
+
+  final String routineName;
+  final String callbackUrl;
+  final String reason;
+  final String initialState;
+  final Future<void> Function()? onApprove;
+  final Future<void> Function()? onDeny;
+
+  @override
+  State<WebhookSecretApprovalCard> createState() => _WebhookSecretApprovalCardState();
+}
+
+class _WebhookSecretApprovalCardState extends State<WebhookSecretApprovalCard> {
+  late String _state = widget.initialState;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void didUpdateWidget(WebhookSecretApprovalCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialState != widget.initialState) {
+      _state = widget.initialState;
+    }
+  }
+
+  Future<void> _decide(bool approve) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (approve) {
+        await widget.onApprove?.call();
+        if (mounted) setState(() => _state = 'approved');
+      } else {
+        await widget.onDeny?.call();
+        if (mounted) setState(() => _state = 'rejected');
+      }
+      playHaptic(HapticEffect.success);
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final isPending = _state == 'pending';
+    final tone = (_state == 'approved' || _state == 'consumed')
+        ? StatusTone.success
+        : (_state == 'rejected' || _state == 'denied' || _state == 'expired')
+            ? StatusTone.overdue
+            : StatusTone.pendingApproval;
+    final tag = switch (_state) {
+      'consumed' => s.tr('已领取', 'Retrieved'),
+      'approved' => s.tr('已批准', 'Approved'),
+      'rejected' || 'denied' => s.tr('已拒绝', 'Denied'),
+      'expired' => s.tr('已过期', 'Expired'),
+      _ => s.tr('等待批准', 'Pending'),
+    };
+
+    return RichCardShell(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          _CardHeader(
+            icon: BotSeatIcons.lock,
+            title: s.tr('申请获取例程 Webhook 密钥', 'Routine Webhook Secret Request'),
+            tag: tag,
+            tone: tone,
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: p.card,
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: p.hairline, width: 0.5),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                if (widget.routineName.isNotEmpty) ...<Widget>[
+                  Text(s.tr('目标例程', 'Routine'), style: theme.typography.caption),
+                  const SizedBox(height: 2),
+                  Text(widget.routineName, style: theme.typography.rowTitle),
+                ],
+                if (widget.callbackUrl.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Text(s.tr('Webhook 地址', 'Webhook URL'), style: theme.typography.caption),
+                  const SizedBox(height: 2),
+                  Text(
+                    widget.callbackUrl,
+                    style: theme.typography.caption.copyWith(color: p.text2, fontFamily: 'monospace'),
+                  ),
+                ],
+                if (widget.reason.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Text(s.tr('配置用途', 'Purpose'), style: theme.typography.caption),
+                  const SizedBox(height: 2),
+                  Text(widget.reason, style: theme.typography.secondary.copyWith(color: p.text)),
+                ],
+              ],
+            ),
+          ),
+          if (_error != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(_error!, style: theme.typography.caption.copyWith(color: p.danger)),
+          ],
+          if (isPending) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              s.tr(
+                '批准后仅授权机器人本次单次获取该例程的 Webhook 密钥用于配置，聊天中不会保留明文。',
+                'Approving grants a one-time retrieval for setup. Plaintext is never kept in chat.',
+              ),
+              style: theme.typography.caption,
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: PrimaryActionPill(
+                    label: _busy ? s.tr('处理中…', 'Working…') : s.tr('批准本次获取', 'Approve Once'),
+                    expand: true,
+                    onPressed: _busy ? null : () => _decide(true),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                InlineCapsuleButton(
+                  label: s.tr('拒绝', 'Deny'),
+                  outlined: true,
+                  onPressed: _busy ? null : () => _decide(false),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }

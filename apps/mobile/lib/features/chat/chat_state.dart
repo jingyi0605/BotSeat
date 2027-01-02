@@ -914,6 +914,7 @@ abstract final class RichCardType {
   static const String mediaMap = 'media-map';
   static const String markdown = 'markdown';
   static const String images = 'images';
+  static const String webhookSecretApproval = 'routine-webhook-secret';
 }
 
 /// Extra preview transcripts that exercise every rich card. The researcher

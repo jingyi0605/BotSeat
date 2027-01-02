@@ -2141,6 +2141,9 @@ class LiveBackendService extends ChangeNotifier {
       final fromAgent = _normalizeAgentPeer(metadata['fromAgent'] ?? metadata['from_agent']);
       final toAgent = _normalizeAgentPeer(metadata['toAgent'] ?? metadata['to_agent']);
       final a2aChannelId = _nonEmptyString(metadata['a2aChannelId'] ?? metadata['a2a_channel_id']);
+      final metaType = _nonEmptyString(metadata['type'] ?? metadata['cardType'] ?? metadata['card_type']);
+      final cardKind = _nonEmptyString(metadata['cardKind'] ?? metadata['card_kind']);
+      final isWebhookSecretCard = metaType == 'routine-webhook-secret' || cardKind == 'routine_webhook_secret';
       final data = <String, Object?>{
         if (presentation is Map) 'presentation': Map<String, dynamic>.from(presentation),
         if (attachments.isNotEmpty) 'attachments': attachments,
@@ -2151,6 +2154,15 @@ class LiveBackendService extends ChangeNotifier {
         if (fromAgent != null) 'fromAgent': fromAgent,
         if (toAgent != null) 'toAgent': toAgent,
         if (a2aChannelId != null) 'a2aChannelId': a2aChannelId,
+        if (isWebhookSecretCard) ...<String, Object?>{
+          'card': RichCardType.webhookSecretApproval,
+          'approvalId': _nonEmptyString(metadata['approvalId'] ?? metadata['approval_id']) ?? '',
+          'routineId': _nonEmptyString(metadata['routineId'] ?? metadata['routine_id']) ?? '',
+          'routineName': _nonEmptyString(metadata['routineName'] ?? metadata['routine_name']) ?? '',
+          'callbackUrl': _nonEmptyString(metadata['callbackUrl'] ?? metadata['callback_url']) ?? '',
+          'reason': _nonEmptyString(metadata['reason']) ?? '',
+          'cardState': _nonEmptyString(metadata['cardState'] ?? metadata['card_state']) ?? 'pending',
+        },
       };
       if (id.isEmpty && content.isEmpty && data.isEmpty) continue;
       mapped.add(
@@ -4684,8 +4696,10 @@ class LiveBackendService extends ChangeNotifier {
     final scheduleKind = (rawKind == 'interval' || rawKind == 'event') ? rawKind : 'cron';
 
     final triggerConfig = raw['trigger_config'] is Map
-        ? raw['trigger_config'] as Map
-        : (raw['triggerConfig'] is Map ? raw['triggerConfig'] as Map : const <dynamic, dynamic>{});
+        ? Map<String, dynamic>.from(raw['trigger_config'] as Map)
+        : (raw['triggerConfig'] is Map
+            ? Map<String, dynamic>.from(raw['triggerConfig'] as Map)
+            : <String, dynamic>{});
     final rawSchedules = triggerConfig['schedules'];
     final schedules = <String>[
       if (rawSchedules is List)
@@ -4700,16 +4714,20 @@ class LiveBackendService extends ChangeNotifier {
     final intervalRaw = raw['interval_seconds'] ?? raw['intervalSeconds'];
     final intervalSeconds = intervalRaw is num ? intervalRaw.toInt() : int.tryParse('${intervalRaw ?? ''}');
 
+    final eventSummary = describeRoutineEventTriggers(triggerConfig);
     final LocalizedText schedule;
     if (scheduleKind == 'cron' && schedules.isNotEmpty) {
-      schedule = LocalizedText.same(schedules.join(', '));
+      final cronLabel = schedules.join(', ');
+      schedule = eventSummary != null
+          ? LocalizedText('$cronLabel · ${eventSummary.zh}', '$cronLabel · ${eventSummary.en}')
+          : LocalizedText.same(cronLabel);
     } else if (scheduleKind == 'interval' && intervalSeconds != null && intervalSeconds > 0) {
-      schedule = formatRoutineInterval(intervalSeconds);
+      final base = formatRoutineInterval(intervalSeconds);
+      schedule = eventSummary != null
+          ? LocalizedText('${base.zh} · ${eventSummary.zh}', '${base.en} · ${eventSummary.en}')
+          : base;
     } else if (scheduleKind == 'event') {
-      final eventType = (triggerConfig['type'] ?? '').toString().trim();
-      schedule = eventType.isNotEmpty
-          ? LocalizedText('事件：$eventType', 'Event: $eventType')
-          : const LocalizedText('事件触发', 'Event trigger');
+      schedule = eventSummary ?? const LocalizedText('事件触发', 'Event trigger');
     } else {
       final fallbackSchedule = (raw['schedule'] ?? '').toString().trim();
       schedule = LocalizedText.same(fallbackSchedule.isNotEmpty ? fallbackSchedule : '—');
@@ -4725,12 +4743,83 @@ class LiveBackendService extends ChangeNotifier {
       title: LocalizedText.same(name.isEmpty ? '例行任务' : name),
       schedule: schedule,
       scheduleKind: scheduleKind,
-      cronExpression: schedules.isNotEmpty ? schedules.join(', ') : (singleCron.isNotEmpty ? singleCron : null),
+      cronExpression: schedules.isNotEmpty ? schedules.join('\n') : (singleCron.isNotEmpty ? singleCron : null),
       intervalSeconds: intervalSeconds,
+      triggerConfig: triggerConfig.isEmpty ? null : triggerConfig,
       prompt: (raw['prompt'] ?? '').toString(),
       nextRun: nextRun,
       enabled: raw['paused'] != true && raw['enabled'] != false,
     );
+  }
+
+  static List<Map<String, dynamic>> extractEventListeners(Object? triggerConfig) {
+    if (triggerConfig is List) {
+      return <Map<String, dynamic>>[
+        for (final item in triggerConfig) ...extractEventListeners(item),
+      ];
+    }
+    if (triggerConfig is! Map) return const <Map<String, dynamic>>[];
+    final map = Map<String, dynamic>.from(triggerConfig);
+    final type = (map['type'] ?? '').toString().trim();
+    if (type == 'group') {
+      final raw = map['listeners'] ?? map['triggers'];
+      return extractEventListeners(raw);
+    }
+    if (type.isNotEmpty && type != 'cron') {
+      return <Map<String, dynamic>>[map];
+    }
+    return const <Map<String, dynamic>>[];
+  }
+
+  static bool routineTriggerHasWebhook(Object? triggerConfig) =>
+      extractEventListeners(triggerConfig).any((l) => (l['type'] ?? '').toString() == 'webhook');
+
+  static LocalizedText? describeRoutineEventTriggers(Object? triggerConfig) {
+    final listeners = extractEventListeners(triggerConfig);
+    if (listeners.isEmpty) return null;
+    final zhParts = <String>[];
+    final enParts = <String>[];
+    for (final l in listeners) {
+      final type = (l['type'] ?? '').toString();
+      switch (type) {
+        case 'webhook':
+          zhParts.add('Webhook 触发');
+          enParts.add('Webhook');
+        case 'email':
+          final inbox = (l['inbox'] ?? '').toString().trim();
+          zhParts.add(inbox.isNotEmpty ? '邮件 · $inbox' : '邮件触发');
+          enParts.add(inbox.isNotEmpty ? 'Email · $inbox' : 'Email');
+        case 'plugin':
+          final pk = (l['plugin'] ?? '').toString().trim();
+          zhParts.add(pk.isNotEmpty ? '插件 · $pk' : '插件事件');
+          enParts.add(pk.isNotEmpty ? 'Plugin · $pk' : 'Plugin');
+        case 'github':
+        case 'origin':
+          final repo = (l['repo'] ?? '').toString().trim();
+          zhParts.add(repo.isNotEmpty ? 'GitHub · $repo' : 'GitHub 事件');
+          enParts.add(repo.isNotEmpty ? 'GitHub · $repo' : 'GitHub');
+        case 'slack':
+          final ch = (l['channel'] ?? '*').toString().trim();
+          zhParts.add('Slack · $ch');
+          enParts.add('Slack · $ch');
+        case 'linear':
+          zhParts.add('Linear 事件');
+          enParts.add('Linear');
+        case 'sentry':
+          zhParts.add('Sentry 事件');
+          enParts.add('Sentry');
+        case 'pagerduty':
+          zhParts.add('PagerDuty 事件');
+          enParts.add('PagerDuty');
+        case 'microsoftTeams':
+          zhParts.add('Microsoft Teams');
+          enParts.add('Microsoft Teams');
+        default:
+          zhParts.add('事件触发');
+          enParts.add('Event');
+      }
+    }
+    return LocalizedText(zhParts.join(' · '), enParts.join(' · '));
   }
 
   static LocalizedText formatRoutineInterval(int seconds) {
@@ -4905,6 +4994,7 @@ class LiveBackendService extends ChangeNotifier {
     required String scheduleKind,
     String? cronExpression,
     int? intervalSeconds,
+    Map<String, dynamic>? triggerConfig,
   }) async {
     if (!controller.isLive || !controller.isSignedIn) return null;
     final body = <String, Object?>{
@@ -4912,10 +5002,11 @@ class LiveBackendService extends ChangeNotifier {
       'prompt': prompt.trim(),
       'scheduleKind': scheduleKind,
       if (scheduleKind == 'cron' && cronExpression != null && cronExpression.trim().isNotEmpty) ...<String, Object?>{
-        'cronExpression': cronExpression.trim(),
-        'schedules': cronExpression.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toList(growable: false),
+        'cronExpression': cronExpression.split(RegExp(r'[\r\n]+')).map((e) => e.trim()).firstWhere((e) => e.isNotEmpty, orElse: () => cronExpression.trim()),
+        'schedules': cronExpression.split(RegExp(r'[\r\n]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList(growable: false),
       },
       if (scheduleKind == 'interval' && intervalSeconds != null) 'intervalSeconds': intervalSeconds,
+      if (triggerConfig != null) 'triggerConfig': triggerConfig,
     };
     final String raw;
     if (routineId == null || routineId.isEmpty) {
@@ -4946,6 +5037,82 @@ class LiveBackendService extends ChangeNotifier {
       await _syncRoutines();
     }
     return parsed;
+  }
+
+  /// Fetches live webhook credentials for a webhook-enabled routine (`GET /api/v0/routines/{id}/webhook`).
+  Future<RoutineWebhookDetail?> fetchRoutineWebhook(String routineId) async {
+    if (!controller.isLive || !controller.isSignedIn) return null;
+    try {
+      final raw = await apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}/webhook',
+      );
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return _parseRoutineWebhookDetail(decoded);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Rotates the Bearer secret for a routine webhook (`POST /api/v0/routines/{id}/webhook/rotate`).
+  Future<RoutineWebhookDetail?> rotateRoutineWebhook(String routineId) async {
+    if (!controller.isLive || !controller.isSignedIn) return null;
+    final raw = await apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}/webhook/rotate',
+      bodyJson: '{}',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    return _parseRoutineWebhookDetail(decoded);
+  }
+
+  /// Deletes a routine (`DELETE /api/v0/routines/{id}`).
+  Future<void> deleteRoutine(String routineId) async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    await apiRequest(
+      method: 'DELETE',
+      apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}',
+    );
+    await _syncRoutines();
+  }
+
+  /// Approves a pending approval card (`POST /api/approvals/{id}/approve`).
+  Future<void> approveApprovalRequest(String approvalId, {String grantMode = 'once'}) async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    await apiRequest(
+      method: 'POST',
+      apiPath: '/api/approvals/${Uri.encodeComponent(approvalId)}/approve',
+      bodyJson: jsonEncode(<String, Object?>{'grantMode': grantMode}),
+    );
+  }
+
+  /// Denies a pending approval card (`POST /api/approvals/{id}/deny`).
+  Future<void> denyApprovalRequest(String approvalId) async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    await apiRequest(
+      method: 'POST',
+      apiPath: '/api/approvals/${Uri.encodeComponent(approvalId)}/deny',
+      bodyJson: '{}',
+    );
+  }
+
+  RoutineWebhookDetail _parseRoutineWebhookDetail(Map<dynamic, dynamic> map) {
+    final token = _nonEmptyString(map['bearerToken'] ?? map['key']);
+    final authHeader = _nonEmptyString(map['authorizationHeader']) ?? (token != null ? 'Bearer $token' : null);
+    return RoutineWebhookDetail(
+      webhookId: (map['webhookId'] ?? map['id'] ?? '').toString(),
+      routineId: (map['routineId'] ?? '').toString(),
+      sourceKind: (map['sourceKind'] ?? 'generic').toString(),
+      callbackUrl: (map['callbackUrl'] ?? '').toString(),
+      publicUrl: _nonEmptyString(map['publicUrl']),
+      authorizationHeader: authHeader,
+      bearerToken: token,
+      enabled: map['enabled'] != false,
+      status: (map['status'] ?? (map['enabled'] == false ? 'paused' : 'connected')).toString(),
+      lastTriggeredAt: _nonEmptyString(map['lastTriggeredAt']),
+    );
   }
 
   Future<Map<String, dynamic>?> fetchServerSettingsRaw() async {

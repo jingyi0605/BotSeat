@@ -840,6 +840,33 @@ class PluginSourceSummary {
 }
 
 @immutable
+class RoutineWebhookDetail {
+  const RoutineWebhookDetail({
+    required this.webhookId,
+    required this.routineId,
+    required this.sourceKind,
+    required this.callbackUrl,
+    this.publicUrl,
+    this.authorizationHeader,
+    this.bearerToken,
+    this.enabled = true,
+    this.status = 'connected',
+    this.lastTriggeredAt,
+  });
+
+  final String webhookId;
+  final String routineId;
+  final String sourceKind;
+  final String callbackUrl;
+  final String? publicUrl;
+  final String? authorizationHeader;
+  final String? bearerToken;
+  final bool enabled;
+  final String status;
+  final String? lastTriggeredAt;
+}
+
+@immutable
 class RoutineItem {
   const RoutineItem({
     required this.id,
@@ -850,6 +877,7 @@ class RoutineItem {
     this.scheduleKind = 'cron',
     this.cronExpression,
     this.intervalSeconds,
+    this.triggerConfig,
     this.prompt = '',
     this.nextRun,
     this.enabled = true,
@@ -863,6 +891,7 @@ class RoutineItem {
   final String scheduleKind;
   final String? cronExpression;
   final int? intervalSeconds;
+  final Map<String, dynamic>? triggerConfig;
   final String prompt;
   final LocalizedText? nextRun;
   final bool enabled;
@@ -875,6 +904,7 @@ class RoutineItem {
     String? scheduleKind,
     String? cronExpression,
     int? intervalSeconds,
+    Map<String, dynamic>? triggerConfig,
     String? prompt,
     LocalizedText? nextRun,
     bool? enabled,
@@ -888,6 +918,7 @@ class RoutineItem {
         scheduleKind: scheduleKind ?? this.scheduleKind,
         cronExpression: cronExpression ?? this.cronExpression,
         intervalSeconds: intervalSeconds ?? this.intervalSeconds,
+        triggerConfig: triggerConfig ?? this.triggerConfig,
         prompt: prompt ?? this.prompt,
         nextRun: nextRun ?? this.nextRun,
         enabled: enabled ?? this.enabled,
