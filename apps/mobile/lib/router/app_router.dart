@@ -34,6 +34,7 @@ import '../features/settings/sub_settings_screens.dart';
 import '../features/settings/token_usage_screen.dart';
 import '../features/settings/tool_management_screen.dart';
 import '../features/share/share_target_screen.dart';
+import '../features/tablet/tablet_workspace_shell.dart';
 import '../live/live_backend_service.dart';
 import '../live/live_push_and_share_service.dart';
 import '../state/app_state.dart';
@@ -57,7 +58,7 @@ abstract final class AppRouter {
     if (match == null) {
       return SpatialDepthPageRoute<void>(
         settings: settings,
-        builder: (_) => const DirectoryScreen(),
+        builder: (_) => const ResponsiveWorkspaceHost(),
       );
     }
 
@@ -80,7 +81,7 @@ abstract final class AppRouter {
       case AppRoutes.directory:
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => const DirectoryScreen(),
+          builder: (_) => const ResponsiveWorkspaceHost(),
         );
 
       case AppRoutes.settings:
@@ -320,7 +321,7 @@ abstract final class AppRouter {
       default:
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => const DirectoryScreen(),
+          builder: (_) => const ResponsiveWorkspaceHost(),
         );
     }
   }

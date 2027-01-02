@@ -1,4 +1,5 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/tablet/tablet_shell_controller.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -29,6 +30,17 @@ class _CreateConversationScreenState extends State<CreateConversationScreen> {
     super.dispose();
   }
 
+  void _openCreatedConversation(AppController controller, String conversationId) {
+    final shell = TabletShellScope.maybeOf(context);
+    if (ResponsiveScope.of(context).isTablet && shell != null) {
+      controller.markConversationRead(conversationId);
+      shell.selectConversation(conversationId);
+      Navigator.of(context).popUntil((r) => r.isFirst);
+      return;
+    }
+    Navigator.of(context).pushReplacementNamed(AppRoutes.chatPath(conversationId));
+  }
+
   void _create(AppController controller) {
     final s = S.of(context);
     if (_selectedBotIds.isEmpty) return;
@@ -36,7 +48,7 @@ class _CreateConversationScreenState extends State<CreateConversationScreen> {
       final botId = _selectedBotIds.first;
       final existing = controller.conversationForBot(botId);
       if (existing != null) {
-        Navigator.of(context).pushReplacementNamed(AppRoutes.chatPath(existing.id));
+        _openCreatedConversation(controller, existing.id);
         return;
       }
       final bot = controller.botById(botId)!;
@@ -49,7 +61,7 @@ class _CreateConversationScreenState extends State<CreateConversationScreen> {
         section: _section,
       );
       ConversationMutations.insert(controller, conv);
-      Navigator.of(context).pushReplacementNamed(AppRoutes.chatPath(conv.id));
+      _openCreatedConversation(controller, conv.id);
       return;
     }
 
@@ -72,7 +84,7 @@ class _CreateConversationScreenState extends State<CreateConversationScreen> {
     );
     ConversationMutations.insert(controller, conv);
     ConversationLayoutStore.of(controller).setMode(conv.id, _mode);
-    Navigator.of(context).pushReplacementNamed(AppRoutes.chatPath(conv.id));
+    _openCreatedConversation(controller, conv.id);
   }
 
   @override
