@@ -9,6 +9,7 @@ import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
 import type { ActivityLogTask, BotRoutine, BotSummary, InspectorTarget } from "../../lib/types";
 import { BotActivityLog } from "../activity/BotActivityLog";
+import { describeRoutineEventSummary } from "./routine-triggers";
 
 const RUN_COUNT_POLL_MS = 15_000;
 
@@ -61,14 +62,20 @@ export function describeRoutineSchedule(
   locale: Locale,
   tv: (key: AppMessageKey, vars: Vars) => string,
 ): string {
-  if (routine.scheduleKind === "event") return tv("routineEvent", {});
-  if (routine.scheduleKind === "interval") {
-    const secs = routine.intervalSeconds ?? 0;
-    if (secs > 0 && secs % 86_400 === 0) return tv("routineEveryDays", { n: secs / 86_400 });
-    if (secs > 0 && secs % 3_600 === 0) return tv("routineEveryHours", { n: secs / 3_600 });
-    return tv("routineEveryMinutes", { n: Math.max(1, Math.round(secs / 60)) });
+  const eventSummary = describeRoutineEventSummary(routine.triggerConfig, locale);
+  if (routine.scheduleKind === "event") {
+    return eventSummary || tv("routineEvent", {});
   }
-  return routine.cronExpressions.map((expr) => describeCron(expr, locale, tv)).join(" · ");
+  const timePart =
+    routine.scheduleKind === "interval"
+      ? (() => {
+          const secs = routine.intervalSeconds ?? 0;
+          if (secs > 0 && secs % 86_400 === 0) return tv("routineEveryDays", { n: secs / 86_400 });
+          if (secs > 0 && secs % 3_600 === 0) return tv("routineEveryHours", { n: secs / 3_600 });
+          return tv("routineEveryMinutes", { n: Math.max(1, Math.round(secs / 60)) });
+        })()
+      : routine.cronExpressions.map((expr) => describeCron(expr, locale, tv)).join(" · ");
+  return eventSummary ? [timePart, eventSummary].filter(Boolean).join(" · ") : timePart;
 }
 
 function RoutineList({
