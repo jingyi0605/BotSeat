@@ -78,6 +78,15 @@ pub fn run() {
                     | WindowEvent::ScaleFactorChanged { .. } => {
                         window_state::record_main_window_change(win.app_handle());
                     }
+                    WindowEvent::Focused(true) => {
+                        #[cfg(target_os = "macos")]
+                        if let Some(mgr) = win
+                            .app_handle()
+                            .try_state::<host_bridge::DesktopHostBridgeManager>()
+                        {
+                            mgr.wake_permission_watcher();
+                        }
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
                         window_state::capture_and_flush_now(win.app_handle());
                         if tray::handle_main_close_requested(win.app_handle()) {
@@ -180,6 +189,7 @@ pub fn run() {
             app.manage(updater_state);
             updater::spawn_background_update_checks(app.handle().clone());
             app.manage(host_bridge_manager);
+            host_bridge::start_macos_permission_watcher(app.handle().clone());
 
             // Initialize system tray (macOS monochrome template icon / Windows taskbar + shutdown hook)
             tray::init_system_tray(app.handle());

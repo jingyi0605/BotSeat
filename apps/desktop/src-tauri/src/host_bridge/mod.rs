@@ -8,8 +8,8 @@
 
 pub mod cookies;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use botseat_core::enums::HostDeviceKind;
 use botseat_core::host_bridge::{
@@ -33,7 +33,7 @@ use botseat_host_bridge::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -48,11 +48,68 @@ use crate::window::{
 
 pub const EVENT_HOST_BRIDGE_STATUS_CHANGED: &str = "host-bridge:status-changed";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg(any(target_os = "macos", test))]
+const PERM_WATCH_FAST_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(any(target_os = "macos", test))]
+const PERM_WATCH_IDLE_INTERVAL: Duration = Duration::from_secs(2);
+const PERM_WATCH_FAST_WINDOW: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenPermissionsView {
     pub screen_recording: bool,
     pub accessibility: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScreenPermissionWatchState {
+    last_observed: ScreenPermissionsView,
+    fast_until: Option<Instant>,
+}
+
+impl ScreenPermissionWatchState {
+    fn new(initial: ScreenPermissionsView) -> Self {
+        Self {
+            last_observed: initial,
+            fast_until: None,
+        }
+    }
+
+    fn boost_at(&mut self, now: Instant) {
+        self.fast_until = Some(now + PERM_WATCH_FAST_WINDOW);
+    }
+
+    fn observe(&mut self, next: ScreenPermissionsView) -> bool {
+        if self.last_observed == next {
+            return false;
+        }
+        self.last_observed = next;
+        true
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn poll_interval_at(&mut self, now: Instant) -> Duration {
+        if self.fast_until.is_some_and(|deadline| now < deadline) {
+            PERM_WATCH_FAST_INTERVAL
+        } else {
+            self.fast_until = None;
+            PERM_WATCH_IDLE_INTERVAL
+        }
+    }
+}
+
+fn current_screen_permissions_view() -> ScreenPermissionsView {
+    let perms = DesktopHostScreenPlatform::permissions_snapshot_sync();
+    ScreenPermissionsView {
+        screen_recording: perms.screen_recording,
+        accessibility: perms.accessibility,
+    }
+}
+
+async fn probe_screen_permissions_async() -> ScreenPermissionsView {
+    tokio::task::spawn_blocking(current_screen_permissions_view)
+        .await
+        .unwrap_or_else(|_| current_screen_permissions_view())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +192,8 @@ pub struct DesktopHostBridgeManager {
     screen_cap_slot: Arc<RwLock<Option<HostScreenCapability>>>,
     messages_handler: Arc<MacMessagesCapabilityHandler>,
     messages_cap_slot: Arc<RwLock<Option<HostMessagesCapability>>>,
+    perm_watch: StdMutex<ScreenPermissionWatchState>,
+    perm_watch_notify: Arc<Notify>,
     state: Arc<Mutex<ManagerState>>,
 }
 
@@ -226,6 +285,10 @@ impl DesktopHostBridgeManager {
             screen_cap_slot: Arc::new(RwLock::new(None)),
             messages_handler,
             messages_cap_slot,
+            perm_watch: StdMutex::new(ScreenPermissionWatchState::new(
+                current_screen_permissions_view(),
+            )),
+            perm_watch_notify: Arc::new(Notify::new()),
             state: Arc::new(Mutex::new(ManagerState {
                 generation: 0,
                 session: None,
@@ -718,17 +781,43 @@ impl DesktopHostBridgeManager {
         Ok(perms)
     }
 
-    /// Trigger macOS TCC permission guidance and immediately push updated capabilities via heartbeat.
-    pub async fn request_host_screen_permission(
-        &self,
-        permission: &str,
-    ) -> DesktopResult<DesktopHostBridgeStatusView> {
-        let perm = permission.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
-            DesktopHostScreenPlatform::request_permission_sync(&perm)
-        })
-        .await;
+    pub fn boost_permission_watch(&self) {
+        if let Ok(mut guard) = self.perm_watch.lock() {
+            guard.boost_at(Instant::now());
+        }
+        self.perm_watch_notify.notify_one();
+    }
 
+    #[cfg(target_os = "macos")]
+    pub fn wake_permission_watcher(&self) {
+        self.perm_watch_notify.notify_one();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn next_permission_poll_interval(&self) -> Duration {
+        self.perm_watch
+            .lock()
+            .map(|mut guard| guard.poll_interval_at(Instant::now()))
+            .unwrap_or(PERM_WATCH_IDLE_INTERVAL)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn permission_watch_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.perm_watch_notify)
+    }
+
+    fn observe_screen_permissions(&self, perms: ScreenPermissionsView) -> bool {
+        self.perm_watch
+            .lock()
+            .map(|mut guard| guard.observe(perms))
+            .unwrap_or(false)
+    }
+
+    async fn apply_screen_permissions_change(
+        &self,
+        perms: ScreenPermissionsView,
+        emit_event: bool,
+    ) -> DesktopHostBridgeStatusView {
         let (is_enterprise, screen_enabled, client_opt, label) = {
             let st = self.state.lock().await;
             (
@@ -744,24 +833,87 @@ impl DesktopHostBridgeManager {
                     .unwrap_or_else(|| self.default_label.clone()),
             )
         };
-        let cap = self
-            .compute_screen_capability(is_enterprise, screen_enabled)
-            .await;
+        let cap = if is_enterprise {
+            None
+        } else {
+            Some(HostScreenCapability {
+                enabled: screen_enabled,
+                permissions: HostScreenPermissions {
+                    screen_recording: perms.screen_recording,
+                    accessibility: perms.accessibility,
+                },
+                routes_ready: Some(true),
+            })
+        };
         *self.screen_cap_slot.write().await = cap.clone();
-        if let Some(client) = client_opt {
-            let msg_snap = self.messages_cap_slot.read().await.clone();
-            let _ = client
-                .heartbeat_with_capabilities(&label, cap.as_ref(), msg_snap.as_ref())
-                .await;
+
+        let status = self.status_with_perms(perms).await;
+        if emit_event {
+            self.emit_status(&status);
         }
 
-        let status = self.status().await;
-        self.emit_status(&status);
-        Ok(status)
+        if let Some(client) = client_opt {
+            let msg_snap = self.messages_cap_slot.read().await.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = client
+                    .heartbeat_with_capabilities(&label, cap.as_ref(), msg_snap.as_ref())
+                    .await;
+            });
+        }
+
+        status
+    }
+
+    /// Re-probe macOS TCC screen/accessibility permissions and immediately emit UI + server updates
+    /// whenever a grant or revocation is observed.
+    #[cfg(target_os = "macos")]
+    pub async fn sync_screen_permissions_if_changed(&self) -> bool {
+        let perms = probe_screen_permissions_async().await;
+        if !self.observe_screen_permissions(perms) {
+            return false;
+        }
+        let _ = self.apply_screen_permissions_change(perms, true).await;
+        true
+    }
+
+    /// Fetch the latest host bridge status, syncing capability slots and pushing a heartbeat if OS
+    /// screen/accessibility permissions changed since the last observation.
+    pub async fn refresh_screen_permissions_and_status(&self) -> DesktopHostBridgeStatusView {
+        let perms = probe_screen_permissions_async().await;
+        if self.observe_screen_permissions(perms) {
+            self.apply_screen_permissions_change(perms, true).await
+        } else {
+            self.status_with_perms(perms).await
+        }
+    }
+
+    /// Trigger macOS TCC permission guidance and immediately push updated capabilities via heartbeat.
+    pub async fn request_host_screen_permission(
+        &self,
+        permission: &str,
+    ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        let perm = permission.to_owned();
+        let perms = tokio::task::spawn_blocking(move || {
+            let snap = DesktopHostScreenPlatform::request_permission_sync(&perm);
+            ScreenPermissionsView {
+                screen_recording: snap.screen_recording,
+                accessibility: snap.accessibility,
+            }
+        })
+        .await
+        .unwrap_or_else(|_| current_screen_permissions_view());
+
+        self.boost_permission_watch();
+        self.observe_screen_permissions(perms);
+        Ok(self.apply_screen_permissions_change(perms, true).await)
     }
 
     pub async fn status(&self) -> DesktopHostBridgeStatusView {
-        let perms = DesktopHostScreenPlatform::permissions_snapshot_sync();
+        let perms = current_screen_permissions_view();
+        self.status_with_perms(perms).await
+    }
+
+    async fn status_with_perms(&self, perms: ScreenPermissionsView) -> DesktopHostBridgeStatusView {
         let screen_state = self.screen_controller.session_state().await;
         let (configured, connected, space_kind, label, error, screen_enabled, bn_info) = {
             let st = self.state.lock().await;
@@ -1185,13 +1337,41 @@ pub async fn host_bridge_stop(
     Ok(())
 }
 
+/// Starts a lightweight background watcher on macOS that detects Screen Recording and Accessibility
+/// permission grants/revocations in real time and pushes `host-bridge:status-changed` + heartbeats.
+pub fn start_macos_permission_watcher(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let Some(mgr) = app.try_state::<DesktopHostBridgeManager>() else {
+                    return;
+                };
+                let interval = mgr.next_permission_poll_interval();
+                let notify = mgr.permission_watch_notify();
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = notify.notified() => {}
+                }
+                if let Some(mgr) = app.try_state::<DesktopHostBridgeManager>() {
+                    let _ = mgr.sync_screen_permissions_if_changed().await;
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
+
 #[tauri::command]
 pub async fn host_bridge_status(
     window: WebviewWindow,
     mgr: State<'_, DesktopHostBridgeManager>,
 ) -> DesktopResult<DesktopHostBridgeStatusView> {
     ensure_main_window(&window, "host_bridge_status")?;
-    Ok(mgr.status().await)
+    Ok(mgr.refresh_screen_permissions_and_status().await)
 }
 
 #[tauri::command]
@@ -1364,5 +1544,41 @@ mod tests {
         );
         assert!(normalize_http_origin("ftp://example.com").is_err());
         assert!(normalize_http_origin("not-a-url").is_err());
+    }
+
+    #[test]
+    fn screen_permission_watch_state_detects_changes_and_boost_window() {
+        let initial = ScreenPermissionsView {
+            screen_recording: false,
+            accessibility: false,
+        };
+        let mut watch = ScreenPermissionWatchState::new(initial);
+        let t0 = Instant::now();
+
+        assert_eq!(watch.poll_interval_at(t0), PERM_WATCH_IDLE_INTERVAL);
+        assert!(!watch.observe(initial));
+
+        watch.boost_at(t0);
+        assert_eq!(
+            watch.poll_interval_at(t0 + Duration::from_secs(1)),
+            PERM_WATCH_FAST_INTERVAL
+        );
+        assert_eq!(
+            watch.poll_interval_at(t0 + PERM_WATCH_FAST_WINDOW + Duration::from_millis(1)),
+            PERM_WATCH_IDLE_INTERVAL
+        );
+
+        let granted_screen = ScreenPermissionsView {
+            screen_recording: true,
+            accessibility: false,
+        };
+        assert!(watch.observe(granted_screen));
+        assert!(!watch.observe(granted_screen));
+
+        let revoked_screen = ScreenPermissionsView {
+            screen_recording: false,
+            accessibility: false,
+        };
+        assert!(watch.observe(revoked_screen));
     }
 }
