@@ -114,7 +114,12 @@ void main() {
         <String, Object?>{'id': 'bot-b', 'name': '静默', 'dmChannelId': 'ch-b'},
       ],
       'channels': <Object?>[
-        <String, Object?>{'id': 'ch-a', 'kind': 'bot_dm', 'name': '小助', 'updatedAt': staleChannelIso},
+        // An orphan/foreign "Bot DM" channel appearing before the primary bot's real
+        // dmChannelId must be ignored rather than hijacking bots.first.
+        <String, Object?>{'id': 'ch-orphan-bot-dm', 'kind': 'bot_dm', 'name': 'Bot DM', 'updatedAt': staleChannelIso},
+        // Primary bot_dm channels often carry the default DB name "Bot DM";
+        // bootstrap must display the bot's actual name instead of "Bot DM".
+        <String, Object?>{'id': 'ch-a', 'kind': 'bot_dm', 'name': 'Bot DM', 'updatedAt': staleChannelIso},
         <String, Object?>{'id': 'ch-b', 'kind': 'bot_dm', 'name': '静默', 'updatedAt': staleChannelIso},
       ],
       'latestMessages': <Object?>[
@@ -132,8 +137,12 @@ void main() {
 
     backend.applyBootstrapSnapshotForTest(snap);
 
+    expect(controller.conversationById('ch-orphan-bot-dm'), isNull);
+    expect(controller.conversationForBot('bot-a')?.id, 'ch-a');
     final convA = controller.conversationById('ch-a')!;
     final convB = controller.conversationById('ch-b')!;
+    expect(convA.title.zh, '小助');
+    expect(convB.title.zh, '静默');
     expect(convA.timeLabel.zh, _expectedTodayHhMm(todayMsgLocal));
     expect(convA.lastMessage.zh, '今天刚发的最新回复');
     // Channel without messages falls back to channel.updatedAt.

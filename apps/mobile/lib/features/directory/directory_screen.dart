@@ -45,6 +45,12 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
   }
 
   void _openBot(AppController controller, BotProfile bot) {
+    final dmId = bot.dmChannelId;
+    if (dmId != null && dmId.isNotEmpty) {
+      controller.markConversationRead(dmId);
+      _push(AppRoutes.chatPath(dmId));
+      return;
+    }
     final conv = controller.conversationForBot(bot.id);
     if (conv != null) {
       _openConversation(controller, conv);

@@ -578,5 +578,36 @@ void main() {
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
+
+    testWidgets('primary bot DM top capsule displays bot name instead of literal Bot DM channel title', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      final botSelf = controller.bots.first;
+      const convId = 'conv-primary-bot-dm-test';
+      controller.applyConversations(<ConversationSummary>[
+        ...controller.conversations,
+        ConversationSummary(
+          id: convId,
+          title: const LocalizedText.same('Bot DM'),
+          botIds: <String>[botSelf.id],
+          lastMessage: const LocalizedText.same(''),
+          timeLabel: const LocalizedText.same('12:49'),
+          section: ConversationSection.work,
+        ),
+      ]);
+
+      await pumpScreen(
+        tester,
+        controller,
+        ChatScreen(conversationId: convId, draftStore: ChatDraftStore()),
+      );
+
+      expect(find.descendant(of: byKey('chat-title-pill'), matching: find.text(botSelf.name.zh)), findsOneWidget);
+      expect(find.text('Bot DM'), findsNothing);
+      expect(find.textContaining('询问 Bot DM'), findsNothing);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
   });
 }

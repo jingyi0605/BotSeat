@@ -524,8 +524,14 @@ class AppController extends ChangeNotifier {
   ConversationSummary? conversationById(String id) => _conversations.where((c) => c.id == id).firstOrNull;
 
   /// Primary 1:1 conversation of a bot.
-  ConversationSummary? conversationForBot(String botId) =>
-      _conversations.where((c) => !c.isGroup && c.botIds.contains(botId)).firstOrNull;
+  ConversationSummary? conversationForBot(String botId) {
+    final dmId = botById(botId)?.dmChannelId;
+    if (dmId != null && dmId.isNotEmpty) {
+      final exact = conversationById(dmId);
+      if (exact != null) return exact;
+    }
+    return _conversations.where((c) => !c.isGroup && c.botIds.contains(botId)).firstOrNull;
+  }
 
   List<ChatMessage> messagesFor(String conversationId) =>
       _messages.where((m) => m.conversationId == conversationId).toList(growable: false);
