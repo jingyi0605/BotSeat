@@ -9,6 +9,7 @@ import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
 import 'goal_model.dart';
+import 'outcome_action_sheets.dart';
 import 'outcome_sub_screens.dart';
 import 'outcomes_store.dart';
 import 'outcomes_workspace_screen.dart';
@@ -66,11 +67,18 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
   OutcomePhase? _phaseFilter;
   _RecordCategory _categoryFilter = _RecordCategory.all;
   _RecordsScope _recordsScope = _RecordsScope.all;
+  String? _statusFilter;
   String? _botFilter;
   bool _pluginWorkExpanded = false;
+  bool _inProgressExpanded = false;
+  bool _upcomingExpanded = false;
+  int _upcomingDays = 7;
   bool _recentExpanded = false;
   bool _showHistory = false;
   bool _syncedOnMount = false;
+  bool _refreshing = false;
+  bool _actionBusy = false;
+  Timer? _pollTimer;
   final Set<String> _historyOpen = <String>{};
 
   @override
@@ -80,20 +88,70 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       _syncedOnMount = true;
       final app = AppScope.read(context);
       if (app.isLive) {
-        final live = LiveBackendService.maybeOf(app);
-        if (live != null) {
-          unawaited(live.refreshOutcomes());
-        }
+        unawaited(_refreshLive(app));
+        _schedulePoll(app);
       }
     }
   }
 
-  void _push(Widget screen) => Navigator.of(context).push(SpatialDepthPageRoute<void>(builder: (_) => screen));
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  void _schedulePoll(AppController app) {
+    _pollTimer?.cancel();
+    if (!mounted || !app.isLive || LiveBackendService.maybeOf(app) == null) return;
+    final store = OutcomesStore.of(app);
+    final hasFastActivity = store.outcomes.any(
+          (o) =>
+              isPlanningOutcome(o) ||
+              o.triageStatus == 'pending' ||
+              const <String>{'running', 'executing', 'rework', 'preparing'}.contains(o.rawStatus) ||
+              (o.rawStatus == 'scheduled' && o.kind == 'standard'),
+        ) ||
+        store.pluginWork.any((w) => w.isRunning) ||
+        app.tasks.isNotEmpty;
+    final delay = hasFastActivity ? const Duration(seconds: 5) : const Duration(seconds: 30);
+    _pollTimer = Timer(delay, () {
+      if (!mounted) return;
+      unawaited(_refreshLive(app).whenComplete(() {
+        if (mounted) _schedulePoll(app);
+      }));
+    });
+  }
+
+  Future<void> _refreshLive(AppController app, {bool showFeedback = false}) async {
+    if (!app.isLive) return;
+    final live = LiveBackendService.maybeOf(app);
+    if (live == null || _refreshing) return;
+    if (mounted) setState(() => _refreshing = true);
+    try {
+      await live.refreshOutcomes();
+      if (showFeedback && mounted) {
+        final s = S.of(context);
+        showNotice(s.tr('已刷新目标与进行中状态', 'Refreshed goals and live work'));
+      }
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  Future<void> _push(Widget screen) async {
+    await Navigator.of(context).push(SpatialDepthPageRoute<void>(builder: (_) => screen));
+    if (!mounted) return;
+    final app = AppScope.read(context);
+    if (app.isLive) {
+      unawaited(_refreshLive(app));
+    }
+  }
 
   void _openRecordsScope(_RecordsScope scope) {
     setState(() {
       _segment = GoalsSegment.all;
       _categoryFilter = _RecordCategory.all;
+      _statusFilter = null;
       _recordsScope = scope;
     });
   }
@@ -105,26 +163,50 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       case NeedsMeKind.acceptance:
         final o = store.outcomeForNeedsMe(item.id);
         if (o != null) {
-          _push(OutcomeDetailScreen(outcomeId: o.id));
+          unawaited(_push(OutcomeDetailScreen(outcomeId: o.id)));
           return;
         }
       case NeedsMeKind.decision:
         final d = store.decisionForNeedsMe(item.id);
         if (d != null) {
-          _push(DecisionDetailScreen(decisionId: d.id));
+          unawaited(_push(DecisionDetailScreen(decisionId: d.id)));
           return;
         }
       case NeedsMeKind.todo:
         if (item.id.startsWith('inbox-ha-')) {
           final wid = item.id.substring('inbox-ha-'.length);
           if (store.humanActionById(wid) != null) {
-            _push(HumanActionScreen(humanActionId: wid));
+            unawaited(_push(HumanActionScreen(humanActionId: wid)));
             return;
           }
         }
         break;
     }
     showNotice(s.tr('该事项正在同步，请稍后再试', 'This item is still syncing — try again shortly'), error: true);
+  }
+
+  Future<void> _runLiveAction(
+    AppController app,
+    Future<void> Function(LiveBackendService live, OutcomesStore store) action, {
+    String? successMessage,
+  }) async {
+    if (_actionBusy) return;
+    final live = LiveBackendService.maybeOf(app);
+    if (live == null) return;
+    final store = OutcomesStore.of(app);
+    setState(() => _actionBusy = true);
+    try {
+      await action(live, store);
+      if (mounted && successMessage != null) {
+        showNotice(successMessage);
+      }
+    } catch (err) {
+      if (mounted) {
+        showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _actionBusy = false);
+    }
   }
 
   Future<void> _postpone(OutcomesStore store, TodoEntry todo, PostponeOption option) async {
@@ -153,6 +235,25 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     showNotice(s.tr('已延期到 ${_dueLabel(after, store.now, s)}', 'Postponed to ${_dueLabel(after, store.now, s)}'));
   }
 
+  Future<void> _previewPostponeMenu(OutcomesStore store, TodoEntry todo) async {
+    final s = S.of(context);
+    final choice = await showOptionSheet<PostponeOption>(
+      context,
+      title: s.tr('延期「${s.text(todo.title)}」', 'Postpone "${s.text(todo.title)}"'),
+      options: <SheetOption<PostponeOption>>[
+        for (final o in PostponeOption.values)
+          SheetOption<PostponeOption>(
+            value: o,
+            label: s.text(o.label),
+            subtitle: goalDateKey(o.apply(store.now, todo.due)),
+            icon: BotSeatIcons.clock,
+          ),
+      ],
+    );
+    if (choice == null || !mounted) return;
+    await _postpone(store, todo, choice);
+  }
+
   Future<void> _todoMore(OutcomesStore store, TodoEntry todo) async {
     final s = S.of(context);
     final app = AppScope.of(context);
@@ -172,8 +273,10 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     if (!mounted || choice == null) return;
     if (choice == 'convert') {
       if (app.isLive && live != null) {
+        final botId = await pickOutcomeBotId(context, app);
+        if (!mounted) return;
         try {
-          await live.outcomes.convertTodo(store, todo);
+          await live.outcomes.convertTodo(store, todo, botId: botId);
           if (mounted) showNotice(s.tr('已转为目标「${s.text(todo.title)}」', 'Converted to goal "${s.text(todo.title)}"'));
         } catch (err) {
           if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
@@ -199,13 +302,136 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
 
   Future<void> _completeLiveTodo(AppController app, OutcomeRecord item) async {
     final s = S.of(context);
-    final live = LiveBackendService.maybeOf(app);
-    if (live == null) return;
-    try {
-      await live.completeOutcomeTodo(item.id);
-      showNotice(s.tr('已完成「${s.text(item.title)}」', 'Completed "${s.text(item.title)}"'));
-    } catch (err) {
-      showNotice(err.toString(), error: true);
+    await _runLiveAction(
+      app,
+      (live, store) => live.outcomes.performAction(
+        store,
+        item.id,
+        'complete',
+        expectedRevision: item.serverRevision,
+      ),
+      successMessage: s.tr('已完成「${s.text(item.title)}」', 'Completed "${s.text(item.title)}"'),
+    );
+  }
+
+  Future<void> _postponeLiveTodo(AppController app, OutcomesStore store, OutcomeRecord item) async {
+    final s = S.of(context);
+    final result = await showOutcomeDueSheet(
+      context,
+      title: s.tr('延期「${s.text(item.title)}」', 'Postpone "${s.text(item.title)}"'),
+      now: store.now,
+      currentDue: item.due,
+      allowClear: true,
+      postponeMode: true,
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case DueDateCleared():
+        await _runLiveAction(
+          app,
+          (live, st) => live.outcomes.updateDueDate(st, item.id, null),
+          successMessage: s.tr('已清除截止日期', 'Cleared due date'),
+        );
+      case DueDatePicked(:final date, :final fromPreset):
+        if (fromPreset && item.due != null && !date.isAfter(item.due!)) {
+          showNotice(s.tr('原期限更晚，已保持不变', 'The current due date is later — kept unchanged'));
+          return;
+        }
+        await _runLiveAction(
+          app,
+          (live, st) => live.outcomes.updateDueDate(st, item.id, date),
+          successMessage: s.tr(
+            '已延期到 ${formatOutcomeDateLabel(date, store.now, s) ?? goalDateKey(date)}',
+            'Postponed to ${formatOutcomeDateLabel(date, store.now, s) ?? goalDateKey(date)}',
+          ),
+        );
+    }
+  }
+
+  Future<void> _convertLiveToGoal(AppController app, OutcomeRecord item) async {
+    final s = S.of(context);
+    final botId = await pickOutcomeBotId(
+      context,
+      app,
+      currentBotId: item.botId,
+      title: s.tr('选择负责机器人', 'Choose bot for this goal'),
+    );
+    if (!mounted || botId == null || botId.isEmpty) return;
+    await _runLiveAction(
+      app,
+      (live, store) => live.outcomes.convertOutcome(
+        store,
+        item.id,
+        targetKind: 'standard',
+        expectedRevision: item.serverRevision,
+        botId: botId,
+        autoPlan: true,
+      ),
+      successMessage: s.tr('已转为目标「${s.text(item.title)}」', 'Converted to goal "${s.text(item.title)}"'),
+    );
+  }
+
+  Future<void> _liveTodoMore(AppController app, OutcomesStore store, OutcomeRecord item) async {
+    final s = S.of(context);
+    final closed = isFinishedOutcome(item);
+    final choice = await showOptionSheet<String>(
+      context,
+      title: s.text(item.title),
+      options: <SheetOption<String>>[
+        if (!closed && (item.rawStatus == 'open' || item.rawStatus == 'waiting'))
+          SheetOption<String>(value: 'complete', label: s.tr('标记完成', 'Mark done'), icon: BotSeatIcons.checkCircle),
+        if (!closed)
+          SheetOption<String>(value: 'postpone', label: s.tr('延期 / 改期', 'Postpone / due date'), icon: BotSeatIcons.clock),
+        if (!closed && app.bots.isNotEmpty)
+          SheetOption<String>(
+            value: 'convert',
+            label: s.tr('转为目标', 'Convert to goal'),
+            subtitle: s.tr('交由机器人规划并执行', 'Let a bot plan and run it'),
+            icon: BotSeatIcons.target,
+          ),
+        if (closed || item.rawStatus == 'waiting')
+          SheetOption<String>(value: 'restore', label: s.tr('恢复待办', 'Restore to-do'), icon: BotSeatIcons.rotate),
+        SheetOption<String>(value: 'detail', label: s.tr('查看详情', 'View details'), icon: BotSeatIcons.info),
+        if (!closed)
+          SheetOption<String>(
+            value: 'cancel',
+            label: s.tr('取消待办', 'Cancel to-do'),
+            icon: BotSeatIcons.xCircle,
+            destructive: true,
+          ),
+      ],
+    );
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case 'complete':
+        await _completeLiveTodo(app, item);
+      case 'postpone':
+        await _postponeLiveTodo(app, store, item);
+      case 'convert':
+        await _convertLiveToGoal(app, item);
+      case 'restore':
+        await _runLiveAction(
+          app,
+          (live, st) => live.outcomes.performAction(st, item.id, 'restore', expectedRevision: item.serverRevision),
+          successMessage: s.tr('已恢复待办', 'Restored to-do'),
+        );
+      case 'detail':
+        await _push(OutcomeDetailScreen(outcomeId: item.id));
+      case 'cancel':
+        final ok = await showConfirmSheet(
+          context,
+          title: s.tr('取消待办', 'Cancel to-do'),
+          message: s.tr('确定取消「${s.text(item.title)}」吗？之后仍可在全部记录中恢复。',
+              'Cancel "${s.text(item.title)}"? You can restore it later from All records.'),
+          confirmLabel: s.tr('取消待办', 'Cancel to-do'),
+          destructive: true,
+        );
+        if (!ok || !mounted) return;
+        await _runLiveAction(
+          app,
+          (live, st) => live.outcomes.performAction(st, item.id, 'cancel', expectedRevision: item.serverRevision),
+          successMessage: s.tr('已取消待办', 'Cancelled to-do'),
+        );
     }
   }
 
@@ -213,16 +439,41 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     final s = S.of(context);
     final live = LiveBackendService.maybeOf(app);
     if (live != null && app.isLive) {
-      try {
-        await live.acknowledgePluginWork(w.id, w.revision);
-        showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
-      } catch (err) {
-        showNotice(err.toString(), error: true);
-      }
+      await _runLiveAction(
+        app,
+        (l, _) => l.acknowledgePluginWork(w.id, w.revision),
+        successMessage: s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'),
+      );
       return;
     }
     store.acknowledgePluginWork(w.id);
     showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
+  }
+
+  void _openPluginWork(AppController app, OutcomesStore store, PluginWorkItem w) {
+    final linked = (w.outcomeId != null && w.outcomeId!.isNotEmpty) ? store.outcomeById(w.outcomeId!) : null;
+    final s = S.of(context);
+    unawaited(
+      showPluginWorkDetailSheet(
+        context,
+        item: w,
+        now: store.now,
+        linkedOutcomeTitle: linked == null ? null : s.text(linked.title),
+        onOpenLinkedOutcome: linked == null ? null : () => unawaited(_push(OutcomeDetailScreen(outcomeId: linked.id))),
+        onAcknowledge: w.needsAttention ? () => _acknowledgeLivePluginWork(app, store, w) : null,
+      ),
+    );
+  }
+
+  void _openActiveRun(AppController app, ActiveTask task) {
+    final channelId = task.channelId ??
+        app.conversationForBot(task.botId)?.id ??
+        app.botById(task.botId)?.dmChannelId;
+    if (channelId != null && channelId.isNotEmpty) {
+      Navigator.of(context).pushNamed(AppRoutes.chatPath(channelId));
+      return;
+    }
+    Navigator.of(context).pushNamed(AppRoutes.botDetailsPath(task.botId));
   }
 
   @override
@@ -239,8 +490,9 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     final s = S.of(context);
     final desktopMode = app.isLive || store.hasLiveOutcomes;
     final grouped = desktopMode ? groupOutcomesLikeDesktop(store.outcomes, store.now) : null;
-    final pluginAttention =
-        desktopMode ? store.pluginWork.where((w) => w.needsAttention).toList(growable: false) : const <PluginWorkItem>[];
+    final pluginAttention = desktopMode
+        ? sortPluginWorkLatestFirst(store.pluginWork.where((w) => w.needsAttention))
+        : const <PluginWorkItem>[];
     final needsCount =
         desktopMode ? (grouped!.needsMe.length + pluginAttention.length) : (app.needsMe.length + store.todos.length);
 
@@ -307,6 +559,13 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
       leading: const GlassBackButton(),
       embeddedTrailing: <Widget>[
+        if (app.isLive)
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('goals-refresh-button'),
+            icon: BotSeatIcons.refresh,
+            semanticLabel: s.tr('刷新目标', 'Refresh goals'),
+            onPressed: _refreshing ? null : () => unawaited(_refreshLive(app, showFeedback: true)),
+          ),
         PaneHeaderIconButton(
           key: const ValueKey<String>('goals-search-button'),
           icon: _searching ? BotSeatIcons.close : BotSeatIcons.search,
@@ -320,6 +579,13 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
         ),
       ],
       trailing: <Widget>[
+        if (app.isLive)
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('goals-refresh-button'),
+            icon: BotSeatIcons.refresh,
+            semanticLabel: s.tr('刷新目标', 'Refresh goals'),
+            onPressed: _refreshing ? null : () => unawaited(_refreshLive(app, showFeedback: true)),
+          ),
         GlassIconCapsuleButton(
           key: const ValueKey<String>('goals-search-button'),
           icon: _searching ? BotSeatIcons.close : BotSeatIcons.search,
@@ -356,14 +622,44 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
-    final pluginRunning = store.pluginWork.where((w) => w.isRunning).toList(growable: false);
-    final pluginCompleted = store.pluginWork
-        .where((w) => w.isCompleted && (_showHistory || !w.updatedAt.isBefore(shiftGoalDays(store.now, -7))))
-        .toList(growable: false);
+
+    final pluginRunning = sortPluginWorkLatestFirst(store.pluginWork.where((w) => w.isRunning));
+    final pluginCompleted = sortPluginWorkLatestFirst(
+      store.pluginWork.where((w) => w.isCompleted && (_showHistory || !w.updatedAt.isBefore(shiftGoalDays(store.now, -7)))),
+    );
+    final representedRunIds = <String>{
+      for (final w in pluginRunning)
+        if (w.requestRunId != null && w.requestRunId!.isNotEmpty) w.requestRunId!,
+      for (final w in pluginAttention)
+        if (w.requestRunId != null && w.requestRunId!.isNotEmpty) w.requestRunId!,
+    };
+    final liveActivity = app.tasks
+        .where((t) => t.origin != 'outcome' && !representedRunIds.contains(t.id) && app.botById(t.botId) != null)
+        .toList(growable: false)
+      ..sort((a, b) => (b.startedAt ?? DateTime.fromMillisecondsSinceEpoch(0))
+          .compareTo(a.startedAt ?? DateTime.fromMillisecondsSinceEpoch(0)));
+
     final attentionCount = grouped.needsMe.length + pluginAttention.length;
-    final workCount = grouped.inProgress.length + pluginRunning.length;
+    final localCount = grouped.inProgress.length + liveActivity.length;
+    final workCount = localCount + pluginRunning.length;
+    final mixedWork = liveActivity.isNotEmpty || pluginRunning.isNotEmpty;
+
+    final upcomingHorizon = shiftGoalDays(store.now, _upcomingDays + 1);
+    final upcoming = grouped.upcoming.where((o) {
+      final ts = outcomeWhenTimestamp(o);
+      return ts != null && ts.isBefore(upcomingHorizon);
+    }).toList(growable: false);
+
     final recentOutcomes = _showHistory ? grouped.done : grouped.recentDone;
     final recentTotal = recentOutcomes.length + pluginCompleted.length;
+
+    final shownGoals = _inProgressExpanded ? grouped.inProgress : grouped.inProgress.take(5).toList(growable: false);
+    final remAfterGoals = _inProgressExpanded ? liveActivity.length : (5 - shownGoals.length).clamp(0, 5).toInt();
+    final shownRuns = liveActivity.take(remAfterGoals).toList(growable: false);
+    final remAfterRuns = _inProgressExpanded
+        ? pluginRunning.length
+        : (5 - shownGoals.length - shownRuns.length).clamp(0, 5).toInt();
+    final shownPlugins = pluginRunning.take(remAfterRuns).toList(growable: false);
 
     return <Widget>[
       Padding(
@@ -385,7 +681,13 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                 key: const ValueKey<String>('stat-in-progress'),
                 value: '$workCount',
                 label: s.inProgress,
-                onTap: () => _openRecordsScope(_RecordsScope.inProgress),
+                onTap: () {
+                  if (mixedWork) {
+                    setState(() => _inProgressExpanded = true);
+                  } else {
+                    _openRecordsScope(_RecordsScope.inProgress);
+                  }
+                },
               ),
             ),
             const SizedBox(width: 7),
@@ -413,8 +715,20 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       FeatureSectionHeader(
         title: s.inProgress,
         count: '$workCount',
-        more: workCount > 0 ? s.tr('全部 $workCount', 'All $workCount') : null,
-        onMore: () => _openRecordsScope(_RecordsScope.inProgress),
+        more: workCount == 0
+            ? null
+            : mixedWork
+                ? (workCount > 5
+                    ? (_inProgressExpanded ? s.tr('收起', 'Collapse') : s.tr('全部 $workCount', 'All $workCount'))
+                    : null)
+                : s.tr('全部 $workCount', 'All $workCount'),
+        onMore: () {
+          if (mixedWork) {
+            setState(() => _inProgressExpanded = !_inProgressExpanded);
+          } else {
+            _openRecordsScope(_RecordsScope.inProgress);
+          }
+        },
       ),
       if (workCount == 0)
         EmptyStateCard(
@@ -427,29 +741,75 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
         FeatureCard(
           child: DividedColumn(
             children: <Widget>[
-              for (final o in grouped.inProgress.take(5))
-                _DesktopOutcomeRow(
-                  record: o,
-                  bot: o.botId.isEmpty ? null : app.botById(o.botId),
-                  now: store.now,
+              for (final o in shownGoals)
+                _buildDesktopOutcomeRow(
+                  app,
+                  store,
+                  o,
                   showProgress: o.stepsTotal > 0,
-                  onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                  showInlineActions: false,
                 ),
-              for (final w in pluginRunning.take((5 - grouped.inProgress.length).clamp(0, 5)))
+              for (final task in shownRuns)
+                _LiveRunRow(
+                  task: task,
+                  bot: app.botById(task.botId),
+                  now: store.now,
+                  onTap: () => _openActiveRun(app, task),
+                ),
+              for (final w in shownPlugins)
                 _PluginActivityRow(
                   item: w,
+                  now: store.now,
+                  onTap: () => _openPluginWork(app, store, w),
                   onAcknowledge: null,
                 ),
             ],
           ),
         ),
-      FeatureSectionHeader(
-        title: s.tr('近期安排', 'Upcoming'),
-        count: '${grouped.upcoming.length}',
-        more: s.calendar,
-        onMore: () => widget.onOpenTab(OutcomesTab.calendar),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX + 2, 14, BotSeatMetrics.pagePaddingX, 6),
+        child: Row(
+          children: <Widget>[
+            Text(
+              s.tr('近期安排', 'Upcoming'),
+              style: theme.typography.sectionHeader.copyWith(color: p.text, fontSize: 13),
+            ),
+            const SizedBox(width: 6),
+            Text('${upcoming.length}', style: theme.typography.caption.copyWith(color: p.faint, fontWeight: FontWeight.w500)),
+            const Spacer(),
+            InlinePill(
+              key: const ValueKey<String>('goals-upcoming-range'),
+              label: s.tr('未来 $_upcomingDays 天', 'Next $_upcomingDays d'),
+              outlined: true,
+              onTap: () async {
+                final picked = await showOptionSheet<int>(
+                  context,
+                  title: s.tr('近期安排范围', 'Upcoming window'),
+                  options: <SheetOption<int>>[
+                    SheetOption<int>(value: 7, label: s.tr('未来 7 天', 'Next 7 days'), selected: _upcomingDays == 7),
+                    SheetOption<int>(value: 15, label: s.tr('未来 15 天', 'Next 15 days'), selected: _upcomingDays == 15),
+                    SheetOption<int>(value: 30, label: s.tr('未来 30 天', 'Next 30 days'), selected: _upcomingDays == 30),
+                  ],
+                );
+                if (picked != null && mounted) {
+                  setState(() {
+                    _upcomingDays = picked;
+                    _upcomingExpanded = false;
+                  });
+                }
+              },
+            ),
+            const SizedBox(width: 6),
+            InlinePill(
+              key: const ValueKey<String>('goals-upcoming-calendar'),
+              label: s.calendar,
+              outlined: true,
+              onTap: () => widget.onOpenTab(OutcomesTab.calendar),
+            ),
+          ],
+        ),
       ),
-      if (grouped.upcoming.isEmpty)
+      if (upcoming.isEmpty)
         EmptyStateCard(
           key: const ValueKey<String>('goals-upcoming-empty'),
           icon: BotSeatIcons.calendar,
@@ -459,13 +819,21 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
         FeatureCard(
           child: DividedColumn(
             children: <Widget>[
-              for (final o in grouped.upcoming.take(5))
-                _DesktopOutcomeRow(
-                  record: o,
-                  bot: o.botId.isEmpty ? null : app.botById(o.botId),
-                  now: store.now,
+              for (final o in (_upcomingExpanded ? upcoming : upcoming.take(5)))
+                _buildDesktopOutcomeRow(
+                  app,
+                  store,
+                  o,
                   upcoming: true,
-                  onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                  showInlineActions: false,
+                ),
+              if (upcoming.length > 5)
+                GroupedRow(
+                  key: const ValueKey<String>('goals-upcoming-toggle'),
+                  title: _upcomingExpanded
+                      ? s.tr('收起近期安排', 'Show fewer')
+                      : s.tr('展开全部 ${upcoming.length} 项', 'Show all ${upcoming.length}'),
+                  onTap: () => setState(() => _upcomingExpanded = !_upcomingExpanded),
                 ),
             ],
           ),
@@ -512,16 +880,18 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
             child: DividedColumn(
               children: <Widget>[
                 for (final o in recentOutcomes)
-                  _DesktopOutcomeRow(
-                    record: o,
-                    bot: o.botId.isEmpty ? null : app.botById(o.botId),
-                    now: store.now,
+                  _buildDesktopOutcomeRow(
+                    app,
+                    store,
+                    o,
                     recordView: true,
-                    onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                    showInlineActions: o.kind == 'todo',
                   ),
                 for (final w in pluginCompleted)
                   _PluginActivityRow(
                     item: w,
+                    now: store.now,
+                    onTap: () => _openPluginWork(app, store, w),
                     onAcknowledge: null,
                   ),
               ],
@@ -574,24 +944,202 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
         child: DividedColumn(
           children: <Widget>[
             for (final o in shownItems)
-              _DesktopOutcomeRow(
-                record: o,
-                bot: o.botId.isEmpty ? null : app.botById(o.botId),
-                now: store.now,
-                onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
-                onCompleteTodo: o.kind == 'todo' && (o.rawStatus == 'open' || o.rawStatus == 'waiting')
-                    ? () => _completeLiveTodo(app, o)
-                    : null,
+              _buildDesktopOutcomeRow(
+                app,
+                store,
+                o,
+                showInlineActions: true,
               ),
             for (final w in shownPlugins)
               _PluginActivityRow(
                 item: w,
-                onAcknowledge: () => _acknowledgeLivePluginWork(app, store, w),
+                now: store.now,
+                onTap: () => _openPluginWork(app, store, w),
+                onAcknowledge: (_actionBusy || app.enterpriseFailClosed)
+                    ? null
+                    : () => _acknowledgeLivePluginWork(app, store, w),
               ),
           ],
         ),
       ),
     ];
+  }
+
+  Widget _buildDesktopOutcomeRow(
+    AppController app,
+    OutcomesStore store,
+    OutcomeRecord o, {
+    bool upcoming = false,
+    bool recordView = false,
+    bool showProgress = false,
+    required bool showInlineActions,
+  }) {
+    final s = S.of(context);
+    final disabled = _actionBusy || app.enterpriseFailClosed;
+    final canLiveWrite = app.isLive && LiveBackendService.maybeOf(app) != null && !disabled;
+    final isTodo = o.kind == 'todo';
+    final canComplete = isTodo && (o.rawStatus == 'open' || o.rawStatus == 'waiting');
+    final isSuggestedTodo = isTodo && o.rawStatus == 'suggested';
+    final canRestoreTodo = isTodo && (isFinishedOutcome(o) || o.rawStatus == 'waiting');
+    final isFailedNote = o.kind == 'note' && o.triageStatus == 'failed' && !isFinishedOutcome(o);
+
+    final quickPills = <Widget>[];
+    if (showInlineActions && canLiveWrite) {
+      if (isSuggestedTodo) {
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('todo-adopt-${o.id}'),
+            label: s.tr('采纳', 'Adopt'),
+            primary: true,
+            onTap: () => _runLiveAction(
+              app,
+              (live, st) => live.outcomes.performAction(st, o.id, 'accept_todo', expectedRevision: o.serverRevision),
+              successMessage: s.tr('已采纳待办', 'Adopted to-do'),
+            ),
+          ),
+        );
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('todo-dismiss-${o.id}'),
+            label: s.tr('忽略', 'Dismiss'),
+            outlined: true,
+            onTap: () => _runLiveAction(
+              app,
+              (live, st) => live.outcomes.performAction(st, o.id, 'dismiss', expectedRevision: o.serverRevision),
+              successMessage: s.tr('已忽略建议', 'Dismissed suggestion'),
+            ),
+          ),
+        );
+      } else if (isTodo && !isFinishedOutcome(o)) {
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('live-todo-postpone-${o.id}'),
+            label: s.tr('延期', 'Postpone'),
+            icon: BotSeatIcons.clock,
+            outlined: true,
+            onTap: () => _postponeLiveTodo(app, store, o),
+          ),
+        );
+        if (app.bots.isNotEmpty) {
+          quickPills.add(
+            InlinePill(
+              key: ValueKey<String>('live-todo-convert-${o.id}'),
+              label: s.tr('转为目标', 'To goal'),
+              icon: BotSeatIcons.target,
+              outlined: true,
+              onTap: () => _convertLiveToGoal(app, o),
+            ),
+          );
+        }
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('live-todo-more-${o.id}'),
+            label: '…',
+            outlined: true,
+            onTap: () => _liveTodoMore(app, store, o),
+          ),
+        );
+      } else if (canRestoreTodo) {
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('live-todo-restore-${o.id}'),
+            label: s.tr('恢复待办', 'Restore'),
+            outlined: true,
+            onTap: () => _runLiveAction(
+              app,
+              (live, st) => live.outcomes.performAction(st, o.id, 'restore', expectedRevision: o.serverRevision),
+              successMessage: s.tr('已恢复待办', 'Restored to-do'),
+            ),
+          ),
+        );
+      } else if (isFailedNote) {
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('note-retry-triage-${o.id}'),
+            label: s.tr('重试整理', 'Retry triage'),
+            primary: true,
+            onTap: () => _runLiveAction(
+              app,
+              (live, st) => live.outcomes.requestPlan(
+                st,
+                o.id,
+                mode: 'triage',
+                expectedRevision: o.serverRevision,
+                reloadDetail: false,
+              ),
+              successMessage: s.tr('已重新提交整理', 'Re-queued triage'),
+            ),
+          ),
+        );
+      } else if (o.rawStatus == 'paused' && isGoalOutcome(o)) {
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('goal-resume-${o.id}'),
+            label: s.tr('恢复执行', 'Resume'),
+            primary: true,
+            onTap: () => _runLiveAction(
+              app,
+              (live, st) => live.outcomes.performAction(st, o.id, 'resume', expectedRevision: o.serverRevision),
+              successMessage: s.tr('已恢复执行', 'Resumed'),
+            ),
+          ),
+        );
+      } else if (o.rawStatus == 'failed' && isGoalOutcome(o)) {
+        quickPills.add(
+          InlinePill(
+            key: ValueKey<String>('goal-recover-${o.id}'),
+            label: s.tr('恢复异常', 'Recover'),
+            primary: true,
+            onTap: () => _runLiveAction(
+              app,
+              (live, st) => live.outcomes.reconcileOutcome(st, o.id),
+              successMessage: s.tr('已触发异常恢复', 'Recovery triggered'),
+            ),
+          ),
+        );
+      }
+    }
+
+    String? trailingActionLabel;
+    bool trailingActionPrimary = false;
+    VoidCallback? trailingAction;
+    if (!upcoming && !recordView) {
+      if (canComplete && canLiveWrite) {
+        trailingActionLabel = s.tr('完成', 'Done');
+        trailingActionPrimary = true;
+        trailingAction = () => _completeLiveTodo(app, o);
+      } else if (showInlineActions && outcomeNeedsApproval(o)) {
+        trailingActionLabel = s.tr('审查方案', 'Review plan');
+        trailingActionPrimary = true;
+        trailingAction = () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id)));
+      } else if (showInlineActions && (o.rawStatus == 'review_pending' || o.rawStatus == 'pending_acceptance')) {
+        trailingActionLabel = s.tr('去验收', 'Review');
+        trailingActionPrimary = true;
+        trailingAction = () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id)));
+      } else if (showInlineActions && o.rawStatus == 'decision_pending') {
+        trailingActionLabel = s.tr('去决策', 'Decide');
+        trailingActionPrimary = true;
+        trailingAction = () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id)));
+      } else if (showInlineActions && o.rawStatus == 'human_action_pending') {
+        trailingActionLabel = s.tr('去处理', 'Handle');
+        trailingAction = () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id)));
+      }
+    }
+
+    return _DesktopOutcomeRow(
+      record: o,
+      bot: o.botId.isEmpty ? null : app.botById(o.botId),
+      now: store.now,
+      upcoming: upcoming,
+      recordView: recordView,
+      showProgress: showProgress,
+      onTap: () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id))),
+      trailingActionKey: canComplete ? ValueKey<String>('complete-todo-${o.id}') : ValueKey<String>('row-action-${o.id}'),
+      trailingActionLabel: trailingActionLabel,
+      trailingActionPrimary: trailingActionPrimary,
+      onTrailingAction: trailingAction,
+      footerActions: quickPills,
+    );
   }
 
   List<Widget> _desktopAllRecords(AppController app, OutcomesStore store, GroupedOutcomes grouped) {
@@ -611,12 +1159,35 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     final records = base.where((o) {
       if (!_categoryFilter.matches(o.kind)) return false;
       if (_botFilter != null && o.botId != _botFilter) return false;
+      if (_statusFilter != null && o.rawStatus != _statusFilter) return false;
       return _matchesOutcome(o, s);
     }).toList(growable: false);
 
     final botName = _botFilter == null
         ? s.tr('全部机器人', 'All bots')
         : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?'));
+
+    final statusFilterLabel = _statusFilter == null
+        ? s.tr('全部状态', 'All statuses')
+        : s.text(outcomeRawStatusLabel(_statusFilter!, recordView: true));
+
+    const filterableStatuses = <String>[
+      'planning',
+      'pending_approval',
+      'running',
+      'decision_pending',
+      'human_action_pending',
+      'review_pending',
+      'paused',
+      'failed',
+      'open',
+      'suggested',
+      'waiting',
+      'scheduled',
+      'accepted',
+      'cancelled',
+      'archived',
+    ];
 
     String? scopeLabel;
     switch (_recordsScope) {
@@ -652,6 +1223,29 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
               if (choice != null && mounted) setState(() => _botFilter = choice.isEmpty ? null : choice);
             },
           ),
+          ChipPill(
+            key: const ValueKey<String>('records-status-filter'),
+            label: statusFilterLabel,
+            icon: BotSeatIcons.chevronDown,
+            outlined: true,
+            selected: _statusFilter != null,
+            onTap: () async {
+              final choice = await showOptionSheet<String>(
+                context,
+                title: s.tr('按状态筛选', 'Filter by status'),
+                options: <SheetOption<String>>[
+                  SheetOption<String>(value: '', label: s.tr('全部状态', 'All statuses'), selected: _statusFilter == null),
+                  for (final st in filterableStatuses)
+                    SheetOption<String>(
+                      value: st,
+                      label: s.text(outcomeRawStatusLabel(st, recordView: true)),
+                      selected: _statusFilter == st,
+                    ),
+                ],
+              );
+              if (choice != null && mounted) setState(() => _statusFilter = choice.isEmpty ? null : choice);
+            },
+          ),
           if (scopeLabel != null)
             ChipPill(
               key: const ValueKey<String>('records-scope-chip'),
@@ -683,7 +1277,7 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                   record: o,
                   bot: o.botId.isEmpty ? null : app.botById(o.botId),
                   now: store.now,
-                  onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                  onTap: () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id))),
                 ),
             ],
           ),
@@ -745,7 +1339,7 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
         child: DividedColumn(
           children: <Widget>[
             for (final o in app.outcomes)
-              _ActiveOutcomeRow(summary: o, onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id))),
+              _ActiveOutcomeRow(summary: o, onTap: () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id)))),
           ],
         ),
       ),
@@ -796,6 +1390,7 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                     showNotice(s.tr('已完成「${s.text(t.title)}」', 'Completed "${s.text(t.title)}"'));
                   }
                 },
+                onOpenPostponeMenu: () => unawaited(_previewPostponeMenu(store, t)),
                 onPostpone: (o) => unawaited(_postpone(store, t, o)),
                 onMore: () => _todoMore(store, t),
               ),
@@ -865,7 +1460,7 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                 _RecordRow(
                   record: o,
                   bot: app.botById(o.botId),
-                  onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                  onTap: () => unawaited(_push(OutcomeDetailScreen(outcomeId: o.id))),
                 ),
             ],
           ),
@@ -1025,7 +1620,7 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       child: GestureDetector(
         key: const ValueKey<String>('enterprise-collab-entry'),
         behavior: HitTestBehavior.opaque,
-        onTap: () => _push(const EnterpriseCollabScreen()),
+        onTap: () => unawaited(_push(const EnterpriseCollabScreen())),
         child: Container(
           height: 40,
           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1060,7 +1655,11 @@ class _DesktopOutcomeRow extends StatelessWidget {
     this.upcoming = false,
     this.recordView = false,
     this.showProgress = false,
-    this.onCompleteTodo,
+    this.trailingActionKey,
+    this.trailingActionLabel,
+    this.trailingActionPrimary = false,
+    this.onTrailingAction,
+    this.footerActions = const <Widget>[],
   });
 
   final OutcomeRecord record;
@@ -1070,7 +1669,11 @@ class _DesktopOutcomeRow extends StatelessWidget {
   final bool upcoming;
   final bool recordView;
   final bool showProgress;
-  final VoidCallback? onCompleteTodo;
+  final Key? trailingActionKey;
+  final String? trailingActionLabel;
+  final bool trailingActionPrimary;
+  final VoidCallback? onTrailingAction;
+  final List<Widget> footerActions;
 
   @override
   Widget build(BuildContext context) {
@@ -1085,6 +1688,7 @@ class _DesktopOutcomeRow extends StatelessWidget {
     final dateLabel = formatOutcomeDateLabel(date, now, s, raw: dateRaw);
     final metaParts = <String>[
       if (bot != null) s.text(bot!.name),
+      if (dateLabel != null && onTrailingAction != null) dateLabel,
       if (record.summary != null && record.summary!.trim().isNotEmpty && record.summary!.trim() != s.text(record.title))
         record.summary!.trim(),
     ];
@@ -1125,19 +1729,23 @@ class _DesktopOutcomeRow extends StatelessWidget {
                           metaParts.join(' · '),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.typography.caption,
+                          style: theme.typography.caption.copyWith(
+                            color: isOutcomeLate(record, now) && onTrailingAction != null
+                                ? theme.palette.danger
+                                : theme.palette.muted,
+                          ),
                         ),
                       ],
                     ],
                   ),
                 ),
                 const SizedBox(width: 8),
-                if (onCompleteTodo != null)
+                if (trailingActionLabel != null && onTrailingAction != null)
                   InlinePill(
-                    key: ValueKey<String>('complete-todo-${record.id}'),
-                    label: s.tr('完成', 'Done'),
-                    primary: true,
-                    onTap: onCompleteTodo,
+                    key: trailingActionKey,
+                    label: trailingActionLabel!,
+                    primary: trailingActionPrimary,
+                    onTap: onTrailingAction,
                   )
                 else if (dateLabel != null)
                   Text(
@@ -1154,6 +1762,89 @@ class _DesktopOutcomeRow extends StatelessWidget {
               const SizedBox(height: 7),
               StepSegmentsBar(done: record.stepsDone, total: record.stepsTotal),
             ],
+            if (footerActions.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: footerActions,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LiveRunRow extends StatelessWidget {
+  const _LiveRunRow({
+    required this.task,
+    required this.bot,
+    required this.now,
+    required this.onTap,
+  });
+
+  final ActiveTask task;
+  final BotProfile? bot;
+  final DateTime now;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    final timeLabel = task.startedAt == null
+        ? null
+        : formatOutcomeDateLabel(task.startedAt, now, s, raw: task.startedAt!.toIso8601String());
+    return GestureDetector(
+      key: ValueKey<String>('live-run-row-${task.id}'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: <Widget>[
+            if (bot != null) ...<Widget>[BotAvatar(spec: bot!.avatar, size: 28), const SizedBox(width: 9)],
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      StatusPill(
+                        label: task.queued ? s.tr('排队中', 'Queued') : s.inProgress,
+                        tone: StatusTone.neutral,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          s.text(task.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.rowTitle.copyWith(fontSize: 13.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    <String>[
+                      if (bot != null) s.text(bot!.name),
+                      s.text(task.detail),
+                    ].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.typography.caption,
+                  ),
+                ],
+              ),
+            ),
+            if (timeLabel != null) ...<Widget>[
+              const SizedBox(width: 8),
+              Text(timeLabel, style: theme.typography.caption),
+            ] else
+              Icon(BotSeatIcons.chevronRight, size: 15, color: theme.palette.faint),
           ],
         ),
       ),
@@ -1230,9 +1921,16 @@ class _DesktopRecordRow extends StatelessWidget {
 }
 
 class _PluginActivityRow extends StatelessWidget {
-  const _PluginActivityRow({required this.item, required this.onAcknowledge});
+  const _PluginActivityRow({
+    required this.item,
+    required this.now,
+    required this.onTap,
+    required this.onAcknowledge,
+  });
 
   final PluginWorkItem item;
+  final DateTime now;
+  final VoidCallback onTap;
   final VoidCallback? onAcknowledge;
 
   @override
@@ -1253,55 +1951,67 @@ class _PluginActivityRow extends StatelessWidget {
         : item.isRunning
             ? StatusTone.neutral
             : StatusTone.success;
+    final timeLabel = item.updatedAt.millisecondsSinceEpoch > 0
+        ? formatOutcomeDateLabel(item.updatedAt, now, s, raw: item.updatedAt.toIso8601String())
+        : null;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      child: Row(
-        children: <Widget>[
-          Icon(BotSeatIcons.puzzle, size: 20, color: theme.palette.muted),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    StatusPill(label: label, tone: tone),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        s.text(item.title),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.typography.rowTitle.copyWith(fontSize: 13.5),
+    return GestureDetector(
+      key: ValueKey<String>('plugin-row-${item.id}'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: <Widget>[
+            Icon(BotSeatIcons.puzzle, size: 20, color: theme.palette.muted),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      StatusPill(label: label, tone: tone),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          s.text(item.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.rowTitle.copyWith(fontSize: 13.5),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  <String>[
-                    s.text(item.plugin),
-                    if (item.workspace != null && item.workspace!.isNotEmpty) item.workspace!,
-                    if (item.detail != null && item.detail!.isNotEmpty) item.detail!,
-                  ].join(' · '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.typography.caption,
-                ),
-              ],
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    <String>[
+                      s.text(item.plugin),
+                      if (item.workspace != null && item.workspace!.isNotEmpty) item.workspace!,
+                      if (item.detail != null && item.detail!.isNotEmpty) item.detail!,
+                    ].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.typography.caption,
+                  ),
+                ],
+              ),
             ),
-          ),
-          if (onAcknowledge != null) ...<Widget>[
-            const SizedBox(width: 8),
-            InlinePill(
-              key: ValueKey<String>('plugin-ack-${item.id}'),
-              label: s.tr('确认', 'Ack'),
-              primary: true,
-              onTap: onAcknowledge,
-            ),
+            if (onAcknowledge != null) ...<Widget>[
+              const SizedBox(width: 8),
+              InlinePill(
+                key: ValueKey<String>('plugin-ack-${item.id}'),
+                label: s.tr('确认', 'Ack'),
+                primary: true,
+                onTap: onAcknowledge,
+              ),
+            ] else if (timeLabel != null) ...<Widget>[
+              const SizedBox(width: 8),
+              Text(timeLabel, style: theme.typography.caption),
+            ] else
+              Icon(BotSeatIcons.chevronRight, size: 15, color: theme.palette.faint),
           ],
-        ],
+        ),
       ),
     );
   }
@@ -1381,6 +2091,7 @@ class _TodoRow extends StatelessWidget {
     required this.dueLabel,
     required this.dueSoon,
     required this.onComplete,
+    required this.onOpenPostponeMenu,
     required this.onPostpone,
     required this.onMore,
   });
@@ -1389,6 +2100,7 @@ class _TodoRow extends StatelessWidget {
   final String dueLabel;
   final bool dueSoon;
   final VoidCallback onComplete;
+  final VoidCallback onOpenPostponeMenu;
   final ValueChanged<PostponeOption> onPostpone;
   final VoidCallback onMore;
 
@@ -1455,7 +2167,12 @@ class _TodoRow extends StatelessWidget {
                   runSpacing: 4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
-                    InlinePill(label: s.tr('延期', 'Snooze'), outlined: true),
+                    InlinePill(
+                      key: ValueKey<String>('todo-snooze-${todo.id}'),
+                      label: s.tr('延期', 'Snooze'),
+                      outlined: true,
+                      onTap: onOpenPostponeMenu,
+                    ),
                     for (final o in PostponeOption.values)
                       InlinePill(
                         key: ValueKey<String>('todo-postpone-${o.name}'),

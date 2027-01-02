@@ -6,8 +6,11 @@ import 'package:botseat_mobile/features/outcomes/goal_model.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_store.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
+import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../support/app_harness.dart';
 
 typedef _RecordedCall = ({String method, String apiPath, Map<String, dynamic>? body});
 
@@ -292,6 +295,197 @@ void main() {
       );
       expect(ev.workItemId, '11111111-2222-3333-4444-555555555555');
       expect(ev.outcomeId, 'oc-approve-keep');
+    });
+
+    testWidgets('In Progress sorts newest-first, includes active runs, expands inline, and opens plugin detail',
+        (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = _makeLiveController();
+      final live = _FakeOutcomesBackendService(
+        controller: controller,
+        handler: (method, path, body) async {
+          if (method == 'GET' && path.startsWith('/api/v0/outcomes?')) {
+            return jsonEncode(<String, Object?>{
+              'items': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'goal-old',
+                  'kind': 'standard',
+                  'title': '较早更新的目标',
+                  'status': 'running',
+                  'botId': 'bot-1',
+                  'updatedAt': '2027-01-01T08:00:00Z',
+                },
+                <String, Object?>{
+                  'id': 'goal-new',
+                  'kind': 'standard',
+                  'title': '刚刚更新的目标',
+                  'status': 'running',
+                  'botId': 'bot-1',
+                  'updatedAt': '2027-01-02T15:40:00Z',
+                },
+              ],
+            });
+          }
+          if (method == 'GET' && path == '/api/v0/activity') {
+            return jsonEncode(<String, Object?>{
+              'items': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'run-live-1',
+                  'botId': 'bot-1',
+                  'title': '正在处理用户对话',
+                  'origin': 'user',
+                  'status': 'running',
+                  'startedAt': '2027-01-02T15:42:00Z',
+                },
+              ],
+            });
+          }
+          if (method == 'GET' && path.startsWith('/api/v0/plugin-work')) {
+            return jsonEncode(<String, Object?>{
+              'items': <Map<String, Object?>>[
+                for (var i = 1; i <= 5; i++)
+                  <String, Object?>{
+                    'id': 'pw-$i',
+                    'plugin': 'dsh-web',
+                    'state': 'working',
+                    'updatedAt': '2027-01-02T10:0$i:00Z',
+                    'summary': <String, Object?>{
+                      'title': '插件任务 #$i',
+                      'workspace': 'botseat-rs',
+                      'detail': '执行步骤 $i',
+                      'revision': i,
+                      if (i == 5) 'outcomeId': 'goal-new',
+                    },
+                  },
+              ],
+            });
+          }
+          return '{}';
+        },
+      );
+      LiveBackendService.attach(controller, live);
+      addTearDown(live.dispose);
+
+      await live.refreshOutcomes();
+      await pumpRoute(tester, controller, AppRoutes.outcomes);
+      await pumpFrames(tester, frames: 8);
+
+      expect(find.descendant(of: byKey('stat-in-progress'), matching: find.text('8')), findsOneWidget);
+
+      final newGoalY = tester.getTopLeft(byKey('outcome-row-goal-new')).dy;
+      final oldGoalY = tester.getTopLeft(byKey('outcome-row-goal-old')).dy;
+      expect(newGoalY, lessThan(oldGoalY));
+
+      expect(byKey('live-run-row-run-live-1'), findsOneWidget);
+      expect(byKey('plugin-row-pw-5'), findsOneWidget);
+      expect(byKey('plugin-row-pw-1'), findsNothing);
+
+      await tapAndPump(tester, find.text('全部 8'));
+      expect(byKey('plugin-row-pw-1'), findsOneWidget);
+      expect(find.text('收起'), findsOneWidget);
+
+      await tapAndPump(tester, byKey('plugin-row-pw-5'), frames: 8);
+      expect(byKey('plugin-detail-sheet-pw-5'), findsOneWidget);
+      expect(byKey('plugin-detail-open-outcome'), findsOneWidget);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('live GoalsTab executes todo postpone, convert, adopt, dismiss, and complete', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = _makeLiveController();
+      final now = DateTime.now();
+      final todayKey = goalDateKey(now);
+
+      final live = _FakeOutcomesBackendService(
+        controller: controller,
+        handler: (method, path, body) async {
+          if (method == 'GET' && path.startsWith('/api/v0/outcomes?')) {
+            return jsonEncode(<String, Object?>{
+              'items': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'todo-open',
+                  'kind': 'todo',
+                  'title': '给客户发报价单',
+                  'status': 'open',
+                  'dueAt': todayKey,
+                  'revision': 3,
+                  'updatedAt': now.toUtc().toIso8601String(),
+                },
+                <String, Object?>{
+                  'id': 'todo-suggested',
+                  'kind': 'todo',
+                  'title': '整理会议纪要',
+                  'status': 'suggested',
+                  'revision': 2,
+                  'updatedAt': now.toUtc().toIso8601String(),
+                },
+              ],
+            });
+          }
+          if (method == 'GET' && path == '/api/v0/activity') {
+            return '{"items":[]}';
+          }
+          if (method == 'GET' && path.startsWith('/api/v0/plugin-work')) {
+            return '{"items":[]}';
+          }
+          return '{"ok":true}';
+        },
+      );
+      LiveBackendService.attach(controller, live);
+      addTearDown(live.dispose);
+
+      await live.refreshOutcomes();
+      await pumpRoute(tester, controller, AppRoutes.outcomes);
+      await pumpFrames(tester, frames: 8);
+
+      await tapAndPump(tester, byKey('todo-adopt-todo-suggested'));
+      expect(
+        live.calls.any((c) =>
+            c.method == 'POST' &&
+            c.apiPath == '/api/v0/outcomes/todo-suggested/actions' &&
+            c.body?['action'] == 'accept_todo'),
+        isTrue,
+      );
+
+      await tapAndPump(tester, byKey('todo-dismiss-todo-suggested'));
+      expect(
+        live.calls.any((c) =>
+            c.method == 'POST' &&
+            c.apiPath == '/api/v0/outcomes/todo-suggested/actions' &&
+            c.body?['action'] == 'dismiss'),
+        isTrue,
+      );
+
+      await tapAndPump(tester, byKey('live-todo-postpone-todo-open'), frames: 8);
+      await tapAndPump(tester, find.text('3 天后'), frames: 8);
+      expect(
+        live.calls.any((c) => c.method == 'PUT' && c.apiPath == '/api/v0/outcomes/todo-open/due'),
+        isTrue,
+      );
+
+      await tapAndPump(tester, byKey('live-todo-convert-todo-open'), frames: 8);
+      expect(
+        live.calls.any((c) =>
+            c.method == 'POST' &&
+            c.apiPath == '/api/v0/outcomes/todo-open/convert' &&
+            c.body?['targetKind'] == 'standard' &&
+            c.body?['botId'] == 'bot-1'),
+        isTrue,
+      );
+
+      await tapAndPump(tester, byKey('complete-todo-todo-open'), frames: 8);
+      expect(
+        live.calls.any((c) =>
+            c.method == 'POST' &&
+            c.apiPath == '/api/v0/outcomes/todo-open/actions' &&
+            c.body?['action'] == 'complete'),
+        isTrue,
+      );
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
     });
   });
 }
