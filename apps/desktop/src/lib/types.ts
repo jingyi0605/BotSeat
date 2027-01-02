@@ -970,7 +970,9 @@ export interface AutomationWebhookSubscription {
   routineId: string;
   routineName?: string | null;
   botId?: string | null;
+  botName?: string | null;
   channelId?: string | null;
+  channelName?: string | null;
   callbackUrl: string;
   configuration: Record<string, unknown>;
   status: string;

@@ -6941,7 +6941,10 @@ function normalizeAutomationWebhookSubscription(raw: unknown): AutomationWebhook
     routineId: String(r.routineId ?? ""),
     routineName: typeof r.routineName === "string" ? r.routineName : null,
     botId: typeof r.botId === "string" ? r.botId : null,
+    botName: typeof r.botName === "string" && r.botName.trim() ? r.botName.trim() : null,
     channelId: typeof r.channelId === "string" ? r.channelId : null,
+    channelName:
+      typeof r.channelName === "string" && r.channelName.trim() ? r.channelName.trim() : null,
     callbackUrl: String(r.callbackUrl ?? ""),
     configuration: cfg,
     status: typeof r.status === "string" ? r.status : r.enabled === false ? "paused" : "connected",

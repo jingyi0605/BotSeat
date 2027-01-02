@@ -325,6 +325,17 @@ export function InspectorRoutineEditor({
   );
 
   useEffect(() => {
+    if (!activeRoutineId) return;
+    const onWebhookBaseUrlChanged = () => {
+      void loadWebhook(activeRoutineId);
+    };
+    window.addEventListener("botseat:webhook-public-url-changed", onWebhookBaseUrlChanged);
+    return () => {
+      window.removeEventListener("botseat:webhook-public-url-changed", onWebhookBaseUrlChanged);
+    };
+  }, [activeRoutineId, loadWebhook]);
+
+  useEffect(() => {
     setError(null);
     setTestSent(false);
     setRotateNotice(null);
@@ -1379,9 +1390,13 @@ export function InspectorRoutineEditor({
                 />
               )}
 
-              {isLocalWebhookUrl(webhookDetail.callbackUrl) && (
+              {isLocalWebhookUrl(webhookDetail.callbackUrl) ? (
                 <p className="text-[11px] leading-4 text-[var(--text-tertiary)]">
                   {t("routineEditorWebhookLocalHint")}
+                </p>
+              ) : (
+                <p className="text-[11px] leading-4 text-[var(--text-tertiary)]">
+                  {t("routineEditorWebhookDynamicDomainHint")}
                 </p>
               )}
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, ChevronDown, Copy, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
+import { Bot, Check, ChevronDown, Copy, Monitor, Plus, Smartphone, Trash2, Users } from "lucide-react";
 import {
   Banner,
   Button,
@@ -122,6 +122,7 @@ export function ServerSection({
   const [uninstalled, setUninstalled] = useState<"keep-data" | "purge" | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
+  const [webhookPublicUrlVersion, setWebhookPublicUrlVersion] = useState(0);
   const holdUnauthorized = useOptionalAuth()?.holdUnauthorized;
   const prepareOutcomeGoReplace = api?.prepareOutcomeGoReplace?.bind(api);
   const canImportOutcomeGo =
@@ -444,8 +445,16 @@ export function ServerSection({
             api={api}
             locale={locale}
             defaultOpen={initialPanel === "plugin-webhook-base-url"}
+            onPublicUrlChanged={() => {
+              setWebhookPublicUrlVersion((v) => v + 1);
+              window.dispatchEvent(new CustomEvent("botseat:webhook-public-url-changed"));
+            }}
           />
-          <AutomationWebhooksRow api={api} locale={locale} />
+          <AutomationWebhooksRow
+            api={api}
+            locale={locale}
+            publicUrlVersion={webhookPublicUrlVersion}
+          />
         </SettingsGroup>
       </section>
 
@@ -680,10 +689,12 @@ function WebhookRow({
   api,
   locale,
   defaultOpen,
+  onPublicUrlChanged,
 }: {
   api: WorkspaceApi | null;
   locale: Locale;
   defaultOpen: boolean;
+  onPublicUrlChanged?: () => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
@@ -732,6 +743,7 @@ function WebhookRow({
       setSettings(await api.putAutomationWebhookPublicUrl(next));
       setEdit(null);
       setSaved(true);
+      onPublicUrlChanged?.();
     } catch (err) {
       setError(tv("settingsServerSaveFailed", { error: errorMessage(err) }));
     } finally {
@@ -900,14 +912,26 @@ const WEBHOOK_SUBSCRIPTION_SOURCES = [
   { value: "microsoftTeams", label: "Microsoft Teams" },
 ];
 
+function formatWebhookSourceLabel(sourceKind: string, locale: Locale): string {
+  if (sourceKind === "generic") {
+    return translate(locale, "settingsServerAutoWebhooksSourceGeneric");
+  }
+  const matched = WEBHOOK_SUBSCRIPTION_SOURCES.find((item) => item.value === sourceKind);
+  return matched ? matched.label : sourceKind;
+}
+
 function AutomationWebhooksRow({
   api,
   locale,
+  publicUrlVersion = 0,
 }: {
   api: WorkspaceApi | null;
   locale: Locale;
+  publicUrlVersion?: number;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
+    translateVars(locale, key, vars);
   const [open, setOpen] = useState(false);
   const [hooks, setHooks] = useState<AutomationWebhookSubscription[]>([]);
   const [routines, setRoutines] = useState<RoutineRecord[]>([]);
@@ -953,7 +977,7 @@ function AutomationWebhooksRow({
 
   useEffect(() => {
     if (open) void load();
-  }, [open, load]);
+  }, [open, load, publicUrlVersion]);
 
   if (!api?.listAutomationWebhooks) return null;
 
@@ -1063,7 +1087,9 @@ function AutomationWebhooksRow({
         <div className="space-y-3 pb-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-caption text-[var(--text-tertiary)]">
-              {hooks.length > 0 ? `${hooks.length}` : t("settingsServerAutoWebhooksEmpty")}
+              {hooks.length > 0
+                ? tv("settingsServerAutoWebhooksCount", { count: hooks.length })
+                : t("settingsServerAutoWebhooksEmpty")}
             </span>
             {api.createAutomationWebhook && (
               <Button
@@ -1126,7 +1152,10 @@ function AutomationWebhooksRow({
                   onValueChange={setFormRoutineId}
                   options={
                     routines.length > 0
-                      ? routines.map((r) => ({ value: r.id, label: r.name }))
+                      ? routines.map((r) => ({
+                          value: r.id,
+                          label: r.botName ? `${r.name} · ${r.botName}` : r.name,
+                        }))
                       : [{ value: "", label: t("inspectorRoutinesEmpty") }]
                   }
                   aria-label={t("settingsServerAutoWebhooksRoutine")}
@@ -1173,61 +1202,110 @@ function AutomationWebhooksRow({
             </p>
           ) : (
             <ul className="space-y-2">
-              {hooks.map((hook) => (
-                <li
-                  key={hook.id}
-                  className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2.5 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
-                          {hook.name}
-                        </span>
-                        <StatusLabel tone={hook.enabled ? "success" : "neutral"}>
-                          {hook.sourceKind}
-                        </StatusLabel>
-                      </div>
-                      {hook.routineName && (
-                        <div className="text-[11px] text-[var(--text-tertiary)] truncate">
-                          {hook.routineName}
+              {hooks.map((hook) => {
+                const matchedRoutine = routines.find((r) => r.id === hook.routineId);
+                const ownerBotName = hook.botName || matchedRoutine?.botName || null;
+                const ownerChannelName = hook.channelName || null;
+                const routineName = hook.routineName || matchedRoutine?.name || null;
+                const showDistinctRoutine =
+                  Boolean(routineName) && routineName!.trim() !== hook.name.trim();
+                const hasOwnerMeta =
+                  Boolean(ownerBotName) || Boolean(ownerChannelName) || showDistinctRoutine;
+
+                return (
+                  <li
+                    key={hook.id}
+                    data-testid={`automation-webhook-item-${hook.id}`}
+                    className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
+                            {hook.name}
+                          </span>
+                          <StatusLabel tone={hook.enabled ? "success" : "neutral"}>
+                            {formatWebhookSourceLabel(hook.sourceKind, locale)}
+                          </StatusLabel>
                         </div>
-                      )}
+                        {hasOwnerMeta && (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                            {ownerBotName && (
+                              <span
+                                data-testid={`automation-webhook-bot-${hook.id}`}
+                                title={tv("settingsServerAutoWebhooksBotOwner", {
+                                  name: ownerBotName,
+                                })}
+                                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] max-w-full"
+                              >
+                                <Bot
+                                  size={11}
+                                  className="shrink-0 text-[var(--text-tertiary)]"
+                                  aria-hidden="true"
+                                />
+                                <span className="truncate">{ownerBotName}</span>
+                              </span>
+                            )}
+                            {ownerChannelName && (
+                              <span
+                                title={tv("settingsServerAutoWebhooksChannelOwner", {
+                                  name: ownerChannelName,
+                                })}
+                                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] max-w-full"
+                              >
+                                <Users
+                                  size={11}
+                                  className="shrink-0 text-[var(--text-tertiary)]"
+                                  aria-hidden="true"
+                                />
+                                <span className="truncate">{ownerChannelName}</span>
+                              </span>
+                            )}
+                            {showDistinctRoutine && routineName && (
+                              <span className="text-[11px] text-[var(--text-tertiary)] truncate">
+                                {tv("settingsServerAutoWebhooksRoutineLabel", {
+                                  name: routineName,
+                                })}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Switch
+                          ariaLabel={hook.name}
+                          checked={hook.enabled}
+                          onCheckedChange={(checked) => void handleToggle(hook, checked)}
+                        />
+                        <IconButton
+                          label={t("routineEditorDelete")}
+                          size="sm"
+                          onClick={() => setDeleteTarget(hook)}
+                        >
+                          <Trash2 size={13} />
+                        </IconButton>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <Switch
-                        ariaLabel={hook.name}
-                        checked={hook.enabled}
-                        onCheckedChange={(checked) => void handleToggle(hook, checked)}
-                      />
-                      <IconButton
-                        label={t("routineEditorDelete")}
-                        size="sm"
-                        onClick={() => setDeleteTarget(hook)}
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                        {hook.callbackUrl}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => copyText(hook.id, hook.callbackUrl)}
+                        className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
                       >
-                        <Trash2 size={13} />
-                      </IconButton>
+                        {copiedId === hook.id ? <Check size={11} /> : <Copy size={11} />}
+                        <span>
+                          {copiedId === hook.id
+                            ? t("routineEditorWebhookCopied")
+                            : t("routineEditorWebhookCopy")}
+                        </span>
+                      </button>
                     </div>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <code className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                      {hook.callbackUrl}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => copyText(hook.id, hook.callbackUrl)}
-                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
-                    >
-                      {copiedId === hook.id ? <Check size={11} /> : <Copy size={11} />}
-                      <span>
-                        {copiedId === hook.id
-                          ? t("routineEditorWebhookCopied")
-                          : t("routineEditorWebhookCopy")}
-                      </span>
-                    </button>
-                  </div>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           )}
 

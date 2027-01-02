@@ -317,4 +317,153 @@ describe("Settings → Server", () => {
     await screen.findByTestId("settings-server-webhooks");
     expect(screen.queryByTestId("settings-server-import-outcomego")).toBeNull();
   });
+
+  it("displays the owning bot on centralized automation webhook cards without duplicating routine names", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    Object.assign(api, {
+      listAutomationWebhooks: vi.fn().mockResolvedValue([
+        {
+          id: "wh-1",
+          sourceKind: "generic",
+          name: "Webhook Alert",
+          routineId: "rt-1",
+          routineName: "Webhook Alert",
+          botId: "bot-1",
+          botName: "Mail Assistant",
+          channelId: null,
+          channelName: null,
+          callbackUrl: "https://hooks.example.test/api/v0/automation-hooks/wh-1",
+          configuration: {},
+          status: "connected",
+          hasSigningSecret: true,
+          enabled: true,
+        },
+        {
+          id: "wh-2",
+          sourceKind: "github",
+          name: "PR Watcher",
+          routineId: "rt-2",
+          routineName: "Code Review Routine",
+          botId: "bot-2",
+          botName: null,
+          channelId: null,
+          channelName: null,
+          callbackUrl: "https://hooks.example.test/api/v0/automation-hooks/wh-2",
+          configuration: {},
+          status: "connected",
+          hasSigningSecret: true,
+          enabled: true,
+        },
+      ]),
+      listRoutines: vi.fn().mockResolvedValue({
+        routines: [
+          {
+            id: "rt-1",
+            name: "Webhook Alert",
+            botId: "bot-1",
+            botName: "Mail Assistant",
+            triggerKind: "event",
+            scheduleExpr: "Webhook",
+            enabled: true,
+            lastRunAt: "—",
+            history: [],
+          },
+          {
+            id: "rt-2",
+            name: "Code Review Routine",
+            botId: "bot-2",
+            botName: "Dev Bot",
+            triggerKind: "event",
+            scheduleExpr: "GitHub",
+            enabled: true,
+            lastRunAt: "—",
+            history: [],
+          },
+        ],
+        calendar: null,
+      }),
+      createAutomationWebhook: vi.fn(),
+      updateAutomationWebhook: vi.fn(),
+      deleteAutomationWebhook: vi.fn(),
+    });
+
+    renderServer(api);
+    fireEvent.click(await screen.findByTestId("automation-webhooks-manage-toggle"));
+
+    const item1 = await screen.findByTestId("automation-webhook-item-wh-1");
+    expect(within(item1).getByTestId("automation-webhook-bot-wh-1").textContent).toBe("Mail Assistant");
+    expect(within(item1).getByText("Generic Webhook")).toBeTruthy();
+    // Same name as routineName must not be duplicated on a second line.
+    expect(within(item1).getAllByText("Webhook Alert")).toHaveLength(1);
+
+    const item2 = await screen.findByTestId("automation-webhook-item-wh-2");
+    // Falls back to listRoutines botName when server response omits botName.
+    expect(within(item2).getByTestId("automation-webhook-bot-wh-2").textContent).toBe("Dev Bot");
+    expect(within(item2).getByText("Routine: Code Review Routine")).toBeTruthy();
+    expect(within(item2).getByText("GitHub")).toBeTruthy();
+    expect(screen.getByText("2 subscription(s)")).toBeTruthy();
+  });
+
+  it("refreshes automation webhook URLs and notifies editors immediately when Webhook base URL changes", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    let currentOrigin = "https://old-hooks.example.test";
+    const listWebhooks = vi.fn(async () => [
+      {
+        id: "wh-live",
+        sourceKind: "generic",
+        name: "Mail Alert",
+        routineId: "rt-1",
+        routineName: "Mail Alert",
+        botId: "bot-1",
+        botName: "Mail Assistant",
+        channelId: null,
+        channelName: null,
+        callbackUrl: `${currentOrigin}/api/v0/automation-hooks/wh-live`,
+        configuration: {},
+        status: "connected",
+        hasSigningSecret: true,
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "getAutomationWebhookPublicUrl").mockImplementation(async () => ({
+      publicUrl: currentOrigin,
+      effectivePublicUrl: currentOrigin,
+      valid: true,
+    }));
+    vi.spyOn(api, "putAutomationWebhookPublicUrl").mockImplementation(async (nextUrl) => {
+      currentOrigin = nextUrl;
+      return {
+        publicUrl: currentOrigin,
+        effectivePublicUrl: currentOrigin,
+        valid: true,
+      };
+    });
+    Object.assign(api, {
+      listAutomationWebhooks: listWebhooks,
+      listRoutines: vi.fn().mockResolvedValue({ routines: [], calendar: null }),
+    });
+
+    const eventFired = vi.fn();
+    window.addEventListener("botseat:webhook-public-url-changed", eventFired);
+    try {
+      renderServer(api);
+      fireEvent.click(await screen.findByTestId("automation-webhooks-manage-toggle"));
+      expect(
+        await screen.findByText("https://old-hooks.example.test/api/v0/automation-hooks/wh-live"),
+      ).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId("automation-webhook-toggle"));
+      fireEvent.change(screen.getByRole("textbox", { name: "Webhook base URL" }), {
+        target: { value: "https://new-hooks.example.test" },
+      });
+      fireEvent.click(within(screen.getByTestId("automation-webhook-editor")).getByRole("button", { name: "Save" }));
+
+      expect(
+        await screen.findByText("https://new-hooks.example.test/api/v0/automation-hooks/wh-live"),
+      ).toBeTruthy();
+      expect(eventFired).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("botseat:webhook-public-url-changed", eventFired);
+    }
+  });
 });
