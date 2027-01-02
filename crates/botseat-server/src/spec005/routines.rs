@@ -1256,6 +1256,83 @@ pub async fn rotate_routine_webhook(
 // Server-Settings Automation Webhooks & Public URL (`FP-036`)
 // ----------------------------------------------------------------------------
 
+async fn resolve_routine_owner_names(
+    state: &AppState,
+    routine: Option<&botseat_core::models::Routine>,
+    bot_cache: &mut HashMap<Uuid, Option<String>>,
+    channel_cache: &mut HashMap<Uuid, Option<String>>,
+) -> (Option<String>, Option<String>) {
+    let Some(r) = routine else {
+        return (None, None);
+    };
+    let bot_name = if let Some(bid) = r.bot_id.or(r.executor_bot_id) {
+        if let Some(cached) = bot_cache.get(&bid) {
+            cached.clone()
+        } else {
+            let bot_repo = Spec005BotRepo::new(state.pool.clone());
+            let resolved = bot_repo
+                .get_bot(bid)
+                .await
+                .ok()
+                .flatten()
+                .map(|b| b.name)
+                .filter(|n| !n.trim().is_empty());
+            bot_cache.insert(bid, resolved.clone());
+            resolved
+        }
+    } else {
+        None
+    };
+    let channel_name = if let Some(cid) = r.channel_id {
+        if let Some(cached) = channel_cache.get(&cid) {
+            cached.clone()
+        } else {
+            let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+            let resolved = chat_repo
+                .get_channel(cid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|c| c.name)
+                .filter(|n| !n.trim().is_empty());
+            channel_cache.insert(cid, resolved.clone());
+            resolved
+        }
+    } else {
+        None
+    };
+    (bot_name, channel_name)
+}
+
+fn build_automation_webhook_view(
+    base_url: &str,
+    wh: &AutomationWebhook,
+    routine_meta: Option<&botseat_core::models::Routine>,
+    bot_name: Option<&str>,
+    channel_name: Option<&str>,
+    has_signing_secret: bool,
+) -> Value {
+    json!({
+        "id": wh.id,
+        "sourceKind": wh.source_kind,
+        "name": wh.name,
+        "routineId": wh.routine_id,
+        "routineName": routine_meta.map(|r| r.name.as_str()),
+        "botId": routine_meta.and_then(|r| r.bot_id.or(r.executor_bot_id)),
+        "botName": bot_name,
+        "channelId": routine_meta.and_then(|r| r.channel_id),
+        "channelName": channel_name,
+        "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", wh.id),
+        "configuration": wh.configuration,
+        "status": if wh.enabled { wh.status.as_str() } else { "paused" },
+        "statusMessage": wh.status_message,
+        "hasSigningSecret": has_signing_secret,
+        "enabled": wh.enabled,
+        "lastTriggeredAt": wh.last_triggered_at,
+        "createdAt": wh.created_at,
+    })
+}
+
 pub async fn list_automation_webhooks(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1264,25 +1341,25 @@ pub async fn list_automation_webhooks(
     let base_url = resolve_public_webhook_base_url(&state).await?;
     let hooks = repo.list_webhooks(&auth.user_id).await?;
     let mut views = Vec::with_capacity(hooks.len());
+    let mut bot_cache: HashMap<Uuid, Option<String>> = HashMap::new();
+    let mut channel_cache: HashMap<Uuid, Option<String>> = HashMap::new();
     for wh in hooks {
         let routine_meta = repo.get_routine(wh.routine_id).await.ok().flatten();
-        views.push(json!({
-            "id": wh.id,
-            "sourceKind": wh.source_kind,
-            "name": wh.name,
-            "routineId": wh.routine_id,
-            "routineName": routine_meta.as_ref().map(|r| r.name.as_str()),
-            "botId": routine_meta.as_ref().and_then(|r| r.bot_id),
-            "channelId": routine_meta.as_ref().and_then(|r| r.channel_id),
-            "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", wh.id),
-            "configuration": wh.configuration,
-            "status": if wh.enabled { wh.status.as_str() } else { "paused" },
-            "statusMessage": wh.status_message,
-            "hasSigningSecret": wh.secret_enc.is_some(),
-            "enabled": wh.enabled,
-            "lastTriggeredAt": wh.last_triggered_at,
-            "createdAt": wh.created_at,
-        }));
+        let (bot_name, channel_name) = resolve_routine_owner_names(
+            &state,
+            routine_meta.as_ref(),
+            &mut bot_cache,
+            &mut channel_cache,
+        )
+        .await;
+        views.push(build_automation_webhook_view(
+            &base_url,
+            &wh,
+            routine_meta.as_ref(),
+            bot_name.as_deref(),
+            channel_name.as_deref(),
+            wh.secret_enc.is_some(),
+        ));
     }
     Ok(Json(json!({ "webhooks": views })))
 }
@@ -1341,25 +1418,22 @@ pub async fn create_automation_webhook(
             None,
         )
         .await?;
-    let callback_url = format!("{base_url}/api/v0/automation-hooks/{}", wh.id);
+    let mut bot_cache = HashMap::new();
+    let mut channel_cache = HashMap::new();
+    let (bot_name, channel_name) =
+        resolve_routine_owner_names(&state, Some(&routine), &mut bot_cache, &mut channel_cache)
+            .await;
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "webhook": {
-                "id": wh.id,
-                "sourceKind": wh.source_kind,
-                "name": wh.name,
-                "routineId": wh.routine_id,
-                "routineName": routine.name,
-                "botId": routine.bot_id,
-                "channelId": routine.channel_id,
-                "callbackUrl": callback_url,
-                "configuration": wh.configuration,
-                "status": if wh.enabled { wh.status.as_str() } else { "paused" },
-                "statusMessage": wh.status_message,
-                "hasSigningSecret": true,
-                "enabled": wh.enabled,
-            },
+            "webhook": build_automation_webhook_view(
+                &base_url,
+                &wh,
+                Some(&routine),
+                bot_name.as_deref(),
+                channel_name.as_deref(),
+                true,
+            ),
             "secret": raw_secret,
         })),
     )
@@ -1409,24 +1483,24 @@ pub async fn patch_automation_webhook(
         .ok_or_else(|| ApiError::not_found("webhook_not_found", "Webhook not found"))?;
     let base_url = resolve_public_webhook_base_url(&state).await?;
     let routine_meta = repo.get_routine(updated.routine_id).await.ok().flatten();
+    let mut bot_cache = HashMap::new();
+    let mut channel_cache = HashMap::new();
+    let (bot_name, channel_name) = resolve_routine_owner_names(
+        &state,
+        routine_meta.as_ref(),
+        &mut bot_cache,
+        &mut channel_cache,
+    )
+    .await;
     Ok(Json(json!({
-        "webhook": {
-            "id": updated.id,
-            "sourceKind": updated.source_kind,
-            "name": updated.name,
-            "routineId": updated.routine_id,
-            "routineName": routine_meta.as_ref().map(|r| r.name.as_str()),
-            "botId": routine_meta.as_ref().and_then(|r| r.bot_id),
-            "channelId": routine_meta.as_ref().and_then(|r| r.channel_id),
-            "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", updated.id),
-            "configuration": updated.configuration,
-            "status": if updated.enabled { updated.status.as_str() } else { "paused" },
-            "statusMessage": updated.status_message,
-            "hasSigningSecret": updated.secret_enc.is_some(),
-            "enabled": updated.enabled,
-            "lastTriggeredAt": updated.last_triggered_at,
-            "createdAt": updated.created_at,
-        }
+        "webhook": build_automation_webhook_view(
+            &base_url,
+            &updated,
+            routine_meta.as_ref(),
+            bot_name.as_deref(),
+            channel_name.as_deref(),
+            updated.secret_enc.is_some(),
+        )
     })))
 }
 

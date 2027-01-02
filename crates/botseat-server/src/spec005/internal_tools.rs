@@ -2841,13 +2841,40 @@ pub async fn post_internal_tool_call(
                 }
             };
 
+            let build_webhook_public_summary =
+                |base_url: &str, wh: &botseat_core::models::AutomationWebhook| {
+                    json!({
+                        "webhookId": wh.id,
+                        "sourceKind": wh.source_kind,
+                        "publicUrl": base_url,
+                        "path": format!("/api/v0/automation-hooks/{}", wh.id),
+                        "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", wh.id),
+                        "legacyCallbackUrl": format!("{base_url}/api/automation-hooks/{}", wh.id),
+                        "enabled": wh.enabled,
+                        "status": if wh.enabled { wh.status.as_str() } else { "paused" },
+                    })
+                };
+
             match action.as_str() {
                 "list" => {
                     let routines = r_repo.list_bot_routines(bot.id).await?;
+                    let base_url =
+                        crate::settings::webhooks::resolve_public_webhook_base_url(&state).await?;
+                    let mut routine_webhooks = serde_json::Map::new();
+                    for rt in &routines {
+                        if let Ok(Some(wh)) = r_repo.get_webhook_for_routine(rt.id).await {
+                            routine_webhooks.insert(
+                                rt.id.to_string(),
+                                build_webhook_public_summary(&base_url, &wh),
+                            );
+                        }
+                    }
                     Ok(Json(json!({
                         "ok": true,
                         "count": routines.len(),
+                        "webhookPublicUrl": base_url,
                         "routines": routines,
+                        "routineWebhooks": routine_webhooks,
                     })))
                 }
                 "get" => {
@@ -2858,19 +2885,38 @@ pub async fn post_internal_tool_call(
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    let base_url =
+                        crate::settings::webhooks::resolve_public_webhook_base_url(&state).await?;
                     let Some(target) = target else {
                         let routines = r_repo.list_bot_routines(bot.id).await?;
+                        let mut routine_webhooks = serde_json::Map::new();
+                        for rt in &routines {
+                            if let Ok(Some(wh)) = r_repo.get_webhook_for_routine(rt.id).await {
+                                routine_webhooks.insert(
+                                    rt.id.to_string(),
+                                    build_webhook_public_summary(&base_url, &wh),
+                                );
+                            }
+                        }
                         return Ok(Json(json!({
                             "ok": true,
                             "count": routines.len(),
+                            "webhookPublicUrl": base_url,
                             "routines": routines,
+                            "routineWebhooks": routine_webhooks,
                         })));
                     };
                     let routine = resolve_bot_routine(target).await?;
                     let executions = r_repo.list_executions(routine.id, 5).await?;
+                    let webhook = match r_repo.get_webhook_for_routine(routine.id).await? {
+                        Some(wh) => build_webhook_public_summary(&base_url, &wh),
+                        None => Value::Null,
+                    };
                     Ok(Json(json!({
                         "ok": true,
+                        "webhookPublicUrl": base_url,
                         "routine": routine,
+                        "webhook": webhook,
                         "recentExecutions": executions,
                     })))
                 }
@@ -3096,6 +3142,7 @@ pub async fn post_internal_tool_call(
 
                     let mut webhook_configured = false;
                     let mut webhook_id = None;
+                    let mut webhook_info = Value::Null;
                     if crate::spec005::routines::trigger_contains_webhook(&trigger_config) {
                         let raw_key = req
                             .arguments
@@ -3124,8 +3171,12 @@ pub async fn post_internal_tool_call(
                                 None,
                             )
                             .await?;
+                        let base_url =
+                            crate::settings::webhooks::resolve_public_webhook_base_url(&state)
+                                .await?;
                         webhook_configured = true;
                         webhook_id = Some(wh.id);
+                        webhook_info = build_webhook_public_summary(&base_url, &wh);
                     }
 
                     state.wakeup.notify();
@@ -3135,8 +3186,9 @@ pub async fn post_internal_tool_call(
                         "routine": created,
                         "webhookConfigured": webhook_configured,
                         "webhookId": webhook_id,
+                        "webhook": webhook_info,
                         "note": if webhook_configured {
-                            Some("Webhook endpoint provisioned; open the routine details panel to view the URL and bearer key.")
+                            Some("Webhook endpoint provisioned; callbackUrl dynamically tracks Server Settings -> Webhook base URL. Call RequestRoutineWebhookSecret if you need owner approval for the bearer key.")
                         } else {
                             None
                         }
@@ -3391,11 +3443,17 @@ pub async fn post_internal_tool_call(
                         let _ = r_repo
                             .set_routine_generic_webhook_enabled(updated.id, updated.enabled)
                             .await;
-                        webhook_info = json!({
-                            "webhookId": hook.id,
-                            "path": format!("/api/v0/automation-hooks/{}", hook.id),
-                            "note": "Webhook active; view its secret in BotSeat routine settings or call RequestRoutineWebhookSecret to request owner approval via card.",
-                        });
+                        let base_url =
+                            crate::settings::webhooks::resolve_public_webhook_base_url(&state)
+                                .await?;
+                        let mut summary = build_webhook_public_summary(&base_url, &hook);
+                        if let Some(obj) = summary.as_object_mut() {
+                            obj.insert(
+                                "note".to_owned(),
+                                json!("Webhook active; callbackUrl dynamically tracks Server Settings -> Webhook base URL. Call RequestRoutineWebhookSecret if you need owner approval for the bearer key."),
+                            );
+                        }
+                        webhook_info = summary;
                     } else if trigger_opt.is_some() || schedule_opt.is_some() {
                         let _ = r_repo.delete_routine_generic_webhooks(updated.id).await;
                     }

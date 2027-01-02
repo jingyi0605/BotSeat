@@ -1678,4 +1678,97 @@ async fn stage4_event_triggers_webhook_rotate_and_bot_secret_approval_card() {
         })))
         .await;
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+    // 5. Server-settings automation webhook list includes owning botName for centralized display
+    let list_wh = response_json(
+        app.send(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v0/server-settings/automation-webhooks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let email_rt_id_str = email_rt_id.to_string();
+    let listed_hook = list_wh["webhooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["routineId"].as_str() == Some(email_rt_id_str.as_str()))
+        .expect("routine webhook must appear in server-settings list");
+    assert_eq!(
+        listed_hook["botId"].as_str(),
+        Some(bot_id.to_string().as_str())
+    );
+    assert!(
+        listed_hook["botName"]
+            .as_str()
+            .is_some_and(|name| !name.trim().is_empty()),
+        "server-settings webhook list must include owning botName: {listed_hook}"
+    );
+
+    // 6. Updating global Webhook base URL dynamically updates existing routines & UpdateRoutine(get/list) without recreation
+    let patch_url_resp = app
+        .send(json_req(
+            "PATCH",
+            "/api/v0/server-settings/automation-webhook-public-url",
+            json!({ "publicUrl": "https://dynamic-hooks.example.test" }),
+        ))
+        .await;
+    assert_eq!(patch_url_resp.status(), StatusCode::OK);
+
+    let wh_after_domain_change = response_json(
+        app.send(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v0/routines/{email_rt_id}/webhook"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        wh_after_domain_change["callbackUrl"].as_str(),
+        Some(
+            format!("https://dynamic-hooks.example.test/api/v0/automation-hooks/{wh_id}").as_str()
+        )
+    );
+
+    let control_tok = app
+        .state
+        .config
+        .control_token
+        .as_deref()
+        .unwrap_or("")
+        .to_owned();
+    let get_tool_resp = response_json(
+        app.send(
+            Request::builder()
+                .method("POST")
+                .uri("/api/internal/tools/call")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {control_tok}"))
+                .body(Body::from(
+                    json!({
+                        "botId": bot_id,
+                        "runOrigin": "user",
+                        "toolName": "UpdateRoutine",
+                        "arguments": { "action": "get", "routineId": email_rt_id },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        get_tool_resp["webhook"]["callbackUrl"].as_str(),
+        Some(
+            format!("https://dynamic-hooks.example.test/api/v0/automation-hooks/{wh_id}").as_str()
+        )
+    );
 }
