@@ -447,36 +447,47 @@ fn extract_glibc_shared_libs(tar_bytes: &[u8], dest_dir: &Path) -> Result<(), Co
     Ok(())
 }
 
+/// Return the already-extracted bundled glibc `(ld_linux, lib_dir)` inside `parent_dir`
+/// without performing any network downloads.
+pub(crate) fn existing_bundled_glibc_in(
+    parent_dir: &Path,
+    platform_key: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let pin = glibc_pin_for_platform(platform_key)?;
+    let lib_dir = parent_dir.join(format!("glibc-{platform_key}"));
+    let ld_path = lib_dir.join(pin.ld_name);
+    let libc_path = lib_dir.join("libc.so.6");
+    (ld_path.is_file() && libc_path.is_file()).then_some((ld_path, lib_dir))
+}
+
 /// Resolve and SHA-256-verify the minimal Debian `libc6` runtime on musl Linux hosts
-/// (cached under `<runtime_root>/whatsapp/glibc-<platform>/`, ~3.5 MB on disk).
-async fn ensure_bundled_glibc(
-    runtime_root: &Path,
+/// into `<parent_dir>/glibc-<platform>/` (~3.5 MB on disk). Shared by WhatsApp (`wacli`)
+/// and DingTalk Workspace (`dws`) so both run natively on slim `alpine:3.21` worker images.
+pub(crate) async fn ensure_bundled_glibc_in(
+    parent_dir: &Path,
     platform_key: &str,
 ) -> Result<(PathBuf, PathBuf), CoreError> {
     let pin = glibc_pin_for_platform(platform_key).ok_or_else(|| {
         CoreError::unavailable(
-            "wacli_platform_unsupported",
+            "glibc_platform_unsupported",
             format!("Unsupported platform '{platform_key}' for bundled glibc runtime."),
         )
     })?;
 
-    let lib_dir = runtime_root
-        .join("whatsapp")
-        .join(format!("glibc-{platform_key}"));
-    let ld_path = lib_dir.join(pin.ld_name);
-    let libc_path = lib_dir.join("libc.so.6");
-    if ld_path.is_file() && libc_path.is_file() {
-        return Ok((ld_path, lib_dir));
+    if let Some(existing) = existing_bundled_glibc_in(parent_dir, platform_key) {
+        return Ok(existing);
     }
 
-    let parent = runtime_root.join("whatsapp");
-    fs::create_dir_all(&parent).map_err(|e| {
+    let lib_dir = parent_dir.join(format!("glibc-{platform_key}"));
+    let ld_path = lib_dir.join(pin.ld_name);
+
+    fs::create_dir_all(parent_dir).map_err(|e| {
         CoreError::unavailable(
             "glibc_cache_error",
             format!("Failed creating runtime dir: {e}"),
         )
     })?;
-    set_mode_0700(&parent)?;
+    set_mode_0700(parent_dir)?;
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -499,7 +510,7 @@ async fn ensure_bundled_glibc(
         Err(err) => return Err(err),
     };
 
-    let parent_clone = parent.clone();
+    let parent_clone = parent_dir.to_path_buf();
     let ld_name = pin.ld_name.to_owned();
     let platform_owned = platform_key.to_owned();
     let lib_dir_clone = lib_dir.clone();
@@ -532,11 +543,15 @@ async fn ensure_bundled_glibc(
         set_mode_0700(&staging)?;
 
         if lib_dir_clone.exists() {
+            if existing_bundled_glibc_in(&parent_clone, &platform_owned).is_some() {
+                let _ = fs::remove_dir_all(&staging);
+                return Ok(());
+            }
+            let _ = fs::remove_dir_all(&lib_dir_clone);
+        }
+        if let Err(err) = fs::rename(&staging, &lib_dir_clone) {
             let _ = fs::remove_dir_all(&staging);
-        } else if let Err(err) = fs::rename(&staging, &lib_dir_clone) {
-            let _ = fs::remove_dir_all(&staging);
-            if !lib_dir_clone.join(&ld_name).is_file() || !lib_dir_clone.join("libc.so.6").is_file()
-            {
+            if existing_bundled_glibc_in(&parent_clone, &platform_owned).is_none() {
                 return Err(CoreError::unavailable(
                     "glibc_cache_error",
                     format!("Failed finalizing glibc runtime directory: {err}"),
@@ -549,6 +564,15 @@ async fn ensure_bundled_glibc(
     .map_err(|e| CoreError::unavailable("glibc_unpack_failed", e.to_string()))??;
 
     Ok((ld_path, lib_dir))
+}
+
+/// Resolve and SHA-256-verify the minimal Debian `libc6` runtime on musl Linux hosts
+/// (cached under `<runtime_root>/whatsapp/glibc-<platform>/`, ~3.5 MB on disk).
+async fn ensure_bundled_glibc(
+    runtime_root: &Path,
+    platform_key: &str,
+) -> Result<(PathBuf, PathBuf), CoreError> {
+    ensure_bundled_glibc_in(&runtime_root.join("whatsapp"), platform_key).await
 }
 
 async fn fetch_and_verify_deb(
