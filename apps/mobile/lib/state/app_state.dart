@@ -693,6 +693,39 @@ class AppController extends ChangeNotifier {
 
   void markConversationRead(String id) => _replaceConversation(id, (c) => c.copyWith(unread: 0));
   void toggleConversationMute(String id) => _replaceConversation(id, (c) => c.copyWith(muted: !c.muted));
+  void setConversationMuted(String id, bool muted) => _replaceConversation(id, (c) => c.copyWith(muted: muted));
+
+  void updateConversationActivity(
+    String id, {
+    LocalizedText? lastMessage,
+    LocalizedText? timeLabel,
+  }) {
+    if (lastMessage == null && timeLabel == null) return;
+    _replaceConversation(
+      id,
+      (c) => c.copyWith(
+        lastMessage: lastMessage ?? c.lastMessage,
+        timeLabel: timeLabel ?? c.timeLabel,
+      ),
+    );
+  }
+
+  void applyChannelUnreadCounts(Map<String, int> unreadByChannel) {
+    var changed = false;
+    final next = <ConversationSummary>[
+      for (final c in _conversations)
+        () {
+          final count = unreadByChannel[c.id] ?? 0;
+          if (c.unread == count) return c;
+          changed = true;
+          return c.copyWith(unread: count);
+        }(),
+    ];
+    if (changed) {
+      _conversations = next;
+      notifyListeners();
+    }
+  }
 
   void toggleBotPin(String botId) {
     final target = botById(botId);
@@ -754,7 +787,15 @@ class AppController extends ChangeNotifier {
         data: data,
       ),
     ];
-    _replaceConversation(conversationId, (c) => c.copyWith(lastMessage: LocalizedText.same(preview)), notify: false);
+    final now = DateTime.now();
+    final nowLabel = LocalizedText.same(
+      '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}',
+    );
+    _replaceConversation(
+      conversationId,
+      (c) => c.copyWith(lastMessage: LocalizedText.same(preview), timeLabel: nowLabel),
+      notify: false,
+    );
     notifyListeners();
   }
 

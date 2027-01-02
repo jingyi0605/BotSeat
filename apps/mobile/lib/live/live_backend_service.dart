@@ -163,6 +163,11 @@ class LiveBackendService extends ChangeNotifier {
   int _notificationGeneration = 0;
   int _zoneGeneration = 0;
   int _routinesGeneration = 0;
+  int _unreadGeneration = 0;
+  bool _unreadSyncInFlight = false;
+  bool _unreadSyncQueued = false;
+  Map<String, ({int count, String? throughSequence, String? throughNotificationSequence})> _unreadByChannel =
+      <String, ({int count, String? throughSequence, String? throughNotificationSequence})>{};
   Map<String, dynamic> _confirmedPreferences = <String, dynamic>{};
   Future<void> _preferenceWrites = Future<void>.value();
 
@@ -171,6 +176,10 @@ class LiveBackendService extends ChangeNotifier {
     _notificationGeneration++;
     _zoneGeneration++;
     _routinesGeneration++;
+    _unreadGeneration++;
+    _unreadSyncInFlight = false;
+    _unreadSyncQueued = false;
+    _unreadByChannel = <String, ({int count, String? throughSequence, String? throughNotificationSequence})>{};
     _confirmedPreferences = <String, dynamic>{};
     controller.resetAccountPreferences();
     controller.resetParallelTasksAndSideChats();
@@ -180,7 +189,7 @@ class LiveBackendService extends ChangeNotifier {
 
   Future<void> refreshPreferences() async {
     if (!controller.isLive || !controller.isSignedIn) return;
-    await Future.wait([_syncPreferences(), _syncNotificationPreferences(), _syncTimeZone()]);
+    await Future.wait([_syncPreferences(), _syncNotificationPreferences(), _syncTimeZone(), syncChannelUnread()]);
   }
 
   Future<void> _syncPreferences() async {
@@ -435,6 +444,7 @@ class LiveBackendService extends ChangeNotifier {
         _syncSidebarLayout(),
         _syncEnterpriseEffectivePolicy(),
         _syncGroups(),
+        syncChannelUnread(),
         _syncOutcomesAndPluginWork(),
         _syncSchedule(),
         _syncLibrary(),
@@ -623,6 +633,53 @@ class LiveBackendService extends ChangeNotifier {
       unawaited(_syncNotificationPreferences());
     } else if (delta.topic == 'settings.time_zone.updated') {
       unawaited(_syncTimeZone());
+    } else if (delta.topic == 'channel.read') {
+      unawaited(syncChannelUnread());
+    } else if (delta.topic == 'channel.notification_mute.updated') {
+      final payload = _decodePayloadMap(delta.payloadJson);
+      final channelId = _nonEmptyString(payload['channelId']) ?? delta.entityId;
+      final muted = payload['muted'];
+      if (channelId != null && muted is bool) {
+        controller.setConversationMuted(channelId, muted);
+      }
+      unawaited(syncChannelUnread());
+    } else if (delta.topic == 'channel.cleared') {
+      final payload = _decodePayloadMap(delta.payloadJson);
+      final channelId = _nonEmptyString(payload['channelId']) ?? delta.entityId;
+      if (channelId != null) {
+        _unreadByChannel.remove(channelId);
+        controller.markConversationRead(channelId);
+      }
+      unawaited(syncChannelUnread());
+      _scheduleRefresh(activity: true, full: true);
+    } else if (delta.topic == 'channel.message.created' || delta.topic == 'message.created') {
+      final payload = _decodePayloadMap(delta.payloadJson);
+      final channelKind = _nonEmptyString(payload['channelKind'] ?? payload['kind']);
+      if (channelKind != 'agent_dm' && channelKind != 'bot_side_chat') {
+        final channelId = _nonEmptyString(payload['channelId']) ?? delta.entityId;
+        if (channelId != null) {
+          final isA2a = payload['a2a'] == true;
+          if (!isA2a) {
+            final content = payload['content']?.toString().trim();
+            final createdAt =
+                _nonEmptyString(payload['createdAt'] ?? payload['created_at']) ?? DateTime.now().toUtc().toIso8601String();
+            controller.updateConversationActivity(
+              channelId,
+              lastMessage: content != null && content.isNotEmpty ? LocalizedText.same(content) : null,
+              timeLabel: _formatIsoShort(createdAt),
+            );
+          }
+          final senderKind = (payload['senderKind'] ?? '').toString().trim().toLowerCase();
+          if (!isA2a && senderKind != 'user' && senderKind != 'system') {
+            if (channelId == _activeChannelId) {
+              unawaited(markChannelRead(channelId));
+            } else {
+              unawaited(syncChannelUnread());
+            }
+          }
+        }
+      }
+      _scheduleRefresh(activity: false, full: false);
     } else if (delta.topic.startsWith('routine.')) {
       unawaited(_syncRoutines());
       if (activity) {
@@ -1754,12 +1811,22 @@ class LiveBackendService extends ChangeNotifier {
       activeChannelId: channelId,
     ));
     try {
-      final raw = await ffi.apiRequest(
+      final raw = await apiRequest(
         method: 'GET',
         apiPath: '/api/v0/channels/$channelId/history?limit=100',
       );
       final messages = parseChannelHistoryJson(channelId, raw);
       controller.applyMessages(channelId, messages);
+      if (messages.isNotEmpty) {
+        final latest = messages.last;
+        final preview = _messagePreviewText(latest);
+        final createdAt = _nonEmptyString(latest.data['createdAt']);
+        controller.updateConversationActivity(
+          channelId,
+          lastMessage: preview != null ? LocalizedText.same(preview) : null,
+          timeLabel: createdAt != null ? _formatIsoShort(createdAt) : null,
+        );
+      }
       unawaited(_prefetchMessageImages(messages));
     } catch (err) {
       debugPrint('[LiveBackendService] loadChannelHistory($channelId) failed: $err');
@@ -2422,10 +2489,22 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   Future<void> markChannelRead(String channelId) async {
+    controller.markConversationRead(channelId);
+    _unreadByChannel.remove(channelId);
     if (!controller.isLive) return;
+    final overlappedSync = _unreadSyncInFlight;
     try {
-      await ffi.apiRequest(method: 'POST', apiPath: '/api/v0/channels/$channelId/read');
-    } catch (_) {}
+      await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/channels/$channelId/read',
+        bodyJson: jsonEncode(const <String, Object?>{}),
+      );
+      if (overlappedSync) {
+        unawaited(syncChannelUnread());
+      }
+    } catch (err) {
+      debugPrint('[LiveBackendService] markChannelRead($channelId) failed: $err');
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2991,6 +3070,9 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
+  @visibleForTesting
+  void applyBootstrapSnapshotForTest(ffi_types.BootstrapSnapshot snap) => _applyBootstrapJson(snap);
+
   void _applyBootstrapJson(ffi_types.BootstrapSnapshot snap) {
     final root = jsonDecode(snap.rawJson);
     if (root is! Map<String, dynamic>) return;
@@ -3038,19 +3120,27 @@ class LiveBackendService extends ChangeNotifier {
     }
     controller.applyBots(bots);
 
-    final latestByChannel = <String, String>{};
+    final latestByChannel = <String, ({String? content, String? createdAt})>{};
     final latestRaw = root['latestMessages'];
     if (latestRaw is Map) {
       latestRaw.forEach((k, v) {
-        if (v is Map && v['content'] != null) {
-          latestByChannel[k.toString()] = v['content'].toString();
+        if (v is Map) {
+          final content = v['content']?.toString();
+          final createdAt = _nonEmptyString(v['createdAt'] ?? v['created_at']);
+          if (content != null || createdAt != null) {
+            latestByChannel[k.toString()] = (content: content, createdAt: createdAt);
+          }
         }
       });
     } else if (latestRaw is List) {
       for (final m in latestRaw.whereType<Map>()) {
-        final cid = m['channelId']?.toString();
+        final cid = _nonEmptyString(m['channelId'] ?? m['channel_id']);
+        if (cid == null) continue;
         final content = m['content']?.toString();
-        if (cid != null && content != null) latestByChannel[cid] = content;
+        final createdAt = _nonEmptyString(m['createdAt'] ?? m['created_at']);
+        if (content != null || createdAt != null) {
+          latestByChannel[cid] = (content: content, createdAt: createdAt);
+        }
       }
     }
 
@@ -3073,15 +3163,22 @@ class LiveBackendService extends ChangeNotifier {
       final isGroupChannel = kind == 'group';
       final botObj = !isGroupChannel && memberBotIds.isNotEmpty ? controller.botById(memberBotIds.first) : null;
       final displayTitle = name.isNotEmpty ? name : (botObj?.name.zh ?? id);
-      final preview = latestByChannel[id] ?? (c['description']?.toString() ?? '');
+      final latest = latestByChannel[id];
+      final latestContent = latest?.content?.trim() ?? '';
+      final preview = latestContent.isNotEmpty ? latestContent : (c['description']?.toString() ?? '');
+      final effectiveUpdatedAt = latest?.createdAt ?? _nonEmptyString(c['updatedAt'] ?? c['updated_at']);
+      final existingUnread = id == _activeChannelId
+          ? 0
+          : (_unreadByChannel[id]?.count ?? controller.conversationById(id)?.unread ?? 0);
       conversations.add(
         ConversationSummary(
           id: id,
           title: LocalizedText.same(displayTitle),
           botIds: memberBotIds,
           lastMessage: LocalizedText.same(preview.isEmpty ? '点击开始对话' : preview),
-          timeLabel: _formatIsoShort(c['updatedAt']?.toString()),
+          timeLabel: _formatIsoShort(effectiveUpdatedAt),
           section: kind == 'life' ? ConversationSection.life : ConversationSection.work,
+          unread: existingUnread,
           muted: c['notificationsMuted'] == true,
           hiddenFromSidebar: c['hiddenFromSidebar'] == true,
           avatarUrl: isGroupChannel ? channelAvatarUrl : (channelAvatarUrl ?? botObj?.avatarUrl),
@@ -3092,6 +3189,76 @@ class LiveBackendService extends ChangeNotifier {
       );
     }
     controller.applyConversations(conversations);
+  }
+
+  /// Syncs authoritative per-channel unread counts from
+  /// `GET /api/v0/notification-state?unreadOnly=true`, serialized so an older
+  /// response can never resurrect a badge after a more recent read.
+  Future<void> syncChannelUnread() async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    if (_unreadSyncInFlight) {
+      _unreadSyncQueued = true;
+      return;
+    }
+    _unreadSyncInFlight = true;
+    final generation = _unreadGeneration;
+    final scope = controller.activeSpace?.id;
+    try {
+      final raw = await apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/notification-state?unreadOnly=true',
+      );
+      if (generation != _unreadGeneration || scope != controller.activeSpace?.id || !controller.isSignedIn) {
+        return;
+      }
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      final unreadRaw = decoded['unreadByChannel'];
+      if (unreadRaw is! Map) return;
+
+      final nextMap = <String, ({int count, String? throughSequence, String? throughNotificationSequence})>{};
+      unreadRaw.forEach((k, v) {
+        final channelId = k.toString().trim();
+        if (channelId.isEmpty || v is! Map) return;
+        final rawCount = v['count'];
+        final count = rawCount is num ? rawCount.toInt() : int.tryParse(rawCount?.toString() ?? '') ?? 0;
+        if (count <= 0) return;
+        nextMap[channelId] = (
+          count: count,
+          throughSequence: _nonEmptyString(v['throughSequence'] ?? v['through_sequence']),
+          throughNotificationSequence:
+              _nonEmptyString(v['throughNotificationSequence'] ?? v['through_notification_sequence']),
+        );
+      });
+      _unreadByChannel = nextMap;
+      final displayCounts = <String, int>{
+        for (final entry in nextMap.entries)
+          if (entry.key != _activeChannelId) entry.key: entry.value.count,
+      };
+      controller.applyChannelUnreadCounts(displayCounts);
+    } catch (err) {
+      debugPrint('[LiveBackendService] syncChannelUnread failed: $err');
+    } finally {
+      _unreadSyncInFlight = false;
+      if (_unreadSyncQueued && generation == _unreadGeneration && scope == controller.activeSpace?.id) {
+        _unreadSyncQueued = false;
+        unawaited(syncChannelUnread());
+      }
+    }
+  }
+
+  static String? _messagePreviewText(ChatMessage msg) {
+    final text = msg.text.zh.trim();
+    if (text.isNotEmpty) return text;
+    final attachments = msg.data['attachments'];
+    if (attachments is List && attachments.isNotEmpty) {
+      final names = <String>[
+        for (final a in attachments.whereType<Map>())
+          if ((a['name'] ?? '').toString().trim().isNotEmpty) a['name'].toString().trim(),
+      ];
+      if (names.isNotEmpty) return names.join(', ');
+    }
+    return null;
   }
 
   /// Syncs real pinned bots, custom sections, and channel-to-section mapping
