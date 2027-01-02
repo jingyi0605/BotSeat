@@ -229,6 +229,9 @@ impl MachineEnrollmentClient {
                 "screenRecording": s.permissions.screen_recording,
                 "accessibility": s.permissions.accessibility,
             });
+            if let Some(sup) = s.supported {
+                scr_obj["supported"] = serde_json::json!(sup);
+            }
             if let Some(rr) = s.routes_ready {
                 scr_obj["routesReady"] = serde_json::json!(rr);
             }
@@ -310,6 +313,9 @@ impl MachineEnrollmentClient {
                 "screenRecording": s.permissions.screen_recording,
                 "accessibility": s.permissions.accessibility,
             });
+            if let Some(sup) = s.supported {
+                scr_obj["supported"] = serde_json::json!(sup);
+            }
             if let Some(rr) = s.routes_ready {
                 scr_obj["routesReady"] = serde_json::json!(rr);
             }

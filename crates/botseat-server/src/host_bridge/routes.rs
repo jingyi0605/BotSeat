@@ -661,6 +661,8 @@ pub async fn channel_disconnect(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenHeartbeatInput {
+    #[serde(default)]
+    pub supported: Option<bool>,
     pub enabled: bool,
     #[serde(default)]
     pub screen_recording: bool,
@@ -2422,8 +2424,10 @@ fn build_updated_capabilities(
     if let Some(scr) = screen_input
         && !is_enterprise
     {
+        let supported = scr.supported.unwrap_or(true);
         caps.screen = Some(HostScreenCapability {
-            enabled: scr.enabled,
+            supported: scr.supported,
+            enabled: supported && scr.enabled,
             permissions: HostScreenPermissions {
                 screen_recording: scr.screen_recording,
                 accessibility: scr.accessibility,
