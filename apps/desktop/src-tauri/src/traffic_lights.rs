@@ -10,7 +10,7 @@
 //! Animation commits, and pins each button's vertical center to `center_y` points below
 //! the top edge of the window.
 
-use tauri::WebviewWindow;
+use tauri::{AppHandle, WebviewWindow};
 
 /// Vertical center (in logical points from the top edge of the window) of the macOS
 /// desktop titlebar controls. Matches `--bs-titlebar-center: 22px` in
@@ -36,7 +36,8 @@ pub fn keep_traffic_lights_inset(window: &WebviewWindow, x: f64, y: f64, center_
             else {
                 return;
             };
-            macos::observe(ns_window, x, y, center_y);
+            let label = win.label().to_string();
+            macos::observe(label, ns_window, x, y, center_y);
         });
         if let Err(err) = result {
             tracing::warn!("Failed to schedule traffic light inset: {err}");
@@ -44,6 +45,20 @@ pub fn keep_traffic_lights_inset(window: &WebviewWindow, x: f64, y: f64, center_
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (window, x, y, center_y);
+}
+
+/// Invalidates and removes the traffic-light run-loop observer for a closed window on the macOS
+/// main thread (safely outside the observer callback itself). No-op on non-macOS platforms.
+pub fn release_traffic_lights_inset(app: &AppHandle, label: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let label = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            macos::remove_observer(&label);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, label);
 }
 
 /// Computes the titlebar container height matching tao's `close.height + y`, while
@@ -67,15 +82,23 @@ fn window_y_span_for_center(window_height: f64, center_y: f64, button_height: f6
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
     use block2::RcBlock;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
     use objc2_core_foundation::{
-        CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, kCFRunLoopCommonModes,
+        CFRetained, CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, kCFRunLoopCommonModes,
     };
     use objc2_foundation::NSPoint;
 
     use super::{target_container_height, window_y_span_for_center};
+
+    thread_local! {
+        static OBSERVERS: RefCell<HashMap<String, CFRetained<CFRunLoopObserver>>> =
+            RefCell::new(HashMap::new());
+    }
 
     const BUTTONS: [NSWindowButton; 3] = [
         NSWindowButton::CloseButton,
@@ -160,12 +183,31 @@ mod macos {
         }
     }
 
-    pub(super) fn observe(window: Retained<NSWindow>, x: f64, y: f64, center_y: f64) {
+    pub(super) fn remove_observer(label: &str) {
+        let removed = OBSERVERS.with(|map| map.borrow_mut().remove(label));
+        if let Some(observer) = removed {
+            observer.invalidate();
+        }
+    }
+
+    pub(super) fn observe(
+        label: String,
+        window: Retained<NSWindow>,
+        x: f64,
+        y: f64,
+        center_y: f64,
+    ) {
+        remove_observer(&label);
+
         let spacing = detect_spacing(&window);
         apply_container(&window, y, center_y);
         apply_buttons(&window, x, spacing, center_y);
+        let weak_window = Weak::from_retained(&window);
 
         let block = RcBlock::new(move |_: *mut CFRunLoopObserver, _: CFRunLoopActivity| {
+            let Some(window) = weak_window.load() else {
+                return;
+            };
             // Full screen hosts the buttons in its own title bar; leave that layout alone.
             if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
                 return;
@@ -189,7 +231,9 @@ mod macos {
         // SAFETY: reading an immutable CoreFoundation constant.
         let modes = unsafe { kCFRunLoopCommonModes };
         run_loop.add_observer(Some(&observer), modes);
-        // The run loop retains the observer; the main window lives for the whole session.
+        OBSERVERS.with(|map| {
+            map.borrow_mut().insert(label, observer);
+        });
     }
 }
 

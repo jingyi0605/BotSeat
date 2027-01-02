@@ -4,6 +4,7 @@ use tauri::{AppHandle, Manager, Monitor, WebviewWindow};
 use crate::error::{DesktopError, DesktopResult};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const BOT_SCREEN_WINDOW_PREFIX: &str = "bot-screen-";
 pub const SCREENBOT_WINDOW_LABEL: &str = "screenbot";
 pub const BOTDOCK_CAPSULE_LABEL: &str = "botdock-capsule";
 pub const BOTDOCK_INVITATION_LABEL: &str = "botdock-invitation";
@@ -68,6 +69,18 @@ pub fn ensure_window_label_in(label: &str, allowed: &[&str], command: &str) -> D
         Ok(())
     } else {
         Err(DesktopError::forbidden_window(label, command))
+    }
+}
+
+pub fn is_bot_screen_window_label(label: &str) -> bool {
+    label.starts_with(BOT_SCREEN_WINDOW_PREFIX) && label.len() > BOT_SCREEN_WINDOW_PREFIX.len()
+}
+
+pub fn ensure_bot_screen_window(window: &WebviewWindow, command: &str) -> DesktopResult<()> {
+    if is_bot_screen_window_label(window.label()) {
+        Ok(())
+    } else {
+        Err(DesktopError::forbidden_window(window.label(), command))
     }
 }
 
@@ -299,6 +312,10 @@ mod tests {
     fn distinguishes_registered_and_overlay_labels() {
         assert!(is_registered_window_label("main"));
         assert!(!is_overlay_window_label("main"));
+        assert!(is_bot_screen_window_label("bot-screen-abc123"));
+        assert!(!is_registered_window_label("bot-screen-abc123"));
+        assert!(!is_overlay_window_label("bot-screen-abc123"));
+        assert!(!is_bot_screen_window_label("bot-screen-"));
         assert!(is_overlay_window_label("screenbot"));
         assert!(is_overlay_window_label("botdock-capsule"));
         assert!(!is_registered_window_label("rogue-window"));

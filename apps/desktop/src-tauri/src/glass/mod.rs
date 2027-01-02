@@ -3,7 +3,10 @@ use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::error::{DesktopError, DesktopResult};
 use crate::prefs::{PrefsStore, is_native_glass_env_disabled};
-use crate::window::{ensure_main_window, is_overlay_window_label, is_registered_window_label};
+use crate::window::{
+    ensure_main_window, is_bot_screen_window_label, is_overlay_window_label,
+    is_registered_window_label,
+};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod fallback;
@@ -340,6 +343,10 @@ pub fn glass_sync_regions(
     platform::sync_regions(&window, caps.backend, &regions)
 }
 
+pub fn apply_window_theme(window: &WebviewWindow, theme: GlassThemeMode) -> DesktopResult<()> {
+    platform::apply_window_theme(window, theme)
+}
+
 #[tauri::command]
 pub fn glass_set_theme(
     app: AppHandle,
@@ -348,7 +355,7 @@ pub fn glass_set_theme(
 ) -> DesktopResult<()> {
     ensure_main_window(&window, "glass_set_theme")?;
     for (label, win) in app.webview_windows() {
-        if is_registered_window_label(&label) {
+        if is_registered_window_label(&label) || is_bot_screen_window_label(&label) {
             let _ = platform::apply_window_theme(&win, theme);
         }
     }
