@@ -1002,7 +1002,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 slug: "dingtalk-setup".to_owned(),
                 name: "dingtalk-setup".to_owned(),
                 description: Some(
-                    "Install the pinned DingTalk Workspace CLI, manage the selected Computer's login state, import or export a one-time portable auth bundle, and diagnose connection failures."
+                    "Install the pinned DingTalk Workspace CLI on the BotSeat worker host, manage login state, and diagnose connection failures without requiring a Bot Computer."
                         .to_owned(),
                 ),
                 path: Some("skills/dingtalk-setup/SKILL.md".to_owned()),
