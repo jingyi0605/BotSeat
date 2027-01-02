@@ -514,4 +514,126 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
     fireEvent.click(screen.getByRole("button", { name: "Deny" }));
     await waitFor(() => expect(onActOnPluginWrite).toHaveBeenCalledWith("deny", "appr-99"));
   });
+
+  it("renders generic plugin_tool_write card with always-allow scope menu, plugin risk warning modal, and approved badges", async () => {
+    const onActOnPluginWrite = vi.fn(async () => {});
+    const { rerender } = render(
+      <TooltipProvider>
+        <ChatCardRenderer
+          locale="zh-CN"
+          card={{
+            kind: "plugin_tool_write",
+            cardId: "m-notion-1",
+            approvalId: "appr-notion-1",
+            connectionId: "conn-notion",
+            pluginKey: "notion",
+            toolName: "notion-create-pages",
+            cardState: "pending",
+            isStorageWrite: false,
+          }}
+          onActOnPluginWrite={onActOnPluginWrite}
+        />
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "批准本次" }));
+    await waitFor(() =>
+      expect(onActOnPluginWrite).toHaveBeenCalledWith("approve_once", "appr-notion-1"),
+    );
+
+    // Open "始终允许" menu -> choose "仅此工具"
+    fireEvent.keyDown(screen.getByRole("button", { name: "始终允许" }), { key: "Enter" });
+    const onlyToolItem = await screen.findByRole("menuitem", { name: "仅此工具" });
+    fireEvent.click(onlyToolItem);
+    await waitFor(() =>
+      expect(onActOnPluginWrite).toHaveBeenCalledWith("approve_always", "appr-notion-1"),
+    );
+
+    // Open "始终允许" menu -> choose "此插件的所有工具" -> risk warning modal must appear first
+    onActOnPluginWrite.mockClear();
+    fireEvent.keyDown(screen.getByRole("button", { name: "始终允许" }), { key: "Enter" });
+    const allToolsItem = await screen.findByRole("menuitem", { name: "此插件的所有工具" });
+    expect(allToolsItem).toHaveAttribute("data-danger");
+    fireEvent.click(allToolsItem);
+
+    expect(await screen.findByText("确认始终允许「notion」的所有工具？")).toBeTruthy();
+    expect(onActOnPluginWrite).not.toHaveBeenCalled();
+
+    // Cancel in warning modal does not trigger approval
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await waitFor(() =>
+      expect(screen.queryByText("确认始终允许「notion」的所有工具？")).toBeNull(),
+    );
+    expect(onActOnPluginWrite).not.toHaveBeenCalled();
+
+    // Re-open and confirm -> triggers approve_always_plugin
+    fireEvent.keyDown(screen.getByRole("button", { name: "始终允许" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "此插件的所有工具" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认始终允许所有工具" }));
+    await waitFor(() =>
+      expect(onActOnPluginWrite).toHaveBeenCalledWith("approve_always_plugin", "appr-notion-1"),
+    );
+
+    rerender(
+      <TooltipProvider>
+        <ChatCardRenderer
+          locale="zh-CN"
+          card={{
+            kind: "plugin_tool_write",
+            cardId: "m-notion-1",
+            approvalId: "appr-notion-1",
+            connectionId: "conn-notion",
+            pluginKey: "notion",
+            toolName: "notion-create-pages",
+            cardState: "approved",
+            approvedAlways: false,
+            isStorageWrite: false,
+          }}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("已批准")).toBeTruthy();
+
+    rerender(
+      <TooltipProvider>
+        <ChatCardRenderer
+          locale="zh-CN"
+          card={{
+            kind: "plugin_tool_write",
+            cardId: "m-notion-1",
+            approvalId: "appr-notion-1",
+            connectionId: "conn-notion",
+            pluginKey: "notion",
+            toolName: "notion-create-pages",
+            cardState: "approved",
+            approvedAlways: true,
+            approvedAlwaysScope: "tool",
+            isStorageWrite: false,
+          }}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("已始终允许")).toBeTruthy();
+
+    rerender(
+      <TooltipProvider>
+        <ChatCardRenderer
+          locale="zh-CN"
+          card={{
+            kind: "plugin_tool_write",
+            cardId: "m-notion-1",
+            approvalId: "appr-notion-1",
+            connectionId: "conn-notion",
+            pluginKey: "notion",
+            toolName: "notion-create-pages",
+            cardState: "approved",
+            approvedAlways: true,
+            approvedAlwaysScope: "plugin",
+            isStorageWrite: false,
+          }}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("已始终允许此插件")).toBeTruthy();
+  });
 });

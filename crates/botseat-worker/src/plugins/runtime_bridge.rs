@@ -2915,7 +2915,7 @@ impl DbPluginToolBridge {
                     warn!(error = %err, "Failed expiring overdue approvals in worker plugin bridge");
                 }
                 let args_hash = sha256_hex_bytes(canonical_json_string(&forwarded_args).as_bytes());
-                let consumed = repo
+                let mut consumed = repo
                     .consume_plugin_tool_write_approval(
                         &self.owner_user_id,
                         call_id,
@@ -2979,6 +2979,47 @@ impl DbPluginToolBridge {
                                 })));
                             }
                         }
+                    }
+
+                    // LLM retries in a new turn always receive a fresh provider-assigned `call_id`.
+                    // Consume one unexpired approved single-use request for this `(owner, bot, conn, tool)`.
+                    consumed = repo
+                        .consume_approved_plugin_tool_write_for_bot(
+                            &self.owner_user_id,
+                            bot_uuid,
+                            conn.id,
+                            tool_name,
+                            &args_hash,
+                        )
+                        .await
+                        .map_err(|e| e.to_core_error())?;
+                }
+
+                if consumed.is_none() {
+                    // Reuse an existing pending card for identical arguments so retries during
+                    // multi-card approval flows never spam duplicate cards in chat.
+                    if let Some(existing_pending) = repo
+                        .find_pending_plugin_tool_write_approval(
+                            &self.owner_user_id,
+                            bot_uuid,
+                            conn.id,
+                            tool_name,
+                            &args_hash,
+                        )
+                        .await
+                        .map_err(|e| e.to_core_error())?
+                    {
+                        return Err(CoreError::forbidden(
+                            "plugin_tool_approval_required",
+                            format!(
+                                "Tool '{gated_tool_id}' requires owner approval before execution: {reason}"
+                            ),
+                        )
+                        .with_details(json!({
+                            "approvalId": existing_pending.id,
+                            "channelId": existing_pending.channel_id,
+                            "messageId": existing_pending.message_id,
+                        })));
                     }
 
                     // Spec 023 §2.3.2: Resolve the originating channel (preserving `bot_side_chat`)

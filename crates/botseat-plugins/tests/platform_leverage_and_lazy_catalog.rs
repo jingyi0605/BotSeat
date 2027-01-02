@@ -503,6 +503,73 @@ fn permission_gate_enforces_read_allow_write_ask_overrides_email_draft_and_enter
         "plugin_tool_blocked"
     );
 
+    // 3b. Plugin-wide wildcard (`linear:* = Allow`) allows other tools of the same plugin,
+    // does NOT leak to other plugins, and respects explicit per-tool Block/Ask overrides!
+    gate.set_mode("linear:*", ToolPermissionMode::Allow);
+    let second_write_tool = DiscoveredMcpTool {
+        name: "update_issue".to_owned(),
+        description: None,
+        input_schema: json!({"type": "object"}),
+        risk: Some(ToolRisk::Write),
+        annotations: None,
+        meta: None,
+    };
+    let mut discovered_with_second = discovered.clone();
+    discovered_with_second.push(second_write_tool.clone());
+    assert_eq!(
+        gate.evaluate(
+            &hook,
+            SpaceType::Personal,
+            None,
+            "u1",
+            "linear",
+            None,
+            &discovered_with_second,
+            "linear:update_issue",
+            &second_write_tool,
+            ToolInvocationContext::BotAgent,
+        )
+        .unwrap(),
+        ToolGateDecision::Allow
+    );
+    // Explicit per-tool Block on `linear:create_issue` STILL beats `linear:*`
+    assert_eq!(
+        gate.evaluate(
+            &hook,
+            SpaceType::Personal,
+            None,
+            "u1",
+            "linear",
+            None,
+            &discovered_with_second,
+            "linear:create_issue",
+            &write_tool,
+            ToolInvocationContext::BotAgent,
+        )
+        .unwrap_err()
+        .code(),
+        "plugin_tool_blocked"
+    );
+    // Other plugins are unaffected by `linear:*`
+    let other_plugin_decision = gate
+        .evaluate(
+            &hook,
+            SpaceType::Personal,
+            None,
+            "u1",
+            "github",
+            None,
+            &discovered_with_second,
+            "github:update_issue",
+            &second_write_tool,
+            ToolInvocationContext::BotAgent,
+        )
+        .unwrap();
+    assert!(matches!(
+        other_plugin_decision,
+        ToolGateDecision::RequireApproval { .. }
+    ));
+
     // 4. Email outbound tools always route through External Draft card
     let d_mail = gate
         .evaluate(

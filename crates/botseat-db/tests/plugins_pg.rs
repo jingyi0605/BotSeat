@@ -730,6 +730,228 @@ async fn external_messaging_dedup_conflict_uncertain_recovery_work_events_and_ap
         .is_none()
     );
 
+    // 70c. Multi-card bot retry consumption (new LLM call_ids), pending card dedupe, and sibling always-allow cascade
+    let other_bot_id = new_uuid_v7();
+    let multi_1 = ApprovalRequest {
+        id: new_uuid_v7(),
+        kind: ApprovalKind::HostAction,
+        owner_user_id: owner_id.clone(),
+        bot_id: Some(bot_id),
+        run_id: None,
+        channel_id: None,
+        message_id: None,
+        source_call_id: Some("llm-call-1".to_owned()),
+        status: ApprovalStatus::ApprovalPending,
+        policy_version: Some(1),
+        read_lease_digest: None,
+        request_payload: json!({
+            "approvalType": "plugin_tool_write",
+            "connectionId": conn_id.to_string(),
+            "toolId": "notion:notion-create-pages",
+            "toolName": "notion-create-pages",
+            "argsHash": "hash-item-a",
+        }),
+        decision_payload: None,
+        expires_at: Some(now + Duration::minutes(10)),
+        decided_at: None,
+        consumed_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let multi_2 = ApprovalRequest {
+        id: new_uuid_v7(),
+        source_call_id: Some("llm-call-2".to_owned()),
+        request_payload: json!({
+            "approvalType": "plugin_tool_write",
+            "connectionId": conn_id.to_string(),
+            "toolId": "notion:notion-create-pages",
+            "toolName": "notion-create-pages",
+            "argsHash": "hash-item-b",
+        }),
+        ..multi_1.clone()
+    };
+    let (m1, _) = repo.insert_or_get_approval(&multi_1).await.unwrap();
+    let (m2, _) = repo.insert_or_get_approval(&multi_2).await.unwrap();
+
+    // Pending lookup reuses the existing pending card for identical argsHash
+    let found_pending = repo
+        .find_pending_plugin_tool_write_approval(
+            &owner_id,
+            Some(bot_id),
+            conn_id,
+            "notion-create-pages",
+            "hash-item-b",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found_pending.id, m2.id);
+
+    // Approve both cards, then consume via bot retry path (no source_call_id match required)
+    repo.approve_request(m1.id, &owner_id, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    repo.approve_request(m2.id, &owner_id, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Strict bot isolation: another bot cannot consume this bot's approvals
+    assert!(
+        repo.consume_approved_plugin_tool_write_for_bot(
+            &owner_id,
+            Some(other_bot_id),
+            conn_id,
+            "notion-create-pages",
+            "hash-item-a",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Exact argsHash match is preferred first (consumes m2 when retrying item B first)
+    let consumed_b = repo
+        .consume_approved_plugin_tool_write_for_bot(
+            &owner_id,
+            Some(bot_id),
+            conn_id,
+            "notion-create-pages",
+            "hash-item-b",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(consumed_b.id, m2.id);
+
+    // Slightly reformatted retry args still consume remaining approved card m1 once
+    let consumed_a = repo
+        .consume_approved_plugin_tool_write_for_bot(
+            &owner_id,
+            Some(bot_id),
+            conn_id,
+            "notion-create-pages",
+            "hash-item-a-reformatted",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(consumed_a.id, m1.id);
+
+    // Third call has no remaining approved cards
+    assert!(
+        repo.consume_approved_plugin_tool_write_for_bot(
+            &owner_id,
+            Some(bot_id),
+            conn_id,
+            "notion-create-pages",
+            "hash-item-a",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Sibling pending cascade on always-allow only settles matching toolId
+    let sib_1 = ApprovalRequest {
+        id: new_uuid_v7(),
+        source_call_id: Some("llm-call-sib-1".to_owned()),
+        request_payload: json!({
+            "approvalType": "plugin_tool_write",
+            "connectionId": conn_id.to_string(),
+            "pluginKey": "notion",
+            "toolId": "notion:notion-create-pages",
+            "toolName": "notion-create-pages",
+            "argsHash": "hash-item-a",
+        }),
+        ..multi_1.clone()
+    };
+    let sib_2 = ApprovalRequest {
+        id: new_uuid_v7(),
+        source_call_id: Some("llm-call-sib-2".to_owned()),
+        request_payload: json!({
+            "approvalType": "plugin_tool_write",
+            "connectionId": conn_id.to_string(),
+            "pluginKey": "notion",
+            "toolId": "notion:notion-create-pages",
+            "toolName": "notion-create-pages",
+            "argsHash": "hash-sib-2",
+        }),
+        ..multi_1.clone()
+    };
+    let other_tool = ApprovalRequest {
+        id: new_uuid_v7(),
+        source_call_id: Some("llm-call-other-tool".to_owned()),
+        request_payload: json!({
+            "approvalType": "plugin_tool_write",
+            "connectionId": conn_id.to_string(),
+            "pluginKey": "notion",
+            "toolId": "notion:notion-delete-page",
+            "toolName": "notion-delete-page",
+            "argsHash": "hash-other",
+        }),
+        ..multi_1.clone()
+    };
+    let other_plugin = ApprovalRequest {
+        id: new_uuid_v7(),
+        source_call_id: Some("llm-call-other-plugin".to_owned()),
+        request_payload: json!({
+            "approvalType": "plugin_tool_write",
+            "connectionId": conn_id.to_string(),
+            "pluginKey": "github",
+            "toolId": "github:create_issue",
+            "toolName": "create_issue",
+            "argsHash": "hash-gh",
+        }),
+        ..multi_1.clone()
+    };
+    let (s1, _) = repo.insert_or_get_approval(&sib_1).await.unwrap();
+    let (s2, _) = repo.insert_or_get_approval(&sib_2).await.unwrap();
+    let (so, _) = repo.insert_or_get_approval(&other_tool).await.unwrap();
+    let (sp, _) = repo.insert_or_get_approval(&other_plugin).await.unwrap();
+    let settled = repo
+        .approve_pending_plugin_tool_writes_for_tool(
+            &owner_id,
+            "notion:notion-create-pages",
+            s1.id,
+            Some(&json!({"alwaysAllowTool": true})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].id, s2.id);
+    assert_eq!(settled[0].status, ApprovalStatus::Approved);
+    let still_pending = repo
+        .get_approval_by_source_call_id("llm-call-other-tool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_pending.id, so.id);
+    assert_eq!(still_pending.status, ApprovalStatus::ApprovalPending);
+
+    // Plugin-wide always-allow settles remaining pending tools under the same pluginKey (`notion`)
+    // while leaving unrelated plugins (`github`) untouched.
+    let settled_plugin = repo
+        .approve_pending_plugin_tool_writes_for_plugin(
+            &owner_id,
+            "notion",
+            s1.id,
+            Some(&json!({"alwaysAllowTool": true, "alwaysAllowPlugin": true})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled_plugin.len(), 1);
+    assert_eq!(settled_plugin[0].id, so.id);
+    assert_eq!(settled_plugin[0].status, ApprovalStatus::Approved);
+    let gh_still_pending = repo
+        .get_approval_by_source_call_id("llm-call-other-plugin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gh_still_pending.id, sp.id);
+    assert_eq!(gh_still_pending.status, ApprovalStatus::ApprovalPending);
+
     // Reused 35. outbox_deliveries per-subscription concurrency = 1
     let n1 = repo
         .enqueue_plugin_notification(conn_id, Some("e1"), &json!({"title": "A"}))
