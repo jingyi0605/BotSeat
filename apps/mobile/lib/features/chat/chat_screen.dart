@@ -16,6 +16,8 @@ import '../rich_media/media_models.dart';
 import '../settings/shell_kit.dart';
 import '../tablet/tablet_popover_menu.dart';
 import '../tablet/tablet_shell_controller.dart';
+import 'a2a_exchange_sheet.dart';
+import 'a2a_timeline.dart';
 import 'activity_panel_sheet.dart';
 import 'bot_thinking_slot.dart';
 import 'chat_attachments.dart';
@@ -99,6 +101,7 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _sessionError;
   QuotedReply? _quote;
   String? _selectedMessageId;
+  ({String? peerId, String? peerName, bool closing})? _activeA2aExchange;
   bool _followStream = true;
   bool _showScrollToBottom = false;
   bool _animatingToBottom = false;
@@ -282,6 +285,7 @@ class _ChatScreenState extends State<ChatScreen> {
         _activityPopoverExpanded = false;
         _taskHistoryExpanded = false;
         _sessionError = null;
+        _activeA2aExchange = null;
       }
       final nextCtx = _resolveSessionContext(controller);
       _activeDraftKey = nextCtx.draftKey;
@@ -414,6 +418,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _activeChannelId = targetChannelId;
       _activityPopoverExpanded = false;
       _sessionError = null;
+      _activeA2aExchange = null;
       _quote = _readDraftQuote(controller, _drafts);
       if (changed) {
         _followStream = true;
@@ -1988,6 +1993,21 @@ class _ChatScreenState extends State<ChatScreen> {
           )
         : null;
 
+    final exchange = _activeA2aExchange;
+    final exchangeMessages = exchange == null
+        ? const <ChatMessage>[]
+        : selectA2AExchangeMessages(
+            messages,
+            peerId: exchange.peerId,
+            peerName: exchange.peerName,
+          );
+    final exchangePeerBot = exchange?.peerId != null ? controller.botById(exchange!.peerId!) : null;
+    final exchangePeerName = exchangePeerBot?.name.resolve(s.locale) ??
+        exchange?.peerName ??
+        s.tr('智能体', 'Agent');
+    final exchangeSelfName = botDisplayName ?? title;
+    final exchangeOpen = exchange != null && exchangeMessages.isNotEmpty;
+
     final layout = ResponsiveScope.of(context);
     final chatBody = ColoredBox(
       color: p.background,
@@ -2276,14 +2296,59 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
               ),
+              if (exchangeOpen)
+                Positioned.fill(
+                  child: A2AExchangeSheet(
+                    key: ValueKey<String>('a2a-sheet-${exchange.peerId ?? exchange.peerName ?? 'peer'}'),
+                    selfBot: bot,
+                    selfName: exchangeSelfName,
+                    peerBot: exchangePeerBot,
+                    peerName: exchangePeerName,
+                    messages: exchangeMessages,
+                    controller: controller,
+                    formatIdleTimestamp: _formatIdleTimestamp,
+                    closing: exchange.closing,
+                    embeddedInShell: widget.embeddedInShell,
+                    maxContentWidth: layout.chatMaxWidth,
+                    onOpenAttachment: (att, bytes, gallery) =>
+                        _openChatAttachment(att, bytes, gallery, controller),
+                    onClose: () {
+                      if (!mounted) return;
+                      setState(() {
+                        final cur = _activeA2aExchange;
+                        if (cur != null) {
+                          _activeA2aExchange = (
+                            peerId: cur.peerId,
+                            peerName: cur.peerName,
+                            closing: true,
+                          );
+                        }
+                      });
+                    },
+                    onExitCompleted: () {
+                      if (!mounted) return;
+                      setState(() => _activeA2aExchange = null);
+                    },
+                  ),
+                ),
             ],
           ),
         );
 
     return PopScope(
-      canPop: !activityExpanded,
+      canPop: !activityExpanded && !exchangeOpen,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && activityExpanded) {
+        if (didPop) return;
+        if (exchangeOpen) {
+          setState(() {
+            final cur = _activeA2aExchange;
+            if (cur != null) {
+              _activeA2aExchange = (peerId: cur.peerId, peerName: cur.peerName, closing: true);
+            }
+          });
+          return;
+        }
+        if (activityExpanded) {
           _collapseActivityPopover();
         }
       },
@@ -2417,20 +2482,6 @@ class _ChatScreenState extends State<ChatScreen> {
     return (senderName: senderName, excerpt: excerpt);
   }
 
-  static bool _shouldShowIdleGap(ChatMessage? prev, ChatMessage current) {
-    if (current.kind == ChatBlockKind.timeDivider) return false;
-    final curAt = DateTime.tryParse(current.data['createdAt']?.toString() ?? '');
-    if (curAt == null) return false;
-    if (prev == null) return true;
-    if (prev.kind == ChatBlockKind.timeDivider) return false;
-    final prevAt = DateTime.tryParse(prev.data['createdAt']?.toString() ?? '');
-    if (prevAt == null) return false;
-    if (curAt.difference(prevAt).abs() >= _kIdleGap) return true;
-    final pLocal = prevAt.toLocal();
-    final cLocal = curAt.toLocal();
-    return pLocal.year != cLocal.year || pLocal.month != cLocal.month || pLocal.day != cLocal.day;
-  }
-
   static String _formatIdleTimestamp(DateTime dt, S s) {
     final local = dt.toLocal();
     final now = DateTime.now();
@@ -2476,14 +2527,25 @@ class _ChatScreenState extends State<ChatScreen> {
     ConversationSummary? conv,
     AppController controller,
   ) {
+    final timeline = collapseA2ATimeline(messages);
+    final mainMessages = <ChatMessage>[
+      for (final m in messages)
+        if (!isA2AMessage(m)) m,
+    ];
+    final mainIndexById = <String, int>{
+      for (var idx = 0; idx < mainMessages.length; idx++) mainMessages[idx].id: idx,
+    };
+    final d = BotSeatTheme.of(context).density;
     final out = <Widget>[];
     var i = 0;
-    while (i < messages.length) {
-      final msg = messages[i];
-      if (_isPresentationBlock(msg)) {
+    while (i < timeline.length) {
+      final entry = timeline[i];
+      if (entry is ChatMessageEntry && _isPresentationBlock(entry.message)) {
         final group = <ChatMessage>[];
-        while (i < messages.length && _isPresentationBlock(messages[i])) {
-          group.add(messages[i]);
+        while (i < timeline.length) {
+          final next = timeline[i];
+          if (next is! ChatMessageEntry || !_isPresentationBlock(next.message)) break;
+          group.add(next.message);
           i++;
         }
         final groupId = group.first.id;
@@ -2509,30 +2571,70 @@ class _ChatScreenState extends State<ChatScreen> {
         out.add(const SizedBox(height: 18));
         continue;
       }
-      final prev = i > 0 ? messages[i - 1] : null;
-      if (_shouldShowIdleGap(prev, msg)) {
-        final dt = DateTime.tryParse(msg.data['createdAt']?.toString() ?? '');
+
+      final prevEntry = i > 0 ? timeline[i - 1] : null;
+      final isCurrentDivider = entry is ChatMessageEntry && entry.message.kind == ChatBlockKind.timeDivider;
+      final isPrevDivider = prevEntry is ChatMessageEntry && prevEntry.message.kind == ChatBlockKind.timeDivider;
+      if (!isCurrentDivider && !isPrevDivider && shouldShowIdleGapTimestamps(prevEntry?.createdAt, entry.createdAt)) {
+        final dt = DateTime.tryParse(entry.createdAt ?? '');
         if (dt != null) {
           if (out.isNotEmpty) out.add(const SizedBox(height: 4));
           out.add(ChatTimeDivider(label: _formatIdleTimestamp(dt, s)));
           out.add(const SizedBox(height: 10));
         }
       }
-      final groupPos = _groupPosition(messages, i);
-      final continuesNext = i + 1 < messages.length && _sameAuthorGroup(msg, messages[i + 1]);
+
+      if (entry is A2AActivityEntry) {
+        final peerBot = entry.peerId != null ? controller.botById(entry.peerId!) : null;
+        final peerName = peerBot?.name.resolve(s.locale) ??
+            entry.peerName ??
+            s.tr('另一个智能体', 'another agent');
+        final canOpen = entry.peerKey != null;
+        out.add(
+          A2AActivityRow(
+            key: ValueKey<String>('chat-a2a-${entry.id}'),
+            count: entry.messages.length,
+            direction: entry.direction,
+            peerId: entry.peerId,
+            peerName: peerName,
+            peer: peerBot,
+            peerImageBytes: controller.avatarBytesFor(peerBot?.avatarUrl),
+            onOpen: canOpen
+                ? () {
+                    setState(() {
+                      _activityPopoverExpanded = false;
+                      _activeA2aExchange = (
+                        peerId: entry.peerId,
+                        peerName: peerName,
+                        closing: false,
+                      );
+                    });
+                  }
+                : null,
+          ),
+        );
+        out.add(SizedBox(height: d.chatMessageGap));
+        i++;
+        continue;
+      }
+
+      final msg = (entry as ChatMessageEntry).message;
+      final mainIdx = mainIndexById[msg.id] ?? -1;
+      final groupPos = mainIdx >= 0 ? _groupPosition(mainMessages, mainIdx) : MessageGroupPosition.single;
+      final nextEntry = i + 1 < timeline.length ? timeline[i + 1] : null;
+      final continuesNext = nextEntry is ChatMessageEntry && _sameAuthorGroup(msg, nextEntry.message);
       out.add(KeyedSubtree(
         key: ValueKey<String>('chat-msg-${msg.id}'),
         child: _buildMessageWidget(
           context,
           msg,
           s,
-          messages: messages,
+          messages: mainMessages,
           conv: conv,
           controller: controller,
           groupPosition: groupPos,
         ),
       ));
-      final d = BotSeatTheme.of(context).density;
       final double rowSpacing;
       if (msg.kind == ChatBlockKind.timeDivider) {
         rowSpacing = d.chatTimeDividerGap;

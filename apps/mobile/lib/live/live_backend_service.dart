@@ -12,6 +12,7 @@ import '../bridge/types.dart' as ffi_types;
 import '../design_system/design_system.dart';
 import '../state/enterprise_policy.dart';
 import '../features/auth/sign_in_screen.dart';
+import '../features/chat/a2a_timeline.dart';
 import '../features/chat/chat_attachments.dart';
 import '../features/chat/chat_state.dart';
 import '../features/outcomes/goal_model.dart';
@@ -1817,10 +1818,16 @@ class LiveBackendService extends ChangeNotifier {
       );
       final messages = parseChannelHistoryJson(channelId, raw);
       controller.applyMessages(channelId, messages);
-      if (messages.isNotEmpty) {
-        final latest = messages.last;
-        final preview = _messagePreviewText(latest);
-        final createdAt = _nonEmptyString(latest.data['createdAt']);
+      ChatMessage? latestVisible;
+      for (var i = messages.length - 1; i >= 0; i--) {
+        if (!isA2AMessage(messages[i])) {
+          latestVisible = messages[i];
+          break;
+        }
+      }
+      if (latestVisible != null) {
+        final preview = _messagePreviewText(latestVisible);
+        final createdAt = _nonEmptyString(latestVisible.data['createdAt']);
         controller.updateConversationActivity(
           channelId,
           lastMessage: preview != null ? LocalizedText.same(preview) : null,
@@ -2009,6 +2016,37 @@ class LiveBackendService extends ChangeNotifier {
     return null;
   }
 
+  static Map<String, Object?>? _normalizeAgentPeer(Object? raw) {
+    if (raw is! Map) return null;
+    final id = _nonEmptyString(raw['id'] ?? raw['botId'] ?? raw['bot_id']);
+    final name = _nonEmptyString(raw['name']);
+    final kind = _nonEmptyString(raw['kind']);
+    if (id == null && name == null) return null;
+    return <String, Object?>{
+      if (id != null) 'id': id,
+      if (name != null) 'name': name,
+      if (kind != null) 'kind': kind,
+    };
+  }
+
+  static bool _isRawA2aItem(Map<String, dynamic> item) {
+    final meta = item['metadata'];
+    if (meta is Map) {
+      final from = meta['fromAgent'] ?? meta['from_agent'];
+      final to = meta['toAgent'] ?? meta['to_agent'];
+      if ((from != null && from != false) || (to != null && to != false)) return true;
+    }
+    return (item['conversation_source'] ?? item['conversationSource'])?.toString() == 'a2a';
+  }
+
+  static String _rawA2aChannelId(Map<String, dynamic> item) {
+    final meta = item['metadata'];
+    if (meta is Map) {
+      return _nonEmptyString(meta['a2aChannelId'] ?? meta['a2a_channel_id']) ?? '';
+    }
+    return '';
+  }
+
   /// Parses `GET /api/v0/channels/{id}/history` JSON (handling both Rust
   /// `ChannelMessage` snake_case fields like `sender_kind` / `created_at` /
   /// `sender_bot_id` and camelCase variants) into ordered [ChatMessage] items.
@@ -2019,16 +2057,45 @@ class LiveBackendService extends ChangeNotifier {
         ? (parsed['messages'] as List? ?? const <dynamic>[])
         : (parsed is List ? parsed : const <dynamic>[]);
     final rawItems = list.whereType<Map<String, dynamic>>().toList();
-    rawItems.sort((a, b) {
-      final sa = int.tryParse((a['sequence'] ?? '').toString());
-      final sb = int.tryParse((b['sequence'] ?? '').toString());
-      if (sa != null && sb != null) return sa.compareTo(sb);
-      final ta = (a['createdAt'] ?? a['created_at'] ?? '').toString();
-      final tb = (b['createdAt'] ?? b['created_at'] ?? '').toString();
-      return ta.compareTo(tb);
-    });
+    final hasA2a = rawItems.any(_isRawA2aItem);
+    final indexed = <(int, Map<String, dynamic>)>[
+      for (var i = 0; i < rawItems.length; i++) (i, rawItems[i]),
+    ];
+    if (hasA2a) {
+      // Projected A2A (`agent_dm`) messages carry their own channel sequence
+      // independent of the `bot_dm` sequence, so order chronologically by timestamp
+      // to preserve the interleaved server timeline.
+      indexed.sort((a, b) {
+        final dtA = DateTime.tryParse((a.$2['createdAt'] ?? a.$2['created_at'] ?? '').toString());
+        final dtB = DateTime.tryParse((b.$2['createdAt'] ?? b.$2['created_at'] ?? '').toString());
+        if (dtA != null && dtB != null) {
+          final cmp = dtA.compareTo(dtB);
+          if (cmp != 0) return cmp;
+        }
+        final a2aA = _isRawA2aItem(a.$2) ? 1 : 0;
+        final a2aB = _isRawA2aItem(b.$2) ? 1 : 0;
+        if (a2aA != a2aB) return a2aA.compareTo(a2aB);
+        final chanCmp = _rawA2aChannelId(a.$2).compareTo(_rawA2aChannelId(b.$2));
+        if (chanCmp != 0) return chanCmp;
+        final sa = int.tryParse((a.$2['sequence'] ?? '').toString());
+        final sb = int.tryParse((b.$2['sequence'] ?? '').toString());
+        if (sa != null && sb != null && sa != sb) return sa.compareTo(sb);
+        return a.$1.compareTo(b.$1);
+      });
+    } else {
+      indexed.sort((a, b) {
+        final sa = int.tryParse((a.$2['sequence'] ?? '').toString());
+        final sb = int.tryParse((b.$2['sequence'] ?? '').toString());
+        if (sa != null && sb != null && sa != sb) return sa.compareTo(sb);
+        final ta = (a.$2['createdAt'] ?? a.$2['created_at'] ?? '').toString();
+        final tb = (b.$2['createdAt'] ?? b.$2['created_at'] ?? '').toString();
+        final tc = ta.compareTo(tb);
+        if (tc != 0) return tc;
+        return a.$1.compareTo(b.$1);
+      });
+    }
     final mapped = <ChatMessage>[];
-    for (final item in rawItems) {
+    for (final (_, item) in indexed) {
       final id = (item['id'] ?? '').toString();
       final content = (item['content'] ?? item['text'] ?? '').toString();
       final senderType = (item['senderKind'] ??
@@ -2053,12 +2120,20 @@ class LiveBackendService extends ChangeNotifier {
       final replyTo = _normalizeReplyTo(item['replyTo'] ?? item['reply_to'], metadata);
       final createdAt = item['createdAt'] ?? item['created_at'];
       final senderBotId = item['senderBotId'] ?? item['sender_bot_id'];
+      final senderName = _nonEmptyString(item['senderName'] ?? item['sender_name']);
+      final fromAgent = _normalizeAgentPeer(metadata['fromAgent'] ?? metadata['from_agent']);
+      final toAgent = _normalizeAgentPeer(metadata['toAgent'] ?? metadata['to_agent']);
+      final a2aChannelId = _nonEmptyString(metadata['a2aChannelId'] ?? metadata['a2a_channel_id']);
       final data = <String, Object?>{
         if (presentation is Map) 'presentation': Map<String, dynamic>.from(presentation),
         if (attachments.isNotEmpty) 'attachments': attachments,
         if (replyTo != null) 'replyTo': replyTo,
         if (createdAt != null) 'createdAt': createdAt.toString(),
         if (senderBotId != null) 'senderBotId': senderBotId.toString(),
+        if (senderName != null) 'senderName': senderName,
+        if (fromAgent != null) 'fromAgent': fromAgent,
+        if (toAgent != null) 'toAgent': toAgent,
+        if (a2aChannelId != null) 'a2aChannelId': a2aChannelId,
       };
       if (id.isEmpty && content.isEmpty && data.isEmpty) continue;
       mapped.add(
@@ -3150,6 +3225,7 @@ class LiveBackendService extends ChangeNotifier {
       final id = (c['id'] ?? '').toString();
       if (id.isEmpty) continue;
       final kind = (c['kind'] ?? 'bot_dm').toString();
+      if (kind == 'agent_dm' || kind == 'bot_side_chat') continue;
       final name = (c['name'] ?? '').toString();
       final channelAvatarUrl = c['hasAvatar'] == true ? c['avatarUrl']?.toString() : null;
       final memberBotIds = <String>[];
