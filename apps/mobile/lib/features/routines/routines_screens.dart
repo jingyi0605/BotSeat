@@ -237,11 +237,101 @@ class RoutineEditorScreen extends StatefulWidget {
 }
 
 class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
+  static const List<String> _eventSources = <String>[
+    'webhook',
+    'email',
+    'plugin',
+    'github',
+    'slack',
+    'linear',
+    'sentry',
+    'pagerduty',
+    'microsoftTeams',
+  ];
+
+  static const List<String> _slackMatchKinds = <String>['mention', 'message', 'keyword', 'reaction'];
+  static const List<String> _linearCases = <String>['issueCreated', 'statusChanged', 'endOfCycle'];
+  static const List<String> _sentryCases = <String>[
+    'issueAny',
+    'issueCreated',
+    'issueResolved',
+    'issueAssigned',
+    'issueArchived',
+    'issueUnresolved',
+  ];
+  static const List<String> _pagerdutyCases = <String>[
+    'incidentAny',
+    'incidentTriggered',
+    'incidentAcknowledged',
+    'incidentResolved',
+    'incidentEscalated',
+  ];
+
   final TextEditingController _title = TextEditingController();
   final TextEditingController _expr = TextEditingController(text: '0 9 * * 1-5');
   final TextEditingController _prompt = TextEditingController();
+
+  // Event trigger fields
+  String _eventSource = 'webhook';
+  bool _attachWebhookToSchedule = false;
+  Map<String, dynamic>? _existingTriggerConfig;
+
+  // Email
+  final TextEditingController _emailInbox = TextEditingController();
+  final TextEditingController _emailFrom = TextEditingController();
+  bool _emailRequireAuth = true;
+
+  // Plugin
+  final TextEditingController _pluginKey = TextEditingController();
+  final TextEditingController _pluginAccountKey = TextEditingController();
+  final TextEditingController _pluginEvents = TextEditingController();
+  final TextEditingController _pluginResources = TextEditingController();
+  final TextEditingController _pluginActors = TextEditingController();
+  bool _pluginAllMessages = false;
+
+  // GitHub
+  final TextEditingController _githubRepo = TextEditingController();
+  final TextEditingController _githubEvents = TextEditingController(text: 'pr-opened, review-requested');
+  final TextEditingController _githubPr = TextEditingController();
+  final TextEditingController _githubBranch = TextEditingController();
+  final TextEditingController _githubAllowlist = TextEditingController();
+
+  // Slack
+  final TextEditingController _slackChannel = TextEditingController(text: '*');
+  String _slackMatchKind = 'mention';
+  final TextEditingController _slackKeyword = TextEditingController();
+  final TextEditingController _slackEmoji = TextEditingController();
+  bool _slackBySelf = false;
+
+  // Linear / Sentry / PagerDuty
+  String _linearCase = 'issueCreated';
+  final TextEditingController _linearTeamIds = TextEditingController();
+  final TextEditingController _linearProjectIds = TextEditingController();
+  final TextEditingController _linearStatusIds = TextEditingController();
+  final TextEditingController _linearCycleIds = TextEditingController();
+
+  String _sentryCase = 'issueCreated';
+  final TextEditingController _sentryProjectIds = TextEditingController();
+
+  String _pagerdutyCase = 'incidentTriggered';
+  final TextEditingController _pagerdutyServiceIds = TextEditingController();
+
+  // Microsoft Teams
+  final TextEditingController _teamsTenantId = TextEditingController();
+  final TextEditingController _teamsTeamIds = TextEditingController();
+  final TextEditingController _teamsChannelIds = TextEditingController();
+  final TextEditingController _teamsContains = TextEditingController();
+  bool _teamsIsRegex = false;
+  bool _teamsBlockUnauth = false;
+
   String _trigger = 'cron';
   String? _selectedBotId;
+  String? _activeRoutineId;
+  RoutineWebhookDetail? _webhookDetail;
+  bool _loadingWebhook = false;
+  bool _revealSecret = false;
+  bool _rotating = false;
+  String? _copiedNotice;
   bool _initialized = false;
   bool _saving = false;
   String? _error;
@@ -253,6 +343,7 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
     _initialized = true;
     final controller = AppScope.read(context);
     final live = LiveBackendService.maybeOf(controller);
+    _activeRoutineId = widget.routineId;
     _selectedBotId = widget.botId ?? controller.bots.firstOrNull?.id;
     final existing =
         widget.routineId == null ? null : controller.routines.where((r) => r.id == widget.routineId).firstOrNull;
@@ -264,6 +355,81 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
     }
   }
 
+  static List<String> _splitCsv(String raw) =>
+      raw.split(RegExp(r'[\r\n,]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList(growable: false);
+
+  static String _joinList(Object? value) {
+    if (value is! List) return '';
+    return value.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).join(', ');
+  }
+
+  void _applyEventTrigger(Map<String, dynamic>? cfg) {
+    _existingTriggerConfig = cfg;
+    final listeners = LiveBackendService.extractEventListeners(cfg);
+    final hasWebhook = LiveBackendService.routineTriggerHasWebhook(cfg);
+    _attachWebhookToSchedule = _trigger != 'event' && hasWebhook;
+    if (listeners.isEmpty) {
+      _eventSource = 'webhook';
+      return;
+    }
+    final primary = listeners.first;
+    final t = (primary['type'] ?? 'webhook').toString();
+    _eventSource = _eventSources.contains(t) ? t : (t == 'origin' ? 'github' : 'webhook');
+    switch (_eventSource) {
+      case 'email':
+        _emailInbox.text = (primary['inbox'] ?? '').toString();
+        _emailFrom.text = _joinList(primary['from']);
+        _emailRequireAuth = primary['requireAuthPass'] != false;
+      case 'plugin':
+        _pluginKey.text = (primary['plugin'] ?? '').toString();
+        _pluginAccountKey.text = (primary['accountKey'] ?? '').toString();
+        _pluginEvents.text = _joinList(primary['events']);
+        _pluginResources.text = _joinList(primary['resourceIds']);
+        _pluginActors.text = _joinList(primary['actors']);
+        _pluginAllMessages = primary['allMessages'] == true;
+      case 'github':
+        _githubRepo.text = (primary['repo'] ?? '').toString();
+        final evs = _joinList(primary['events']);
+        _githubEvents.text = evs.isNotEmpty ? evs : 'pr-opened, review-requested';
+        _githubPr.text = primary['pr'] != null ? '${primary['pr']}' : '';
+        _githubBranch.text = (primary['ciBranch'] ?? '').toString();
+        _githubAllowlist.text = _joinList(primary['userAllowlist']);
+      case 'slack':
+        _slackChannel.text = (primary['channel'] ?? '*').toString();
+        final match = primary['match'] is Map ? primary['match'] as Map : const <dynamic, dynamic>{};
+        final kind = (match['kind'] ?? 'mention').toString();
+        _slackMatchKind = _slackMatchKinds.contains(kind) ? kind : 'mention';
+        _slackKeyword.text = (match['keyword'] ?? '').toString();
+        _slackEmoji.text = _joinList(match['emoji']);
+        _slackBySelf = match['bySelf'] == true;
+      case 'linear':
+        final ev = primary['event'] is Map ? primary['event'] as Map : const <dynamic, dynamic>{};
+        final c = (ev['case'] ?? 'issueCreated').toString();
+        _linearCase = _linearCases.contains(c) ? c : 'issueCreated';
+        _linearTeamIds.text = _joinList(primary['teamIds']);
+        _linearProjectIds.text = _joinList(primary['projectIds']);
+        _linearStatusIds.text = _joinList(ev['statusIds']);
+        _linearCycleIds.text = _joinList(ev['cycleIds']);
+      case 'sentry':
+        final ev = primary['event'] is Map ? primary['event'] as Map : const <dynamic, dynamic>{};
+        final c = (ev['case'] ?? 'issueCreated').toString();
+        _sentryCase = _sentryCases.contains(c) ? c : 'issueCreated';
+        _sentryProjectIds.text = _joinList(primary['projectIds']);
+      case 'pagerduty':
+        final ev = primary['event'] is Map ? primary['event'] as Map : const <dynamic, dynamic>{};
+        final c = (ev['case'] ?? 'incidentTriggered').toString();
+        _pagerdutyCase = _pagerdutyCases.contains(c) ? c : 'incidentTriggered';
+        _pagerdutyServiceIds.text = _joinList(primary['serviceIds']);
+      case 'microsoftTeams':
+        _teamsTenantId.text = (primary['tenantId'] ?? '').toString();
+        _teamsTeamIds.text = _joinList(primary['teamIds']);
+        _teamsChannelIds.text = _joinList(primary['channelIds']);
+        _teamsContains.text = (primary['messageContains'] ?? '').toString();
+        _teamsIsRegex = primary['messageContainsIsRegex'] == true;
+        _teamsBlockUnauth = primary['blockUnauthenticatedTeamsUsers'] == true;
+    }
+  }
+
   void _applyRoutine(RoutineItem item) {
     _title.text = item.title.en;
     _trigger = item.scheduleKind;
@@ -271,7 +437,7 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
       _expr.text = item.cronExpression!;
     } else if (item.scheduleKind == 'interval' && item.intervalSeconds != null) {
       _expr.text = '${item.intervalSeconds}';
-    } else if (item.schedule.en.isNotEmpty) {
+    } else if (item.scheduleKind != 'event' && item.schedule.en.isNotEmpty) {
       _expr.text = item.schedule.en;
     }
     if (item.prompt.isNotEmpty) {
@@ -280,6 +446,17 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
     if (item.botId.isNotEmpty) {
       _selectedBotId = item.botId;
     }
+    _applyEventTrigger(item.triggerConfig);
+  }
+
+  Future<void> _loadWebhook(LiveBackendService live, String routineId) async {
+    setState(() => _loadingWebhook = true);
+    try {
+      final wh = await live.fetchRoutineWebhook(routineId);
+      if (mounted) setState(() => _webhookDetail = wh);
+    } finally {
+      if (mounted) setState(() => _loadingWebhook = false);
+    }
   }
 
   Future<void> _loadDetail(LiveBackendService live, String routineId) async {
@@ -287,7 +464,203 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
       final detail = await live.fetchRoutineDetail(routineId);
       if (!mounted || detail == null) return;
       setState(() => _applyRoutine(detail));
+      if (detail.scheduleKind == 'event' || LiveBackendService.routineTriggerHasWebhook(detail.triggerConfig)) {
+        await _loadWebhook(live, routineId);
+      }
     } catch (_) {}
+  }
+
+  Map<String, dynamic> _buildEventTriggerPayload() {
+    switch (_eventSource) {
+      case 'webhook':
+        return <String, dynamic>{'type': 'webhook'};
+      case 'email':
+        final from = _splitCsv(_emailFrom.text);
+        return <String, dynamic>{
+          'type': 'email',
+          'inbox': _emailInbox.text.trim().toLowerCase(),
+          if (from.isNotEmpty) 'from': from,
+          'requireAuthPass': _emailRequireAuth,
+        };
+      case 'plugin':
+        final events = _splitCsv(_pluginEvents.text);
+        final resources = _splitCsv(_pluginResources.text);
+        final actors = _splitCsv(_pluginActors.text);
+        final ak = _pluginAccountKey.text.trim();
+        return <String, dynamic>{
+          'type': 'plugin',
+          'plugin': _pluginKey.text.trim(),
+          if (ak.isNotEmpty) 'accountKey': ak,
+          if (events.isNotEmpty) 'events': events,
+          if (_pluginAllMessages)
+            'allMessages': true
+          else ...<String, dynamic>{
+            if (resources.isNotEmpty) 'resourceIds': resources,
+            if (actors.isNotEmpty) 'actors': actors,
+          },
+        };
+      case 'github':
+        final events = _splitCsv(_githubEvents.text);
+        final pr = int.tryParse(_githubPr.text.trim());
+        final branch = _githubBranch.text.trim();
+        final allowlist = _splitCsv(_githubAllowlist.text);
+        return <String, dynamic>{
+          'type': 'github',
+          'repo': _githubRepo.text.trim(),
+          'events': events.isNotEmpty ? events : <String>['pr-opened'],
+          if (pr != null && pr > 0) 'pr': pr,
+          if (branch.isNotEmpty) 'ciBranch': branch,
+          if (allowlist.isNotEmpty) 'userAllowlist': allowlist,
+        };
+      case 'slack':
+        final match = <String, dynamic>{'kind': _slackMatchKind};
+        if (_slackMatchKind == 'keyword') {
+          match['keyword'] = _slackKeyword.text.trim();
+        } else if (_slackMatchKind == 'reaction') {
+          final emoji = _splitCsv(_slackEmoji.text);
+          if (emoji.isNotEmpty) match['emoji'] = emoji;
+          if (_slackBySelf) match['bySelf'] = true;
+        }
+        return <String, dynamic>{
+          'type': 'slack',
+          'channel': _slackChannel.text.trim().isEmpty ? '*' : _slackChannel.text.trim(),
+          'match': match,
+        };
+      case 'linear':
+        final ev = <String, dynamic>{'case': _linearCase};
+        if (_linearCase == 'statusChanged') {
+          ev['statusIds'] = _splitCsv(_linearStatusIds.text);
+        } else if (_linearCase == 'endOfCycle') {
+          ev['cycleIds'] = _splitCsv(_linearCycleIds.text);
+        }
+        return <String, dynamic>{
+          'type': 'linear',
+          'event': ev,
+          'teamIds': _splitCsv(_linearTeamIds.text),
+          'projectIds': _splitCsv(_linearProjectIds.text),
+        };
+      case 'sentry':
+        return <String, dynamic>{
+          'type': 'sentry',
+          'event': <String, dynamic>{'case': _sentryCase},
+          'projectIds': _splitCsv(_sentryProjectIds.text),
+        };
+      case 'pagerduty':
+        return <String, dynamic>{
+          'type': 'pagerduty',
+          'event': <String, dynamic>{'case': _pagerdutyCase},
+          'serviceIds': _splitCsv(_pagerdutyServiceIds.text),
+        };
+      case 'microsoftTeams':
+        return <String, dynamic>{
+          'type': 'microsoftTeams',
+          'tenantId': _teamsTenantId.text.trim(),
+          'teamIds': _splitCsv(_teamsTeamIds.text),
+          'channelIds': _splitCsv(_teamsChannelIds.text),
+          'messageContains': _teamsContains.text,
+          'messageContainsIsRegex': _teamsIsRegex,
+          'blockUnauthenticatedTeamsUsers': _teamsBlockUnauth,
+        };
+      default:
+        return <String, dynamic>{'type': 'webhook'};
+    }
+  }
+
+  Map<String, dynamic> _buildTriggerConfigPayload() {
+    if (_trigger == 'event') {
+      return _buildEventTriggerPayload();
+    }
+    final nonWebhook = LiveBackendService.extractEventListeners(_existingTriggerConfig)
+        .where((l) => (l['type'] ?? '').toString() != 'webhook')
+        .toList();
+    if (!_attachWebhookToSchedule && nonWebhook.isEmpty) {
+      return <String, dynamic>{};
+    }
+    final listeners = <Map<String, dynamic>>[
+      if (_trigger == 'cron')
+        for (final c in _expr.text.split(RegExp(r'[\r\n]+')).map((e) => e.trim()).where((e) => e.isNotEmpty))
+          <String, dynamic>{'type': 'cron', 'schedule': c},
+      ...nonWebhook,
+      if (_attachWebhookToSchedule) <String, dynamic>{'type': 'webhook'},
+    ];
+    return listeners.length == 1 ? listeners.first : <String, dynamic>{'type': 'group', 'listeners': listeners};
+  }
+
+  bool get _wantsWebhook =>
+      (_trigger == 'event' && _eventSource == 'webhook') || (_trigger != 'event' && _attachWebhookToSchedule);
+
+  String _maskSecret(String raw) {
+    if (raw.length <= 10) return '••••••••';
+    return '${raw.substring(0, 6)}••••••••${raw.substring(raw.length - 4)}';
+  }
+
+  Future<void> _copyText(String value, String notice) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    playHaptic(HapticEffect.success);
+    if (!mounted) return;
+    setState(() => _copiedNotice = notice);
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (mounted && _copiedNotice == notice) {
+        setState(() => _copiedNotice = null);
+      }
+    });
+  }
+
+  Future<void> _rotateWebhook(LiveBackendService live) async {
+    final rid = _activeRoutineId;
+    if (rid == null || _rotating) return;
+    final s = S.of(context);
+    final ok = await showShellConfirmSheet(
+      context,
+      title: s.tr('轮换 Webhook 密钥？', 'Rotate Webhook Secret?'),
+      message: s.tr(
+        '旧密钥将立即失效，已配置的外部服务或本地脚本需要更新为新密钥。',
+        'The current Bearer key will stop working immediately. Update external services or scripts with the new key.',
+      ),
+      confirmLabel: s.tr('确认轮换', 'Rotate'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    setState(() {
+      _rotating = true;
+      _error = null;
+    });
+    try {
+      final rotated = await live.rotateRoutineWebhook(rid);
+      if (mounted) {
+        setState(() {
+          _webhookDetail = rotated;
+          _revealSecret = true;
+          _copiedNotice = s.tr('已生成新的 Webhook 密钥', 'Generated new webhook secret');
+        });
+      }
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _rotating = false);
+    }
+  }
+
+  Future<void> _deleteRoutine(AppController controller, LiveBackendService? live) async {
+    final rid = _activeRoutineId;
+    if (rid == null) return;
+    final s = S.of(context);
+    final ok = await showShellConfirmSheet(
+      context,
+      title: s.tr('删除此例行任务？', 'Delete this routine?'),
+      message: s.tr('删除后将不再自动运行，且无法撤销。', 'This routine will stop running and cannot be undone.'),
+      confirmLabel: s.tr('删除', 'Delete'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    try {
+      if (controller.isLive && live != null) {
+        await live.deleteRoutine(rid);
+      }
+      if (mounted) await Navigator.of(context).maybePop();
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+    }
   }
 
   Future<void> _save(AppController controller, LiveBackendService? live) async {
@@ -296,18 +669,22 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
     final expr = _expr.text.trim();
     final prompt = _prompt.text.trim();
     final botId = _selectedBotId ?? widget.botId ?? controller.bots.firstOrNull?.id ?? '';
+    final triggerConfig = _buildTriggerConfigPayload();
 
     if (!controller.isLive || live == null) {
       if (name.isNotEmpty && botId.isNotEmpty) {
         final existing =
-            widget.routineId == null ? null : controller.routines.where((r) => r.id == widget.routineId).firstOrNull;
+            _activeRoutineId == null ? null : controller.routines.where((r) => r.id == _activeRoutineId).firstOrNull;
         final intervalSecs = _trigger == 'interval' ? int.tryParse(expr) : null;
-        final scheduleLabel = _trigger == 'interval' && intervalSecs != null && intervalSecs > 0
-            ? LiveBackendService.formatRoutineInterval(intervalSecs)
-            : LocalizedText.same(expr.isNotEmpty ? expr : '—');
+        final eventSummary = LiveBackendService.describeRoutineEventTriggers(triggerConfig);
+        final scheduleLabel = _trigger == 'event'
+            ? (eventSummary ?? const LocalizedText('事件触发', 'Event trigger'))
+            : (_trigger == 'interval' && intervalSecs != null && intervalSecs > 0
+                ? LiveBackendService.formatRoutineInterval(intervalSecs)
+                : LocalizedText.same(expr.isNotEmpty ? expr : '—'));
         controller.upsertRoutine(
           RoutineItem(
-            id: widget.routineId ?? 'rt-local-${DateTime.now().microsecondsSinceEpoch}',
+            id: _activeRoutineId ?? 'rt-local-${DateTime.now().microsecondsSinceEpoch}',
             botId: botId,
             botName: controller.botById(botId)?.name,
             title: LocalizedText.same(name),
@@ -315,6 +692,7 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
             scheduleKind: _trigger,
             cronExpression: _trigger == 'cron' ? expr : null,
             intervalSeconds: intervalSecs,
+            triggerConfig: triggerConfig.isEmpty ? null : triggerConfig,
             prompt: prompt,
             enabled: existing?.enabled ?? true,
           ),
@@ -337,8 +715,8 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
       return;
     }
     final intervalSecs = _trigger == 'interval' ? int.tryParse(expr) : null;
-    if (_trigger == 'interval' && (intervalSecs == null || intervalSecs <= 0)) {
-      setState(() => _error = s.tr('请输入有效的间隔秒数', 'Please enter a valid interval in seconds'));
+    if (_trigger == 'interval' && (intervalSecs == null || intervalSecs < 300)) {
+      setState(() => _error = s.tr('请输入至少 300 秒的有效间隔', 'Please enter a valid interval (at least 300 seconds)'));
       return;
     }
 
@@ -347,15 +725,30 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
       _error = null;
     });
     try {
-      await live.saveRoutine(
-        routineId: widget.routineId,
+      final isNew = _activeRoutineId == null;
+      final saved = await live.saveRoutine(
+        routineId: _activeRoutineId,
         botId: botId,
         name: name,
         prompt: prompt,
         scheduleKind: _trigger,
         cronExpression: _trigger == 'cron' ? expr : null,
         intervalSeconds: intervalSecs,
+        triggerConfig: triggerConfig,
       );
+      if (saved != null) {
+        _activeRoutineId = saved.id;
+        _existingTriggerConfig = saved.triggerConfig;
+      }
+      if (isNew && _wantsWebhook && _activeRoutineId != null && mounted) {
+        await _loadWebhook(live, _activeRoutineId!);
+        if (mounted) {
+          setState(() {
+            _copiedNotice = s.tr('已保存并生成 Webhook 凭据，可在下方复制', 'Saved and generated Webhook credentials below');
+          });
+        }
+        return;
+      }
       if (mounted) await Navigator.of(context).maybePop();
     } catch (err) {
       if (mounted) setState(() => _error = err.toString());
@@ -364,11 +757,49 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
     }
   }
 
+  String _eventSourceLabel(String source, S s) => switch (source) {
+        'webhook' => 'Webhook',
+        'email' => s.tr('邮件触发', 'Email'),
+        'plugin' => s.tr('插件事件', 'Plugin'),
+        'github' => 'GitHub',
+        'slack' => 'Slack',
+        'linear' => 'Linear',
+        'sentry' => 'Sentry',
+        'pagerduty' => 'PagerDuty',
+        'microsoftTeams' => 'Teams',
+        _ => source,
+      };
+
   @override
   void dispose() {
     _title.dispose();
     _expr.dispose();
     _prompt.dispose();
+    _emailInbox.dispose();
+    _emailFrom.dispose();
+    _pluginKey.dispose();
+    _pluginAccountKey.dispose();
+    _pluginEvents.dispose();
+    _pluginResources.dispose();
+    _pluginActors.dispose();
+    _githubRepo.dispose();
+    _githubEvents.dispose();
+    _githubPr.dispose();
+    _githubBranch.dispose();
+    _githubAllowlist.dispose();
+    _slackChannel.dispose();
+    _slackKeyword.dispose();
+    _slackEmoji.dispose();
+    _linearTeamIds.dispose();
+    _linearProjectIds.dispose();
+    _linearStatusIds.dispose();
+    _linearCycleIds.dispose();
+    _sentryProjectIds.dispose();
+    _pagerdutyServiceIds.dispose();
+    _teamsTenantId.dispose();
+    _teamsTeamIds.dispose();
+    _teamsChannelIds.dispose();
+    _teamsContains.dispose();
     super.dispose();
   }
 
@@ -381,9 +812,11 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
     final bots = controller.bots;
     final activeBotId = _selectedBotId ?? widget.botId ?? bots.firstOrNull?.id;
     final activeBot = activeBotId == null ? null : controller.botById(activeBotId);
+    final bearerToken = _webhookDetail?.bearerToken ?? '';
+    final authHeader = _webhookDetail?.authorizationHeader ?? (bearerToken.isNotEmpty ? 'Bearer $bearerToken' : '');
 
     return ShellPage(
-      title: widget.routineId == null ? s.tr('新建例行任务', 'New Routine') : s.tr('编辑例行任务', 'Edit Routine'),
+      title: _activeRoutineId == null ? s.tr('新建例行任务', 'New Routine') : s.tr('编辑例行任务', 'Edit Routine'),
       trailing: <Widget>[
         GlassTextCapsuleButton(
           key: const ValueKey<String>('routine-editor-save'),
@@ -393,7 +826,8 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
       ],
       children: <Widget>[
         if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
-        if (widget.routineId == null && bots.isNotEmpty)
+        if (_copiedNotice != null) ShellNotice(tone: NoticeTone.info, message: _copiedNotice!),
+        if (_activeRoutineId == null && bots.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: Column(
@@ -427,6 +861,17 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
               ),
             ],
           ),
+        ShellTextField(
+          label: s.tr('例行任务名称', 'ROUTINE NAME'),
+          controller: _title,
+          placeholder: s.tr('例如：邮件实时提醒', 'e.g. Realtime email alert'),
+        ),
+        ShellTextField(
+          label: s.tr('执行指令', 'PROMPT'),
+          controller: _prompt,
+          placeholder: s.tr('描述每次触发时机器人需要执行的内容', 'Describe what the bot should do when triggered'),
+          maxLines: 4,
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
           child: GlassSegmentedControl<String>(
@@ -439,25 +884,426 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
             onChanged: (v) => setState(() => _trigger = v),
           ),
         ),
-        ShellTextField(
-          label: s.tr('任务配置', 'ROUTINE CONFIGURATION'),
-          controller: _title,
-          placeholder: s.tr('例行任务名称', 'Routine name'),
-        ),
-        ShellTextField(
-          label: _trigger == 'cron'
-              ? s.tr('Cron 表达式', 'CRON EXPRESSION')
-              : (_trigger == 'interval' ? s.tr('间隔（秒）', 'INTERVAL (SECONDS)') : s.tr('事件', 'EVENT')),
-          controller: _expr,
-          placeholder: _trigger == 'interval' ? '3600' : '0 9 * * 1-5',
-          mono: true,
-        ),
-        ShellTextField(
-          label: s.tr('执行指令', 'PROMPT'),
-          controller: _prompt,
-          placeholder: s.tr('描述每次触发时机器人需要执行的内容', 'Describe what the bot should do when triggered'),
-          maxLines: 4,
-        ),
+        if (_trigger == 'cron' || _trigger == 'interval') ...<Widget>[
+          ShellTextField(
+            label: _trigger == 'cron' ? s.tr('Cron 表达式', 'CRON EXPRESSION') : s.tr('间隔（秒，至少 300）', 'INTERVAL (SECONDS, >= 300)'),
+            controller: _expr,
+            placeholder: _trigger == 'interval' ? '3600' : '0 9 * * 1-5',
+            mono: true,
+          ),
+          GroupedSection(
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.globe,
+                title: s.tr('同时允许 Webhook 触发', 'Also trigger via Webhook'),
+                subtitle: s.tr('既按计划执行，也可由专属 Webhook 立即触发', 'Run on schedule and on Webhook POST'),
+                trailing: CapsuleToggle(
+                  value: _attachWebhookToSchedule,
+                  onChanged: (v) => setState(() => _attachWebhookToSchedule = v),
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (_trigger == 'event') ...<Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(s.tr('事件来源', 'EVENT SOURCE'), style: theme.typography.sectionHeader),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    for (final source in _eventSources)
+                      ChipPill(
+                        key: ValueKey<String>('routine-event-source-$source'),
+                        label: _eventSourceLabel(source, s),
+                        selected: _eventSource == source,
+                        onTap: () => setState(() => _eventSource = source),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (_eventSource == 'email') ...<Widget>[
+            ShellTextField(
+              label: s.tr('监听收件箱地址', 'INBOX EMAIL ADDRESS'),
+              controller: _emailInbox,
+              placeholder: 'alerts@example.com',
+            ),
+            ShellTextField(
+              label: s.tr('仅匹配指定发件人（可选，支持 @域名）', 'FROM FILTER (OPTIONAL, @DOMAIN SUPPORTED)'),
+              controller: _emailFrom,
+              placeholder: 'boss@corp.com, @alerts.vendor.io',
+            ),
+            GroupedSection(
+              children: <Widget>[
+                GroupedRow(
+                  title: s.tr('要求通过 DMARC / DKIM 校验', 'Require DMARC / DKIM pass'),
+                  subtitle: s.tr('关闭后也接收未通过域鉴权的转发邮件', 'Turn off to accept unauthenticated forwards'),
+                  trailing: CapsuleToggle(
+                    value: _emailRequireAuth,
+                    onChanged: (v) => setState(() => _emailRequireAuth = v),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          if (_eventSource == 'plugin') ...<Widget>[
+            ShellTextField(
+              label: s.tr('插件标识（plugin）', 'PLUGIN KEY'),
+              controller: _pluginKey,
+              placeholder: 'whatsapp / signal / slack-stealth / dsh-web',
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('账号绑定键（accountKey，个人账号插件必填）', 'ACCOUNT KEY'),
+              controller: _pluginAccountKey,
+              placeholder: '24-char hex accountKey',
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('事件类型（逗号分隔）', 'EVENTS (COMMA SEPARATED)'),
+              controller: _pluginEvents,
+              placeholder: 'message.received',
+              mono: true,
+            ),
+            GroupedSection(
+              children: <Widget>[
+                GroupedRow(
+                  title: s.tr('监听该账号全部入站消息', 'Watch all incoming messages'),
+                  trailing: CapsuleToggle(
+                    value: _pluginAllMessages,
+                    onChanged: (v) => setState(() => _pluginAllMessages = v),
+                  ),
+                ),
+              ],
+            ),
+            if (!_pluginAllMessages) ...<Widget>[
+              ShellTextField(
+                label: s.tr('资源 ID（resourceIds，逗号分隔）', 'RESOURCE IDS'),
+                controller: _pluginResources,
+                placeholder: 'session-1, C01234567',
+                mono: true,
+              ),
+              ShellTextField(
+                label: s.tr('发送者 / 触发者（actors，逗号分隔）', 'ACTORS'),
+                controller: _pluginActors,
+                placeholder: 'U01234567',
+                mono: true,
+              ),
+            ],
+          ],
+          if (_eventSource == 'github') ...<Widget>[
+            ShellTextField(
+              label: s.tr('GitHub 仓库（owner/repo）', 'GITHUB REPOSITORY'),
+              controller: _githubRepo,
+              placeholder: 'owner/repository',
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('监听事件（逗号分隔）', 'EVENTS (COMMA SEPARATED)'),
+              controller: _githubEvents,
+              placeholder: 'pr-opened, review-requested, ci-failed',
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('限定 PR 编号（可选）', 'PR NUMBER (OPTIONAL)'),
+              controller: _githubPr,
+              placeholder: '42',
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('CI 分支（ciBranch，监听 CI 时必填）', 'CI BRANCH'),
+              controller: _githubBranch,
+              placeholder: 'main',
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('允许的用户白名单（可选）', 'USER ALLOWLIST (OPTIONAL)'),
+              controller: _githubAllowlist,
+              placeholder: 'alice, bob',
+            ),
+          ],
+          if (_eventSource == 'slack') ...<Widget>[
+            ShellTextField(
+              label: s.tr('Slack 频道（*、#channel 或 @dm）', 'SLACK CHANNEL'),
+              controller: _slackChannel,
+              placeholder: '*',
+              mono: true,
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final k in _slackMatchKinds)
+                    ChipPill(
+                      label: k,
+                      selected: _slackMatchKind == k,
+                      onTap: () => setState(() => _slackMatchKind = k),
+                    ),
+                ],
+              ),
+            ),
+            if (_slackMatchKind == 'keyword')
+              ShellTextField(
+                label: s.tr('匹配关键词', 'KEYWORD'),
+                controller: _slackKeyword,
+                placeholder: 'incident',
+              ),
+            if (_slackMatchKind == 'reaction') ...<Widget>[
+              ShellTextField(
+                label: s.tr('表情名称（可选，逗号分隔）', 'EMOJI (OPTIONAL)'),
+                controller: _slackEmoji,
+                placeholder: 'eyes, rocket',
+              ),
+              GroupedSection(
+                children: <Widget>[
+                  GroupedRow(
+                    title: s.tr('仅限本人触发（bySelf）', 'Only by self'),
+                    trailing: CapsuleToggle(
+                      value: _slackBySelf,
+                      onChanged: (v) => setState(() => _slackBySelf = v),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+          if (_eventSource == 'linear') ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final c in _linearCases)
+                    ChipPill(
+                      label: c,
+                      selected: _linearCase == c,
+                      onTap: () => setState(() => _linearCase = c),
+                    ),
+                ],
+              ),
+            ),
+            ShellTextField(
+              label: 'Team IDs',
+              controller: _linearTeamIds,
+              placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+              mono: true,
+            ),
+            ShellTextField(
+              label: 'Project IDs',
+              controller: _linearProjectIds,
+              placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+              mono: true,
+            ),
+            if (_linearCase == 'statusChanged')
+              ShellTextField(
+                label: 'Status IDs',
+                controller: _linearStatusIds,
+                placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+                mono: true,
+              ),
+            if (_linearCase == 'endOfCycle')
+              ShellTextField(
+                label: 'Cycle IDs',
+                controller: _linearCycleIds,
+                placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+                mono: true,
+              ),
+          ],
+          if (_eventSource == 'sentry') ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final c in _sentryCases)
+                    ChipPill(
+                      label: c,
+                      selected: _sentryCase == c,
+                      onTap: () => setState(() => _sentryCase = c),
+                    ),
+                ],
+              ),
+            ),
+            ShellTextField(
+              label: 'Sentry Project IDs',
+              controller: _sentryProjectIds,
+              placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+              mono: true,
+            ),
+          ],
+          if (_eventSource == 'pagerduty') ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final c in _pagerdutyCases)
+                    ChipPill(
+                      label: c,
+                      selected: _pagerdutyCase == c,
+                      onTap: () => setState(() => _pagerdutyCase = c),
+                    ),
+                ],
+              ),
+            ),
+            ShellTextField(
+              label: 'PagerDuty Service IDs',
+              controller: _pagerdutyServiceIds,
+              placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+              mono: true,
+            ),
+          ],
+          if (_eventSource == 'microsoftTeams') ...<Widget>[
+            ShellTextField(
+              label: 'Tenant ID',
+              controller: _teamsTenantId,
+              placeholder: 'tenant-id',
+              mono: true,
+            ),
+            ShellTextField(
+              label: 'Team IDs',
+              controller: _teamsTeamIds,
+              placeholder: s.tr('必填，逗号分隔', 'Required, comma separated'),
+              mono: true,
+            ),
+            ShellTextField(
+              label: 'Channel IDs',
+              controller: _teamsChannelIds,
+              placeholder: s.tr('可选，逗号分隔', 'Optional, comma separated'),
+              mono: true,
+            ),
+            ShellTextField(
+              label: s.tr('消息包含内容（可选）', 'MESSAGE CONTAINS (OPTIONAL)'),
+              controller: _teamsContains,
+              placeholder: s.tr('留空匹配全部消息', 'Leave empty to match all messages'),
+            ),
+            GroupedSection(
+              children: <Widget>[
+                GroupedRow(
+                  title: s.tr('按正则表达式匹配', 'Regex match'),
+                  trailing: CapsuleToggle(
+                    value: _teamsIsRegex,
+                    onChanged: (v) => setState(() => _teamsIsRegex = v),
+                  ),
+                ),
+                GroupedRow(
+                  title: s.tr('拦截未认证 Teams 用户', 'Block unauthenticated users'),
+                  trailing: CapsuleToggle(
+                    value: _teamsBlockUnauth,
+                    onChanged: (v) => setState(() => _teamsBlockUnauth = v),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+        if (_wantsWebhook || _webhookDetail != null)
+          GroupedSection(
+            header: s.tr('WEBHOOK 接入凭据', 'WEBHOOK CREDENTIALS'),
+            children: <Widget>[
+              if (_activeRoutineId == null)
+                GroupedRow(
+                  icon: BotSeatIcons.lock,
+                  title: s.tr('保存后自动生成专属 Webhook 与密钥', 'Save to generate Webhook URL & Bearer key'),
+                  subtitle: s.tr(
+                    '点击右上角保存后即可在此复制回调地址与 Authorization 请求头',
+                    'Tap Save above to create and copy credentials here',
+                  ),
+                )
+              else if (_loadingWebhook)
+                GroupedRow(title: s.tr('正在加载 Webhook 凭据…', 'Loading webhook credentials…'))
+              else if (_webhookDetail != null) ...<Widget>[
+                GroupedRow(
+                  key: const ValueKey<String>('routine-webhook-url-row'),
+                  icon: BotSeatIcons.globe,
+                  title: s.tr('Webhook 回调地址（点击复制）', 'Webhook URL (tap to copy)'),
+                  subtitle: _webhookDetail!.callbackUrl,
+                  onTap: () => unawaited(_copyText(
+                    _webhookDetail!.callbackUrl,
+                    s.tr('已复制 Webhook 地址', 'Copied Webhook URL'),
+                  )),
+                ),
+                if (bearerToken.isNotEmpty)
+                  GroupedRow(
+                    key: const ValueKey<String>('routine-webhook-key-row'),
+                    icon: BotSeatIcons.lock,
+                    title: s.tr('Bearer 密钥（点击复制）', 'Bearer key (tap to copy)'),
+                    subtitle: _revealSecret ? bearerToken : _maskSecret(bearerToken),
+                    trailing: InlineCapsuleButton(
+                      label: _revealSecret ? s.tr('隐藏', 'Hide') : s.tr('显示', 'Show'),
+                      outlined: true,
+                      onPressed: () => setState(() => _revealSecret = !_revealSecret),
+                    ),
+                    onTap: () => unawaited(_copyText(
+                      bearerToken,
+                      s.tr('已复制 Bearer 密钥', 'Copied Bearer key'),
+                    )),
+                  ),
+                if (authHeader.isNotEmpty)
+                  GroupedRow(
+                    key: const ValueKey<String>('routine-webhook-header-row'),
+                    icon: BotSeatIcons.copy,
+                    title: s.tr('Authorization 请求头（点击复制）', 'Authorization header (tap to copy)'),
+                    subtitle: _revealSecret ? authHeader : 'Bearer ${_maskSecret(bearerToken)}',
+                    onTap: () => unawaited(_copyText(
+                      authHeader,
+                      s.tr('已复制 Authorization 请求头', 'Copied Authorization header'),
+                    )),
+                  ),
+                if (controller.isLive && live != null)
+                  GroupedRow(
+                    key: const ValueKey<String>('routine-webhook-rotate-row'),
+                    title: s.tr('轮换 Webhook 密钥', 'Rotate Webhook Secret'),
+                    subtitle: s.tr('状态：${_webhookDetail!.status}', 'Status: ${_webhookDetail!.status}'),
+                    trailing: InlineCapsuleButton(
+                      label: _rotating ? s.tr('轮换中…', 'Rotating…') : s.tr('轮换', 'Rotate'),
+                      outlined: true,
+                      onPressed: _rotating ? null : () => unawaited(_rotateWebhook(live)),
+                    ),
+                  ),
+              ] else
+                GroupedRow(
+                  icon: BotSeatIcons.lock,
+                  title: s.tr('保存后生成 Webhook 凭据', 'Save to provision Webhook credentials'),
+                ),
+            ],
+          ),
+        if (_activeRoutineId != null)
+          GroupedSection(
+            children: <Widget>[
+              if (controller.isLive && live != null)
+                GroupedRow(
+                  title: s.tr('立即试跑', 'Test Run'),
+                  onTap: () async {
+                    try {
+                      await live.testRunRoutine(_activeRoutineId!);
+                      if (mounted) {
+                        setState(() => _copiedNotice = s.tr('已触发测试运行', 'Triggered test run'));
+                      }
+                    } catch (err) {
+                      if (mounted) setState(() => _error = err.toString());
+                    }
+                  },
+                ),
+              GroupedRow(
+                title: s.tr('删除例行任务', 'Delete Routine'),
+                destructive: true,
+                onTap: () => unawaited(_deleteRoutine(controller, live)),
+              ),
+            ],
+          ),
       ],
     );
   }

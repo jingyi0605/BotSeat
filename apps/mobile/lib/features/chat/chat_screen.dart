@@ -2987,6 +2987,33 @@ class _ChatScreenState extends State<ChatScreen> {
           address: _localized(msg, 'address', s),
           eta: eta.isEmpty ? null : eta,
         );
+      case RichCardType.webhookSecretApproval:
+        final approvalId = (msg.data['approvalId'] as String?) ?? '';
+        final controller = AppScope.read(context);
+        final live = LiveBackendService.maybeOf(controller);
+        child = WebhookSecretApprovalCard(
+          key: ValueKey<String>('webhook-secret-${msg.id}'),
+          routineName: (msg.data['routineName'] as String?) ?? '',
+          callbackUrl: (msg.data['callbackUrl'] as String?) ?? '',
+          reason: (msg.data['reason'] as String?) ?? '',
+          initialState: (msg.data['cardState'] as String?) ?? 'pending',
+          onApprove: approvalId.isEmpty
+              ? null
+              : () async {
+                  if (controller.isLive && live != null) {
+                    await live.approveApprovalRequest(approvalId, grantMode: 'once');
+                    await live.loadChannelHistory(_activeChannelId);
+                  }
+                },
+          onDeny: approvalId.isEmpty
+              ? null
+              : () async {
+                  if (controller.isLive && live != null) {
+                    await live.denyApprovalRequest(approvalId);
+                    await live.loadChannelHistory(_activeChannelId);
+                  }
+                },
+        );
       case RichCardType.images:
         final items = MediaSamples.snapshots();
         child = _BotBubble(
