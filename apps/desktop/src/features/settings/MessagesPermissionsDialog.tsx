@@ -129,8 +129,17 @@ export function MessagesPermissionsDialog({
   useEffect(() => {
     if (!open) return;
     refresh();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refresh();
+      }
+    };
     window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [open, refresh]);
 
   const handleRequest = async (key: MessagesGrantKey) => {
