@@ -3150,6 +3150,29 @@ pub(crate) fn build_approval_decision_prompt(input: &ApprovalPromptInput<'_>) ->
         ""
     };
 
+    if kind == ApprovalKind::RoutineWebhookSecret {
+        let routine_id = request_payload
+            .get("routineId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let routine_name = request_payload
+            .get("routineName")
+            .and_then(Value::as_str)
+            .unwrap_or("routine");
+        let reason = request_payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if approved {
+            return format!(
+                "<system_reminder>\nThe owner has APPROVED your webhook secret request (approvalId: \"{approval_id}\", routineId: \"{routine_id}\", routineName: \"{routine_name}\", reason: \"{reason}\").{note_part} Call `RequestRoutineWebhookSecret` now with `routineId: \"{routine_id}\"` and `approvalId: \"{approval_id}\"` to consume this single-use approval and obtain the webhook callback URL and bearer token so you can complete the configuration. Never echo the raw bearer token in ordinary chat replies.\n</system_reminder>"
+            );
+        }
+        return format!(
+            "<system_reminder>\nThe owner has DENIED your webhook secret request (approvalId: \"{approval_id}\", routineId: \"{routine_id}\", routineName: \"{routine_name}\").{note_part} Do not attempt to retrieve this webhook secret or re-request approval unless the user asks; acknowledge briefly and ask how the user prefers to configure it.\n</system_reminder>"
+        );
+    }
+
     if kind == ApprovalKind::BitwardenRead {
         let provider = request_payload
             .get("provider")
@@ -3480,7 +3503,7 @@ pub(crate) async fn enqueue_approval_decision_wake(
     }
 }
 
-async fn emit_card_state_event(
+pub(crate) async fn emit_card_state_event(
     pool: &sqlx::PgPool,
     channel_id: Uuid,
     message_id: Uuid,

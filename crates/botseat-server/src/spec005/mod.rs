@@ -313,12 +313,16 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             get(routines::get_routine_webhook),
         )
         .route(
+            "/api/routines/{id}/webhook/rotate",
+            post(routines::rotate_routine_webhook),
+        )
+        .route(
             "/api/server-settings/automation-webhooks",
             get(routines::list_automation_webhooks).post(routines::create_automation_webhook),
         )
         .route(
             "/api/server-settings/automation-webhooks/{id}",
-            delete(routines::delete_automation_webhook),
+            delete(routines::delete_automation_webhook).patch(routines::patch_automation_webhook),
         )
         .route(
             "/api/server-settings/automation-webhooks/{id}/connect",

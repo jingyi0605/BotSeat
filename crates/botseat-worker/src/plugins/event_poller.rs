@@ -393,7 +393,12 @@ impl PluginEventPoller {
                        ) AS subscription_since
                 FROM routines r
                 LEFT JOIN bots b ON b.id = COALESCE(r.bot_id, r.executor_bot_id)
-                WHERE r.enabled = true AND r.schedule_kind = 'event'
+                WHERE r.enabled = true
+                  AND (
+                      r.schedule_kind = 'event'
+                      OR r.trigger_config->>'type' IN ('email', 'plugin', 'group')
+                      OR jsonb_typeof(r.trigger_config) = 'array'
+                  )
                   AND ($1::text IS NULL OR b.owner_user_id = $1)
                 "#,
             )
@@ -660,16 +665,8 @@ fn matches_email_trigger(
         return false;
     }
     if !parsed.from.is_empty() {
-        let sender = ev
-            .actor
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if !parsed
-            .from
-            .iter()
-            .any(|allowed| allowed.trim().to_ascii_lowercase() == sender)
-        {
+        let sender = ev.actor.as_deref().unwrap_or("");
+        if !botseat_core::routine::email_sender_matches_filter(sender, &parsed.from) {
             return false;
         }
     }
