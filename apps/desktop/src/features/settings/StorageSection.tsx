@@ -38,6 +38,7 @@ type ActiveModal =
   | { kind: "attachments-orphans" }
   | { kind: "attachments-chat" }
   | { kind: "logs" }
+  | { kind: "sandbox-artifacts" }
   | { kind: "client-cache" }
   | { kind: "local-attachment-cache" }
   | { kind: "local-logs" };
@@ -119,6 +120,7 @@ export function StorageSection({
   const [includeMemories, setIncludeMemories] = useState(false);
   const [chatRangeDays, setChatRangeDays] = useState<string>("all");
   const [logRetainDays, setLogRetainDays] = useState<string>("7");
+  const [sandboxRangeDays, setSandboxRangeDays] = useState<string>("all");
   const [showAllBots, setShowAllBots] = useState(false);
 
   const loadAll = useCallback(
@@ -287,6 +289,7 @@ export function StorageSection({
     setIncludeMemories(false);
     setChatRangeDays("all");
     setLogRetainDays("7");
+    setSandboxRangeDays("all");
     setModal(next);
   };
 
@@ -400,6 +403,19 @@ export function StorageSection({
                 }),
           );
         }
+      } else if (modal.kind === "sandbox-artifacts") {
+        if (!api?.cleanupStorageSandbox) {
+          throw new Error("Server sandbox cleanup API unavailable");
+        }
+        const olderThanDays = sandboxRangeDays === "all" ? null : Number(sandboxRangeDays);
+        const res = await api.cleanupStorageSandbox({ olderThanDays });
+        anySucceeded = true;
+        setFeedback(
+          tv("storageSandboxCleanupSuccess", {
+            files: res.deletedFiles,
+            bytes: formatBytes(res.freedBytes),
+          }),
+        );
       } else if (modal.kind === "client-cache") {
         if (!isDesktop || !bridge.cleanupDesktopStorage) {
           throw new Error("Desktop storage cleanup unavailable");
@@ -483,7 +499,29 @@ export function StorageSection({
   const outcomeLibrary = getBreakdown(serverSummary, "database_other", "outcomes_and_library");
   const voiceModels = getBreakdown(serverSummary, "models_and_plugins", "voice_models");
   const pluginState = getBreakdown(serverSummary, "models_and_plugins", "plugin_state");
-  const osSandbox = getBreakdown(serverSummary, "sandbox_workspace", "os_sandbox");
+  const legacyOsSandbox = getBreakdown(serverSummary, "sandbox_workspace", "os_sandbox");
+  const runtimeBreakdown = getBreakdown(serverSummary, "sandbox_workspace", "os_sandbox_runtime");
+  const artifactBreakdown = getBreakdown(
+    serverSummary,
+    "sandbox_workspace",
+    "os_sandbox_artifacts",
+  );
+  const osSandboxRuntime = serverSummary?.sandboxSummary
+    ? {
+        bytes: serverSummary.sandboxSummary.runtimeBytes,
+        itemCount: serverSummary.sandboxSummary.runtimeFileCount,
+      }
+    : runtimeBreakdown.bytes > 0 || runtimeBreakdown.itemCount > 0
+      ? runtimeBreakdown
+      : { bytes: 0, itemCount: 0 };
+  const osSandboxArtifacts = serverSummary?.sandboxSummary
+    ? {
+        bytes: serverSummary.sandboxSummary.artifactBytes,
+        itemCount: serverSummary.sandboxSummary.artifactFileCount,
+      }
+    : artifactBreakdown.bytes > 0 || artifactBreakdown.itemCount > 0
+      ? artifactBreakdown
+      : legacyOsSandbox;
 
   const localLogsBytes =
     (desktopSummary?.localServiceLogs.bytes ?? 0) + (desktopSummary?.clientLogs.bytes ?? 0);
@@ -885,13 +923,37 @@ export function StorageSection({
                 }
               />
               <SettingsRow
-                title={t("storageCompOsSandbox")}
-                description={tv("storageCompOsSandboxDesc", {
-                  count: osSandbox.itemCount,
+                title={
+                  <span className="inline-flex items-center gap-2">
+                    <span>{t("storageCompOsSandboxRuntime")}</span>
+                    <Badge tone="neutral" size="sm">
+                      {t("storageCompOsSandboxRuntimeBadge")}
+                    </Badge>
+                  </span>
+                }
+                description={tv("storageCompOsSandboxRuntimeDesc", {
+                  count: osSandboxRuntime.itemCount,
                 })}
                 control={
-                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                    {formatBytes(osSandbox.bytes)}
+                  <span
+                    data-testid="storage-sandbox-runtime-size"
+                    className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]"
+                  >
+                    {formatBytes(osSandboxRuntime.bytes)}
+                  </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompOsSandboxArtifacts")}
+                description={tv("storageCompOsSandboxArtifactsDesc", {
+                  count: osSandboxArtifacts.itemCount,
+                })}
+                control={
+                  <span
+                    data-testid="storage-sandbox-artifacts-size"
+                    className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]"
+                  >
+                    {formatBytes(osSandboxArtifacts.bytes)}
                   </span>
                 }
               />
@@ -1180,14 +1242,49 @@ export function StorageSection({
                 }
               />
               <SettingsRow
-                title={t("storageCompOsSandbox")}
-                description={tv("storageCompOsSandboxDesc", {
-                  count: osSandbox.itemCount,
+                title={
+                  <span className="inline-flex items-center gap-2">
+                    <span>{t("storageCompOsSandboxRuntime")}</span>
+                    <Badge tone="neutral" size="sm">
+                      {t("storageCompOsSandboxRuntimeBadge")}
+                    </Badge>
+                  </span>
+                }
+                description={tv("storageCompOsSandboxRuntimeDesc", {
+                  count: osSandboxRuntime.itemCount,
                 })}
                 control={
-                  <span className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
-                    {formatBytes(osSandbox.bytes)}
+                  <span
+                    data-testid="storage-sandbox-runtime-size"
+                    className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]"
+                  >
+                    {formatBytes(osSandboxRuntime.bytes)}
                   </span>
+                }
+              />
+              <SettingsRow
+                title={t("storageCompOsSandboxArtifacts")}
+                description={tv("storageCompOsSandboxArtifactsDesc", {
+                  count: osSandboxArtifacts.itemCount,
+                })}
+                control={
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      data-testid="storage-sandbox-artifacts-size"
+                      className="text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]"
+                    >
+                      {formatBytes(osSandboxArtifacts.bytes)}
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!api?.cleanupStorageSandbox || busy}
+                      onClick={() => openModal({ kind: "sandbox-artifacts" })}
+                      data-testid="storage-clean-sandbox-artifacts-btn"
+                    >
+                      {t("storageCompOsSandboxCleanBtn")}
+                    </Button>
+                  </div>
                 }
               />
               {isDesktop && (desktopSummary?.localInstalled || localRuntimeBytes > 0) ? (
@@ -1257,11 +1354,13 @@ export function StorageSection({
                 ? t("storageAttachmentsChatConfirmTitle")
                 : modal?.kind === "logs"
                   ? t("storageLogsConfirmTitle")
-                  : modal?.kind === "local-attachment-cache"
-                    ? t("storageLocalPreviewConfirmTitle")
-                    : modal?.kind === "local-logs"
-                      ? t("storageLocalLogsConfirmTitle")
-                      : t("storageClientCacheConfirmTitle")
+                  : modal?.kind === "sandbox-artifacts"
+                    ? t("storageSandboxConfirmTitle")
+                    : modal?.kind === "local-attachment-cache"
+                      ? t("storageLocalPreviewConfirmTitle")
+                      : modal?.kind === "local-logs"
+                        ? t("storageLocalLogsConfirmTitle")
+                        : t("storageClientCacheConfirmTitle")
         }
         description={
           modal?.kind === "bots-all"
@@ -1274,11 +1373,13 @@ export function StorageSection({
                   ? t("storageAttachmentsChatConfirmDesc")
                   : modal?.kind === "logs"
                     ? t("storageLogsConfirmDesc")
-                    : modal?.kind === "local-attachment-cache"
-                      ? t("storageLocalPreviewConfirmDesc")
-                      : modal?.kind === "local-logs"
-                        ? t("storageLocalLogsConfirmDesc")
-                        : t("storageClientCacheConfirmDesc")
+                    : modal?.kind === "sandbox-artifacts"
+                      ? t("storageSandboxConfirmDesc")
+                      : modal?.kind === "local-attachment-cache"
+                        ? t("storageLocalPreviewConfirmDesc")
+                        : modal?.kind === "local-logs"
+                          ? t("storageLocalLogsConfirmDesc")
+                          : t("storageClientCacheConfirmDesc")
         }
         closeLabel={t("close")}
         footer={
@@ -1338,6 +1439,24 @@ export function StorageSection({
                   { value: "all", label: t("storageRangeAll") },
                   { value: "30", label: t("storageRangeOlder30") },
                   { value: "90", label: t("storageRangeOlder90") },
+                ]}
+              />
+            </div>
+          ) : null}
+
+          {modal?.kind === "sandbox-artifacts" ? (
+            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-3">
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                {t("storageSandboxRangeLabel")}
+              </span>
+              <Select
+                value={sandboxRangeDays}
+                onValueChange={setSandboxRangeDays}
+                data-testid="storage-sandbox-range-select"
+                options={[
+                  { value: "all", label: t("storageRangeAll") },
+                  { value: "7", label: t("storageRangeOlder7") },
+                  { value: "30", label: t("storageRangeOlder30") },
                 ]}
               />
             </div>
