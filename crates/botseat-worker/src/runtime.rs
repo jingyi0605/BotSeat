@@ -76,14 +76,21 @@ impl JobHandler for MaintenanceQueueHandler {
     }
 }
 
-/// Permanently delete trashed library entries past their scheduled 7-day auto-purge deadline
-/// and clean up any resulting orphan blob files from `asset_root`.
+/// Permanently delete trashed/archived library entries past their scheduled auto-purge deadline
+/// (also applying the persisted `trashRetentionDays` policy to legacy trashed rows) and clean up
+/// any resulting orphan blob files from `asset_root`.
 pub async fn purge_expired_trashed_library_entries(
     pool: &PgPool,
     asset_root: Option<&Path>,
 ) -> Result<u64, DbError> {
+    let (policy, _) = botseat_db::IdentityRepo::new(pool.clone())
+        .load_storage_policy()
+        .await
+        .unwrap_or_default();
     let repo = LibraryRepo::new(pool.clone());
-    let report = repo.purge_expired_trashed_entries(Utc::now()).await?;
+    let report = repo
+        .purge_expired_trashed_entries_with_fallback(Utc::now(), policy.trash_retention_days)
+        .await?;
     if report.deleted_entries > 0 {
         if let Some(root) = asset_root {
             for rel_path in &report.deleted_asset_paths {
@@ -146,6 +153,14 @@ pub struct WorkerConfig {
     pub plugin_poll_interval: Duration,
     /// Optional content-addressed asset root for removing orphaned blob files when expired trashed library entries are purged.
     pub asset_root: Option<PathBuf>,
+    /// Optional external messaging plugin media root for scheduled storage policy auto-cleanup.
+    pub plugin_media_root: Option<PathBuf>,
+    /// Optional OS sandbox workspace root for scheduled artifact auto-cleanup.
+    pub workspace_root: Option<PathBuf>,
+    /// Additional server directories excluded from `workspace_root` artifact cleanup.
+    pub workspace_exclude_dirs: Vec<PathBuf>,
+    /// Interval between scheduled `storage_policy` auto-cleanup passes (default: 1 hour).
+    pub storage_auto_cleanup_interval: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -197,6 +212,10 @@ impl Default for WorkerConfig {
             auth_secret,
             plugin_poll_interval: Duration::from_secs(5),
             asset_root,
+            plugin_media_root: None,
+            workspace_root: None,
+            workspace_exclude_dirs: Vec::new(),
+            storage_auto_cleanup_interval: Duration::from_secs(3600),
         }
     }
 }
@@ -786,6 +805,24 @@ impl WorkerRuntime {
             });
         }
 
+        // 9. Spec 022.1 periodic storage policy auto-cleanup (throttled hourly; delayed startup)
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            let interval = self.config.storage_auto_cleanup_interval;
+            tasks.spawn(async move {
+                tokio::select! {
+                    _ = token.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+                runtime
+                    .run_periodic("storage-policy-cleanup", interval, token, |rt| async move {
+                        rt.periodic_storage_policy_cleanup().await
+                    })
+                    .await;
+            });
+        }
+
         WorkerHandle { tasks }
     }
 
@@ -1030,6 +1067,19 @@ impl WorkerRuntime {
             .event_log
             .prune_events(self.config.event_retention_keep_latest)
             .await?;
+        Ok(())
+    }
+
+    async fn periodic_storage_policy_cleanup(&self) -> Result<(), DbError> {
+        let paths = crate::storage_policy::StorageAutoCleanupPaths {
+            asset_root: self.config.asset_root.clone(),
+            plugin_media_root: self.config.plugin_media_root.clone(),
+            workspace_root: self.config.workspace_root.clone(),
+            exclude_from_workspace: self.config.workspace_exclude_dirs.clone(),
+        };
+        let _ =
+            crate::storage_policy::run_storage_auto_cleanup_once(&self.pool, &paths, Utc::now())
+                .await?;
         Ok(())
     }
 

@@ -883,11 +883,22 @@ impl LibraryRepo {
         entry_id: Uuid,
         trashed: bool,
     ) -> Result<LibraryEntry, DbError> {
+        Self::set_trashed_with_purge_in_tx(tx, entry_id, trashed, None).await
+    }
+
+    /// Move a library entry into or out of trash, optionally scheduling automatic permanent purge
+    /// at `trash_purge_at` when `trashed == true` (always cleared when restored).
+    pub async fn set_trashed_with_purge_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        entry_id: Uuid,
+        trashed: bool,
+        trash_purge_at: Option<DateTime<Utc>>,
+    ) -> Result<LibraryEntry, DbError> {
         let row = sqlx::query(
             r#"
             UPDATE library_entries
             SET trashed_at = CASE WHEN $2 THEN COALESCE(trashed_at, now()) ELSE NULL END,
-                trash_purge_at = CASE WHEN $2 THEN trash_purge_at ELSE NULL END,
+                trash_purge_at = CASE WHEN $2 THEN $3 ELSE NULL END,
                 pinned = CASE WHEN $2 THEN false ELSE pinned END,
                 updated_at = now()
             WHERE id = $1
@@ -899,26 +910,30 @@ impl LibraryRepo {
         )
         .bind(entry_id)
         .bind(trashed)
+        .bind(trash_purge_at)
         .fetch_one(&mut **tx)
         .await?;
         row_to_entry(&row)
     }
 
     /// Synchronously move all library files belonging to a deleted bot into the "Archived" bucket
-    /// and schedule automatic permanent deletion at `purge_at` (7 days after deletion).
+    /// and optionally schedule automatic permanent deletion at `purge_at`.
     /// Files also linked to another active bot's outcome are preserved untouched.
     pub async fn archive_bot_files_in_tx(
         tx: &mut Transaction<'_, Postgres>,
         owner_id: &str,
         bot_id: Uuid,
         now: DateTime<Utc>,
-        purge_at: DateTime<Utc>,
+        purge_at: Option<DateTime<Utc>>,
     ) -> Result<i64, DbError> {
         let rows = sqlx::query(
             r#"
             UPDATE library_entries le
             SET archived_at = COALESCE(le.archived_at, $3),
-                archive_purge_at = COALESCE(le.archive_purge_at, $4),
+                archive_purge_at = CASE
+                    WHEN $4::timestamptz IS NULL THEN NULL
+                    ELSE COALESCE(le.archive_purge_at, $4)
+                END,
                 trashed_at = NULL,
                 trash_purge_at = NULL,
                 pinned = false,
@@ -952,11 +967,93 @@ impl LibraryRepo {
         Ok(rows.rows_affected() as i64)
     }
 
-    /// Permanently delete expired trashed OR archived library entries past their 7-day deadline,
+    /// Recompute `trash_purge_at` and `archive_purge_at` on existing trashed/archived entries
+    /// whenever the user updates `StoragePolicySettings`.
+    pub async fn sync_retention_deadlines(
+        &self,
+        trash_retention_days: Option<u32>,
+        archived_retention_days: Option<u32>,
+    ) -> Result<(u64, u64), DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let updated_trashed = if let Some(days) = trash_retention_days {
+            sqlx::query(
+                r#"
+                UPDATE library_entries
+                SET trash_purge_at = trashed_at + make_interval(days => $1),
+                    updated_at = now()
+                WHERE trashed_at IS NOT NULL
+                  AND archived_at IS NULL
+                "#,
+            )
+            .bind(days as i32)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE library_entries
+                SET trash_purge_at = NULL,
+                    updated_at = now()
+                WHERE trashed_at IS NOT NULL
+                  AND archived_at IS NULL
+                  AND trash_purge_at IS NOT NULL
+                "#,
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        };
+
+        let updated_archived = if let Some(days) = archived_retention_days {
+            sqlx::query(
+                r#"
+                UPDATE library_entries
+                SET archive_purge_at = archived_at + make_interval(days => $1),
+                    updated_at = now()
+                WHERE archived_at IS NOT NULL
+                "#,
+            )
+            .bind(days as i32)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE library_entries
+                SET archive_purge_at = NULL,
+                    updated_at = now()
+                WHERE archived_at IS NOT NULL
+                  AND archive_purge_at IS NOT NULL
+                "#,
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        };
+
+        tx.commit().await?;
+        Ok((updated_trashed, updated_archived))
+    }
+
+    /// Permanently delete expired trashed OR archived library entries past their scheduled deadline,
     /// decrementing `assets.ref_count` and removing any resulting unreferenced `assets` rows.
     pub async fn purge_expired_trashed_entries(
         &self,
         now: DateTime<Utc>,
+    ) -> Result<PurgeTrashedLibraryReport, DbError> {
+        self.purge_expired_trashed_entries_with_fallback(now, None)
+            .await
+    }
+
+    /// Permanently delete expired trashed or archived library entries, also applying
+    /// `legacy_trash_retention_days` to pre-existing trashed rows whose `trash_purge_at` is `NULL`.
+    pub async fn purge_expired_trashed_entries_with_fallback(
+        &self,
+        now: DateTime<Utc>,
+        legacy_trash_retention_days: Option<u32>,
     ) -> Result<PurgeTrashedLibraryReport, DbError> {
         let mut tx = self.pool.begin().await?;
         let deleted_rows = sqlx::query(
@@ -968,6 +1065,13 @@ impl LibraryRepo {
                 AND trash_purge_at <= $1
             )
             OR (
+                $2::int IS NOT NULL
+                AND trashed_at IS NOT NULL
+                AND archived_at IS NULL
+                AND trash_purge_at IS NULL
+                AND trashed_at + make_interval(days => $2) <= $1
+            )
+            OR (
                 archived_at IS NOT NULL
                 AND archive_purge_at IS NOT NULL
                 AND archive_purge_at <= $1
@@ -976,6 +1080,7 @@ impl LibraryRepo {
             "#,
         )
         .bind(now)
+        .bind(legacy_trash_retention_days.map(|d| d as i32))
         .fetch_all(&mut *tx)
         .await?;
 

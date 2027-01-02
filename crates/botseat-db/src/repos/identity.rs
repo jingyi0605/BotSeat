@@ -274,6 +274,50 @@ impl IdentityRepo {
         .transpose()
     }
 
+    /// Load server-wide `StoragePolicySettings` from `system_settings(namespace = 'storage_policy')`,
+    /// falling back to safe defaults if no row exists yet.
+    pub async fn load_storage_policy(
+        &self,
+    ) -> Result<
+        (
+            botseat_core::storage_policy::StoragePolicySettings,
+            Option<DateTime<Utc>>,
+        ),
+        DbError,
+    > {
+        match self.get_setting(SettingsNamespace::StoragePolicy).await? {
+            Some(row) => {
+                let parsed: botseat_core::storage_policy::StoragePolicySettings =
+                    serde_json::from_value(row.value).unwrap_or_default();
+                let normalized = parsed.normalized().unwrap_or_default();
+                Ok((normalized, Some(row.updated_at)))
+            }
+            None => Ok((
+                botseat_core::storage_policy::StoragePolicySettings::default(),
+                None,
+            )),
+        }
+    }
+
+    /// Validate and persist `StoragePolicySettings` into `system_settings(namespace = 'storage_policy')`.
+    pub async fn save_storage_policy(
+        &self,
+        settings: &botseat_core::storage_policy::StoragePolicySettings,
+    ) -> Result<
+        (
+            botseat_core::storage_policy::StoragePolicySettings,
+            DateTime<Utc>,
+        ),
+        DbError,
+    > {
+        let normalized = settings.normalized().map_err(DbError::Core)?;
+        let value = serde_json::to_value(&normalized)?;
+        let saved = self
+            .upsert_setting(SettingsNamespace::StoragePolicy, &value)
+            .await?;
+        Ok((normalized, saved.updated_at))
+    }
+
     /// Optimistic-lock CAS update on `system_settings` (`expected_version == 0` inserts initial row).
     /// Returns `Ok(None)` when a concurrent update caused a version mismatch (caller returns 409).
     pub async fn cas_update_setting(
