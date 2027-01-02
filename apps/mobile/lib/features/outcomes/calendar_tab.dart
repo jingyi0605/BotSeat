@@ -128,6 +128,16 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
           .push(SpatialDepthPageRoute<void>(builder: (_) => HumanActionScreen(humanActionId: human.id)));
       return;
     }
+    if (e.workItemId != null && e.workItemId!.isNotEmpty) {
+      Navigator.of(context)
+          .push(SpatialDepthPageRoute<void>(builder: (_) => HumanActionScreen(humanActionId: e.workItemId!)));
+      return;
+    }
+    if (e.outcomeId != null && e.outcomeId!.isNotEmpty) {
+      Navigator.of(context)
+          .push(SpatialDepthPageRoute<void>(builder: (_) => OutcomeDetailScreen(outcomeId: e.outcomeId!)));
+      return;
+    }
     if (e.kind == CalendarEventKind.routine) {
       Navigator.of(context).pushNamed(AppRoutes.routines);
       return;
