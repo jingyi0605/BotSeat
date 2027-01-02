@@ -5,6 +5,7 @@
 //! `plugin_state_root`, `workspace_root`), and safe cleanup for bot data, attachments, and logs.
 
 pub mod cleanup;
+pub mod settings;
 pub mod summary;
 
 use std::path::{Path, PathBuf};
@@ -21,6 +22,10 @@ use crate::state::AppState;
 pub fn mount_storage_routes(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/storage/summary", get(summary::get_storage_summary))
+        .route(
+            "/api/storage/settings",
+            get(settings::get_storage_settings).put(settings::update_storage_settings),
+        )
         .route("/api/storage/cleanup/bots", post(cleanup::cleanup_bots))
         .route(
             "/api/storage/cleanup/attachments",

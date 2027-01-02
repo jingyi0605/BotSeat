@@ -10,10 +10,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::enums::{LibraryEntryKind, LibraryOrigin, OutcomeOutputKind};
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::library::{
-    BOT_DELETE_TRASH_RETENTION_DAYS, LibraryOutcomeLink, OutcomeLinkRelation,
-    derive_library_system_tags,
-};
+use botseat_core::library::{LibraryOutcomeLink, OutcomeLinkRelation, derive_library_system_tags};
 use botseat_core::models::{LibraryEntry, OutcomeOutput};
 use botseat_core::outcome::OutcomeErrors;
 use botseat_db::{LibraryRepo, OutcomeRepo, Spec005BotRepo};
@@ -150,12 +147,14 @@ pub async fn materialize_output_into_asset(
             if bot_exists {
                 (None, None, None, None)
             } else {
-                (
-                    None,
-                    None,
-                    Some(now),
-                    Some(now + Duration::days(BOT_DELETE_TRASH_RETENTION_DAYS)),
-                )
+                let (policy, _) = botseat_db::IdentityRepo::new(state.pool.clone())
+                    .load_storage_policy()
+                    .await
+                    .unwrap_or_default();
+                let archive_purge_at = policy
+                    .archived_bot_files_retention_days
+                    .map(|days| now + Duration::days(i64::from(days)));
+                (None, None, Some(now), archive_purge_at)
             }
         } else {
             (None, None, None, None)

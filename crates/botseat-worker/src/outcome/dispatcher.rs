@@ -18,10 +18,7 @@ use botseat_core::enums::{
 };
 use botseat_core::event_topics;
 use botseat_core::ids::{new_uuid_v7, sha256_hex};
-use botseat_core::library::{
-    BOT_DELETE_TRASH_RETENTION_DAYS, LibraryOutcomeLink, OutcomeLinkRelation,
-    derive_library_system_tags,
-};
+use botseat_core::library::{LibraryOutcomeLink, OutcomeLinkRelation, derive_library_system_tags};
 use botseat_core::models::{
     Asset, EnqueueJob, LibraryEntry, OutcomeDecision, OutcomeOutput, OutcomeWorkItem,
 };
@@ -1027,9 +1024,15 @@ pub async fn materialize_pending_file_outputs(
         .unwrap_or_else(|_| json!([]));
 
         let (archived_at, archive_purge_at) = if lead_bot_id.is_some() && !lead_bot_exists {
+            let (policy, _) = botseat_db::IdentityRepo::new(pool.clone())
+                .load_storage_policy()
+                .await
+                .unwrap_or_default();
             (
                 Some(now),
-                Some(now + chrono::Duration::days(BOT_DELETE_TRASH_RETENTION_DAYS)),
+                policy
+                    .archived_bot_files_retention_days
+                    .map(|days| now + chrono::Duration::days(i64::from(days))),
             )
         } else {
             (None, None)

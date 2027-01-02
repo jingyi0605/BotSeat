@@ -7,7 +7,7 @@ use botseat_core::enums::{
 };
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::library::{BOT_DELETE_TRASH_RETENTION_DAYS, derive_library_system_tags};
+use botseat_core::library::derive_library_system_tags;
 use botseat_core::models::{Bot, BotTodoItem, EnqueueJob, LibraryEntry, NewEvent};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ pub struct Spec005BotRepo {
 pub struct DeleteBotOutcome {
     pub bot_id: Uuid,
     pub archived_library_files: i64,
-    pub archive_purge_at: DateTime<Utc>,
+    pub archive_purge_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -509,15 +509,22 @@ impl Spec005BotRepo {
     }
 
     /// Permanently delete a bot after stopping runs, releasing unclosed group tasks,
-    /// and synchronously moving the bot's library files into the trash with a 7-day auto-purge deadline.
+    /// and synchronously moving the bot's library files into the archived bucket with the
+    /// configured auto-purge retention deadline.
     pub async fn delete_bot(&self, bot_id: Uuid) -> Result<Option<DeleteBotOutcome>, DbError> {
+        let (policy, _) = crate::repos::IdentityRepo::new(self.pool.clone())
+            .load_storage_policy()
+            .await
+            .unwrap_or_default();
         let mut tx = self.pool.begin().await?;
         let Some(bot) = self.get_bot_in_tx(&mut tx, bot_id).await? else {
             return Ok(None);
         };
 
         let now = Utc::now();
-        let purge_at = now + Duration::days(BOT_DELETE_TRASH_RETENTION_DAYS);
+        let purge_at = policy
+            .archived_bot_files_retention_days
+            .map(|days| now + Duration::days(i64::from(days)));
 
         // Stop active runs and leases
         sqlx::query(
@@ -675,7 +682,7 @@ impl Spec005BotRepo {
                             trashed_at: None,
                             trash_purge_at: None,
                             archived_at: Some(now),
-                            archive_purge_at: Some(purge_at),
+                            archive_purge_at: purge_at,
                             created_at: now,
                             updated_at: now,
                         },

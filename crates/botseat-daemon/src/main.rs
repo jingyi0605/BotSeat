@@ -624,6 +624,13 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 enterprise_usage_flush_interval,
                 auth_secret: config.auth_secret.clone(),
                 asset_root: Some(config.asset_root.clone()),
+                plugin_media_root: Some(config.plugin_media_root.clone()),
+                workspace_root: Some(config.workspace_root.clone()),
+                workspace_exclude_dirs: vec![
+                    config.plugin_state_root.clone(),
+                    config.voice_models_dir.clone(),
+                    config.voice_runtime_dir.clone(),
+                ],
                 ..WorkerConfig::default()
             };
             let worker_id = worker_cfg.worker_id.clone();

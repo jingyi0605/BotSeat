@@ -10,6 +10,7 @@ pub mod migrate;
 pub mod pool;
 pub mod queue;
 pub mod repos;
+pub mod storage_cleanup;
 
 pub use archive::legacy_v1::{
     ALL_119_LEGACY_MODEL_TABLES, ALL_119_LEGACY_MODELS, LEGACY_EXPLICITLY_SKIPPED_MODELS,

@@ -1176,6 +1176,13 @@ pub async fn trash_library_entry_handler(
     if entry.archived_at.is_some() {
         return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
     }
+    let (policy, _) = botseat_db::IdentityRepo::new(state.pool.clone())
+        .load_storage_policy()
+        .await
+        .unwrap_or_default();
+    let trash_purge_at = policy
+        .trash_retention_days
+        .map(|days| Utc::now() + chrono::Duration::days(i64::from(days)));
     let mut tx = state.pool.begin().await?;
 
     let updated = if entry.kind == LibraryEntryKind::Note
@@ -1193,9 +1200,9 @@ pub async fn trash_library_entry_handler(
             sync_note_memory_in_tx(&mut tx, &saved).await?;
             sync_note_library_in_tx(&mut tx, &saved).await?;
         }
-        LibraryRepo::set_trashed_in_tx(&mut tx, eid, true).await?
+        LibraryRepo::set_trashed_with_purge_in_tx(&mut tx, eid, true, trash_purge_at).await?
     } else {
-        LibraryRepo::set_trashed_in_tx(&mut tx, eid, true).await?
+        LibraryRepo::set_trashed_with_purge_in_tx(&mut tx, eid, true, trash_purge_at).await?
     };
 
     tx.commit().await?;

@@ -11,10 +11,12 @@ use std::time::{Duration as StdDuration, SystemTime};
 use axum::extract::State;
 use axum::{Extension, Json};
 use botseat_db::repos::{Spec005BotRepo, Spec005ChatRepo, Spec005MemoryRepo};
+use botseat_db::storage_cleanup::{
+    delete_unreferenced_asset_rows, prune_server_logs, strip_chat_attachments,
+};
 use botseat_os_sandbox::cleanup_os_sandbox_artifacts_sync;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
@@ -470,106 +472,9 @@ pub async fn cleanup_attachments(
     let mut freed_bytes = 0u64;
 
     if scope == "chat_attachments" {
-        let mut tx = state.pool.begin().await?;
-
-        // Identify channels belonging to the current user (owned bots' DMs + groups containing owned bots).
-        let candidate_shas: Vec<String> = sqlx::query_scalar::<_, Option<String>>(
-            r#"
-            WITH user_channels AS (
-                SELECT c.id
-                FROM channels c
-                JOIN bots b ON c.kind = 'bot_dm'
-                    AND c.metadata->>'botId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                    AND (c.metadata->>'botId')::uuid = b.id
-                WHERE b.owner_user_id = $1
-                  AND (b.space_type <> 'enterprise' OR b.enterprise_lifecycle = 'active')
-                UNION
-                SELECT cm.channel_id AS id
-                FROM channel_members cm
-                JOIN bots b ON b.id = cm.bot_id
-                WHERE b.owner_user_id = $1
-                  AND (b.space_type <> 'enterprise' OR b.enterprise_lifecycle = 'active')
-            )
-            SELECT DISTINCT COALESCE(att->>'sha256', substring(att->>'assetRef' FROM '^asset:(.+)$')) AS sha256
-            FROM channel_messages m
-            JOIN user_channels uc ON uc.id = m.channel_id
-            CROSS JOIN LATERAL jsonb_array_elements(
-                CASE WHEN jsonb_typeof(m.metadata->'attachments') = 'array'
-                     THEN m.metadata->'attachments'
-                     ELSE '[]'::jsonb
-                END
-            ) AS att
-            WHERE ($2::timestamptz IS NULL OR m.created_at < $2)
-              AND COALESCE(att->>'sha256', substring(att->>'assetRef' FROM '^asset:(.+)$')) IS NOT NULL
-            "#,
-        )
-        .bind(&auth.user_id)
-        .bind(cutoff)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect();
-
-        let cleared_at = Utc::now().to_rfc3339();
-        cleared_message_count = sqlx::query(
-            r#"
-            WITH user_channels AS (
-                SELECT c.id
-                FROM channels c
-                JOIN bots b ON c.kind = 'bot_dm'
-                    AND c.metadata->>'botId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                    AND (c.metadata->>'botId')::uuid = b.id
-                WHERE b.owner_user_id = $1
-                  AND (b.space_type <> 'enterprise' OR b.enterprise_lifecycle = 'active')
-                UNION
-                SELECT cm.channel_id AS id
-                FROM channel_members cm
-                JOIN bots b ON b.id = cm.bot_id
-                WHERE b.owner_user_id = $1
-                  AND (b.space_type <> 'enterprise' OR b.enterprise_lifecycle = 'active')
-            )
-            UPDATE channel_messages m
-            SET metadata = jsonb_set(m.metadata - 'attachments', '{attachmentsClearedAt}', to_jsonb($3::text)),
-                updated_at = now()
-            WHERE m.channel_id IN (SELECT id FROM user_channels)
-              AND jsonb_typeof(m.metadata->'attachments') = 'array'
-              AND jsonb_array_length(m.metadata->'attachments') > 0
-              AND ($2::timestamptz IS NULL OR m.created_at < $2)
-            "#,
-        )
-        .bind(&auth.user_id)
-        .bind(cutoff)
-        .bind(&cleared_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-
-        if !candidate_shas.is_empty() {
-            // Remove ONLY unpinned, non-archived chat-indexed library file entries for those
-            // stripped attachments (preserving direct uploads, outcome outputs, pinned items, and notes).
-            deleted_library_entries = sqlx::query(
-                r#"
-                DELETE FROM library_entries
-                WHERE owner_id = $1
-                  AND kind = 'file'
-                  AND source_kind = 'chat_attachment'
-                  AND pinned = false
-                  AND archived_at IS NULL
-                  AND asset_sha256 = ANY($2)
-                  AND ($3::timestamptz IS NULL OR created_at < $3)
-                "#,
-            )
-            .bind(&auth.user_id)
-            .bind(&candidate_shas)
-            .bind(cutoff)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        }
-
-        tx.commit().await?;
+        let strip_report = strip_chat_attachments(&state.pool, Some(&auth.user_id), cutoff).await?;
+        cleared_message_count = strip_report.cleared_message_count;
+        deleted_library_entries = strip_report.deleted_library_entries;
 
         // Clean matching files in `plugin_media_root`.
         let plugin_media_root = state.config.plugin_media_root.clone();
@@ -601,45 +506,10 @@ pub async fn cleanup_attachments(
 
     // Reclaim all truly unreferenced assets from PostgreSQL (protecting library entries,
     // outcome outputs, outcome human receipts, user/bot/channel avatars, and active messages).
-    let orphan_rows = sqlx::query(
-        r#"
-        WITH msg_shas AS (
-            SELECT DISTINCT COALESCE(att->>'sha256', substring(att->>'assetRef' FROM '^asset:(.+)$')) AS sha256
-            FROM channel_messages m
-            CROSS JOIN LATERAL jsonb_array_elements(
-                CASE WHEN jsonb_typeof(m.metadata->'attachments') = 'array'
-                     THEN m.metadata->'attachments'
-                     ELSE '[]'::jsonb
-                END
-            ) AS att
-        ),
-        receipt_shas AS (
-            SELECT DISTINCT COALESCE(substring(elem FROM '^asset:(.+)$'), elem) AS sha256
-            FROM outcome_human_receipts ohr
-            CROSS JOIN LATERAL jsonb_array_elements_text(
-                CASE WHEN jsonb_typeof(ohr.asset_refs) = 'array'
-                     THEN ohr.asset_refs
-                     ELSE '[]'::jsonb
-                END
-            ) AS elem
-        )
-        DELETE FROM assets a
-        WHERE NOT EXISTS (SELECT 1 FROM library_entries le WHERE le.asset_sha256 = a.sha256)
-          AND NOT EXISTS (SELECT 1 FROM outcome_outputs oo WHERE oo.asset_sha256 = a.sha256)
-          AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_sha256 = a.sha256)
-          AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.preferences->>'avatarAssetSha256' = a.sha256)
-          AND NOT EXISTS (SELECT 1 FROM channels ch WHERE ch.avatar_path = a.sha256)
-          AND NOT EXISTS (SELECT 1 FROM receipt_shas rs WHERE rs.sha256 = a.sha256)
-          AND NOT EXISTS (SELECT 1 FROM msg_shas ms WHERE ms.sha256 = a.sha256)
-        RETURNING a.sha256
-        "#,
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let orphan_shas = delete_unreferenced_asset_rows(&state.pool, None).await?;
 
     let mut deleted_assets = 0u64;
-    for row in orphan_rows {
-        let sha: String = row.try_get("sha256")?;
+    for sha in orphan_shas {
         let path = state.assets.blob_path(&sha);
         let disk_len = tokio::fs::metadata(&path).await.ok().map(|m| m.len());
         let removed = tokio::fs::remove_file(&path).await.is_ok();
@@ -693,136 +563,19 @@ pub async fn cleanup_logs(
     let retain_days = req.retain_days.filter(|&d| d > 0);
     let cutoff = retain_days.map(|d| Utc::now() - Duration::days(i64::from(d)));
 
-    let mut tx = state.pool.begin().await?;
-
-    // Preserve the single highest-sequence event row so monotonic event sequence numbering
-    // never resets or goes backwards for connected SSE clients, and exempt active outcome.*
-    // evidence source events until their outcome is accepted or archived.
-    let deleted_events = sqlx::query(
-        r#"
-        DELETE FROM events
-        WHERE sequence < COALESCE((SELECT max(sequence) FROM events), 0)
-          AND ($1::timestamptz IS NULL OR created_at < $1)
-          AND NOT (
-              topic LIKE 'outcome.%'
-              AND EXISTS (
-                  SELECT 1 FROM outcomes o
-                  WHERE o.id::text = entity_id
-                    AND o.accepted_at IS NULL
-                    AND o.archived_at IS NULL
-              )
-          )
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_jobs = sqlx::query(
-        r#"
-        DELETE FROM job_queue
-        WHERE status IN ('completed', 'dead_letter', 'cancelled')
-          AND ($1::timestamptz IS NULL OR updated_at < $1)
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_outbox_deliveries = sqlx::query(
-        r#"
-        DELETE FROM outbox_deliveries
-        WHERE status IN ('delivered', 'failed')
-          AND ($1::timestamptz IS NULL OR created_at < $1)
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_idempotency_keys = sqlx::query(
-        r#"
-        DELETE FROM idempotency_keys
-        WHERE status <> 'processing'
-          AND expires_at < now()
-        "#,
-    )
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_plugin_invocations = sqlx::query(
-        r#"
-        DELETE FROM plugin_invocations
-        WHERE status <> 'running'
-          AND ($1::timestamptz IS NULL OR created_at < $1)
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_plugin_activities = sqlx::query(
-        r#"
-        DELETE FROM plugin_activities
-        WHERE ($1::timestamptz IS NULL OR created_at < $1)
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_routine_executions = sqlx::query(
-        r#"
-        DELETE FROM routine_executions
-        WHERE status NOT IN ('queued', 'running')
-          AND ($1::timestamptz IS NULL OR created_at < $1)
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    let deleted_collab_events = sqlx::query(
-        r#"
-        DELETE FROM enterprise_collab_events
-        WHERE status NOT IN ('pending', 'processing')
-          AND ($1::timestamptz IS NULL OR created_at < $1)
-        "#,
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    tx.commit().await?;
-
-    let deleted_plugin_logs = deleted_plugin_invocations.saturating_add(deleted_plugin_activities);
-    let total_deleted_rows = deleted_events
-        .saturating_add(deleted_jobs)
-        .saturating_add(deleted_outbox_deliveries)
-        .saturating_add(deleted_idempotency_keys)
-        .saturating_add(deleted_plugin_logs)
-        .saturating_add(deleted_routine_executions)
-        .saturating_add(deleted_collab_events);
+    let report = prune_server_logs(&state.pool, cutoff).await?;
 
     Ok(Json(CleanupLogsResponse {
         ok: true,
         retain_days,
-        deleted_events,
-        deleted_jobs,
-        deleted_outbox_deliveries,
-        deleted_idempotency_keys,
-        deleted_plugin_logs,
-        deleted_routine_executions,
-        deleted_collab_events,
-        total_deleted_rows,
+        deleted_events: report.deleted_events,
+        deleted_jobs: report.deleted_jobs,
+        deleted_outbox_deliveries: report.deleted_outbox_deliveries,
+        deleted_idempotency_keys: report.deleted_idempotency_keys,
+        deleted_plugin_logs: report.deleted_plugin_logs,
+        deleted_routine_executions: report.deleted_routine_executions,
+        deleted_collab_events: report.deleted_collab_events,
+        total_deleted_rows: report.total_deleted_rows,
     }))
 }
 
@@ -896,11 +649,12 @@ fn purge_directory_files_before_sync(root: &Path, cutoff_sys: Option<SystemTime>
             if !m.is_file() {
                 continue;
             }
-            if let Some(cutoff) = cutoff_sys
-                && let Ok(modified) = m.modified()
-                && modified >= cutoff
-            {
-                continue;
+            if let Some(cutoff) = cutoff_sys {
+                match m.modified() {
+                    Ok(modified) if modified >= cutoff => continue,
+                    Err(_) => continue,
+                    _ => {}
+                }
             }
             let len = m.len();
             if std::fs::remove_file(&path).is_ok() {
@@ -914,9 +668,11 @@ fn purge_directory_files_before_sync(root: &Path, cutoff_sys: Option<SystemTime>
 }
 
 fn purge_directory_files_sync(root: &Path, older_than_days: Option<u32>) -> (u64, u64) {
-    let cutoff_sys = older_than_days
-        .filter(|&d| d > 0)
-        .and_then(|d| SystemTime::now().checked_sub(StdDuration::from_secs(u64::from(d) * 86_400)));
+    let cutoff_sys = older_than_days.filter(|&d| d > 0).map(|d| {
+        SystemTime::now()
+            .checked_sub(StdDuration::from_secs(u64::from(d).saturating_mul(86_400)))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    });
     purge_directory_files_before_sync(root, cutoff_sys)
 }
 
@@ -961,11 +717,12 @@ fn purge_asset_disk_leftovers_sync(
                     if !bm.is_file() || bm.file_type().is_symlink() {
                         continue;
                     }
-                    if let Some(cutoff) = grace_cutoff
-                        && let Ok(modified) = bm.modified()
-                        && modified >= cutoff
-                    {
-                        continue;
+                    if let Some(cutoff) = grace_cutoff {
+                        match bm.modified() {
+                            Ok(modified) if modified >= cutoff => continue,
+                            Err(_) => continue,
+                            _ => {}
+                        }
                     }
                     if std::fs::remove_file(&path).is_ok() {
                         disk_orphans = disk_orphans.saturating_add(1);

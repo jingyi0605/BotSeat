@@ -839,4 +839,187 @@ async fn enterprise_sandbox_cleanup_is_readonly() {
         )
         .await;
     assert_eq!(sb_resp.status(), StatusCode::FORBIDDEN);
+
+    let get_settings_resp = app
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/storage/settings")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(get_settings_resp.status(), StatusCode::OK);
+    let settings_body = response_json(get_settings_resp).await;
+    assert_eq!(settings_body["editable"], false);
+
+    let put_settings_resp = app
+        .send(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/storage/settings")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "trashRetentionDays": 7,
+                        "archivedBotFilesRetentionDays": 7,
+                        "logRetentionDays": 7,
+                        "autoCleanOrphanAssets": true,
+                        "chatAttachmentRetentionDays": null,
+                        "sandboxArtifactRetentionDays": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(put_settings_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn storage_policy_settings_and_worker_auto_cleanup_work_end_to_end() {
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+    let owner_id: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    // 1. Verify GET /api/storage/settings defaults.
+    let resp = app.send(get_req("/api/storage/settings", &bearer)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let initial = response_json(resp).await;
+    assert_eq!(initial["editable"], true);
+    assert_eq!(initial["settings"]["trashRetentionDays"], 30);
+    assert_eq!(initial["settings"]["archivedBotFilesRetentionDays"], 7);
+    assert_eq!(initial["settings"]["logRetentionDays"], 30);
+    assert_eq!(initial["settings"]["autoCleanOrphanAssets"], true);
+    assert!(initial["settings"]["chatAttachmentRetentionDays"].is_null());
+    assert!(initial["settings"]["sandboxArtifactRetentionDays"].is_null());
+
+    // Reject out-of-range retention days.
+    let bad = app
+        .send(json_req(
+            Method::PUT,
+            "/api/storage/settings",
+            &bearer,
+            json!({
+                "trashRetentionDays": 4000,
+                "archivedBotFilesRetentionDays": 7,
+                "logRetentionDays": 30,
+                "autoCleanOrphanAssets": true,
+                "chatAttachmentRetentionDays": null,
+                "sandboxArtifactRetentionDays": null
+            }),
+        ))
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Verify trashing a library file applies policy `trashRetentionDays` and PUT reconciles existing rows.
+    let trash_sha = upload_asset(&app, &bearer, &vec![9u8; 2048], "old-doc.pdf").await;
+    let entry_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO library_entries
+            (id, owner_id, kind, source_kind, origin, title, asset_sha256, file_name, mime_type)
+        VALUES ($1, $2, 'file', 'direct_upload', 'user', 'Old Doc', $3, 'old-doc.pdf', 'application/pdf')
+        "#,
+    )
+    .bind(entry_id)
+    .bind(&owner_id)
+    .bind(&trash_sha)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let resp = app
+        .send(json_req(
+            Method::POST,
+            &format!("/api/library/entries/{entry_id}/trash"),
+            &bearer,
+            json!({}),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trashed_json = response_json(resp).await;
+    assert!(trashed_json["trashPurgeAt"].is_string());
+
+    // Update policy to 7 days for trash + 14 days for logs + auto-clean orphans enabled.
+    let resp = app
+        .send(json_req(
+            Method::PUT,
+            "/api/storage/settings",
+            &bearer,
+            json!({
+                "trashRetentionDays": 7,
+                "archivedBotFilesRetentionDays": 14,
+                "logRetentionDays": 14,
+                "autoCleanOrphanAssets": true,
+                "chatAttachmentRetentionDays": 30,
+                "sandboxArtifactRetentionDays": 7
+            }),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = response_json(resp).await;
+    assert_eq!(updated["settings"]["trashRetentionDays"], 7);
+    assert_eq!(updated["settings"]["archivedBotFilesRetentionDays"], 14);
+    assert_eq!(updated["settings"]["logRetentionDays"], 14);
+
+    // Backdate trashed_at + recomputed trash_purge_at and insert an old event + fresh/aged orphan assets.
+    sqlx::query(
+        "UPDATE library_entries SET trashed_at = now() - interval '10 days', trash_purge_at = now() - interval '3 days' WHERE id = $1",
+    )
+    .bind(entry_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let fresh_orphan_sha =
+        upload_asset(&app, &bearer, &vec![3u8; 1024], "in-flight-upload.bin").await;
+    let aged_orphan_sha = upload_asset(&app, &bearer, &vec![4u8; 1024], "auto-orphan.bin").await;
+    sqlx::query(
+        "UPDATE assets SET created_at = now() - interval '30 minutes', last_accessed_at = now() - interval '30 minutes' WHERE sha256 = $1",
+    )
+    .bind(&aged_orphan_sha)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events (sequence, topic, payload, created_at) VALUES (20001, 'test.old', '{}'::jsonb, now() - interval '40 days'), (20002, 'test.new', '{}'::jsonb, now())",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let auto_report = botseat_worker::run_storage_auto_cleanup_once(
+        &app.pool,
+        &botseat_worker::StorageAutoCleanupPaths {
+            asset_root: Some(app.state.config.asset_root.clone()),
+            plugin_media_root: Some(app.state.config.plugin_media_root.clone()),
+            workspace_root: Some(app.state.config.workspace_root.clone()),
+            exclude_from_workspace: vec![
+                app.state.config.plugin_state_root.clone(),
+                app.state.config.voice_models_dir.clone(),
+                app.state.config.voice_runtime_dir.clone(),
+            ],
+        },
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(auto_report.purged_library_entries, 1);
+    assert!(auto_report.deleted_log_rows >= 1);
+    assert!(auto_report.deleted_orphan_assets >= 1);
+    assert!(!app.state.assets.blob_path(&trash_sha).exists());
+    assert!(!app.state.assets.blob_path(&aged_orphan_sha).exists());
+    // Fresh in-flight unreferenced upload (< 10 min grace window) MUST survive worker auto-GC.
+    assert!(app.state.assets.blob_path(&fresh_orphan_sha).exists());
 }

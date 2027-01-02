@@ -13,6 +13,7 @@ pub mod push;
 pub mod runtime;
 pub mod sandbox;
 pub mod spec005;
+pub mod storage_policy;
 pub mod turn_worker;
 pub mod usage_projection;
 pub mod voice;
@@ -68,6 +69,9 @@ pub use sandbox::{
 pub use spec005::{
     BackgroundShellMonitor, DaemonBotRunExecutor, ShellCompletionRecordInput, ShellRevivalOutcome,
     record_shell_completion_and_enqueue_revival,
+};
+pub use storage_policy::{
+    StorageAutoCleanupPaths, StorageAutoCleanupReport, run_storage_auto_cleanup_once,
 };
 pub use turn_worker::{
     AgentTurnJobHandler, BotWakeMultiplexHandler, SandboxBillingWatchdog, WatchdogSweepReport,

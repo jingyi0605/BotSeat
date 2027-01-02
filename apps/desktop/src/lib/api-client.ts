@@ -1457,8 +1457,12 @@ export interface WorkspaceApi {
   updateServerRuntime(patch: Partial<ServerRuntimeConfig>): Promise<SettingsWorkspaceSnapshot>;
   /** Owner-only one-time ticket for an OutcomeGo import that replaces all server data. */
   prepareOutcomeGoReplace?(input: { copyWorkspace: boolean }): Promise<{ ticket: string }>;
-  // Spec 022 — Storage Management
+  // Spec 022 / 022.1 — Storage Management
   getStorageSummary?(): Promise<import("./types").StorageSummaryView>;
+  getStorageSettings?(): Promise<import("./types").StoragePolicyResponse>;
+  updateStorageSettings?(
+    input: import("./types").StoragePolicySettings,
+  ): Promise<import("./types").StoragePolicyResponse>;
   cleanupStorageBots?(
     input: import("./types").CleanupStorageBotsRequest,
   ): Promise<import("./types").CleanupStorageBotsResponse>;
@@ -4581,6 +4585,19 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async getStorageSummary(): Promise<import("./types").StorageSummaryView> {
     return this.request<import("./types").StorageSummaryView>("/api/v0/storage/summary");
+  }
+
+  async getStorageSettings(): Promise<import("./types").StoragePolicyResponse> {
+    return this.request<import("./types").StoragePolicyResponse>("/api/v0/storage/settings");
+  }
+
+  async updateStorageSettings(
+    input: import("./types").StoragePolicySettings,
+  ): Promise<import("./types").StoragePolicyResponse> {
+    return this.request<import("./types").StoragePolicyResponse>("/api/v0/storage/settings", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
   }
 
   async cleanupStorageBots(

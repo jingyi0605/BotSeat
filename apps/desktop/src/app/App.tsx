@@ -1,6 +1,8 @@
 import { setMicrophoneScope } from "../lib/microphone";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hostBridge } from "../lib/host-bridge";
+import { runDesktopStorageAutoCleanIfDue } from "../lib/desktop-storage-auto-clean";
+import { isLoopbackHost } from "../features/settings/localServiceState";
 import { AccountPreferenceContext, readAppearance, saveAppearance } from "../lib/account-preferences";
 import type { AccountPreferences, EnterpriseEffectivePolicySnapshot } from "../lib/api-client";
 import { EnterpriseWatermarkOverlay } from "../components/EnterpriseWatermarkOverlay";
@@ -140,6 +142,23 @@ function AccountApp() {
   }, [enterprisePolicy?.fileTransfer?.allowClipboardCopy, session?.spaceKind]);
 
   useEffect(() => () => { revision.current++; }, []);
+
+  // Spec 022.1: best-effort throttled desktop local preview-cache & log auto-cleanup.
+  useEffect(() => {
+    if (!desktopHost || session?.mode !== "live") return;
+    const includeLocalStack =
+      session.spaceKind !== "enterprise" && isLoopbackHost(session.serverUrl);
+    const timer = window.setTimeout(() => {
+      void runDesktopStorageAutoCleanIfDue(hostBridge, includeLocalStack);
+    }, 15_000);
+    const interval = window.setInterval(() => {
+      void runDesktopStorageAutoCleanIfDue(hostBridge, includeLocalStack);
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+    };
+  }, [desktopHost, session?.mode, session?.serverUrl, session?.spaceKind]);
 
   const save = useCallback((patch: Partial<AccountPreferences>) => {
     if (session?.mode !== "live") {
