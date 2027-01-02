@@ -1,6 +1,129 @@
+import 'dart:math' as math;
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:flutter/widgets.dart';
+
+/// Host metadata injected by multi-pane tablet containers (right inspector,
+/// master-detail settings) so existing [ShellPage]-based screens embed cleanly
+/// without duplicating code or consuming extra live glass blur slots.
+class EmbeddedPaneHost extends InheritedWidget {
+  const EmbeddedPaneHost({
+    super.key,
+    required super.child,
+    this.embedded = true,
+    this.showBack,
+    this.onBack,
+    this.onClose,
+    this.leadingAccessory,
+    this.applyTopSafeArea = false,
+    this.maxContentWidth,
+    this.onNavigate,
+  });
+
+  final bool embedded;
+  final bool? showBack;
+  final VoidCallback? onBack;
+  final VoidCallback? onClose;
+  final Widget? leadingAccessory;
+  final bool applyTopSafeArea;
+  final double? maxContentWidth;
+
+  /// Optional route interceptor. Returning `true` consumes the navigation inside
+  /// the host pane (e.g. pushing a sub-route into the right inspector stack).
+  final bool Function(String route, Object? arguments)? onNavigate;
+
+  static EmbeddedPaneHost? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<EmbeddedPaneHost>();
+  }
+
+  @override
+  bool updateShouldNotify(EmbeddedPaneHost oldWidget) =>
+      embedded != oldWidget.embedded ||
+      showBack != oldWidget.showBack ||
+      onBack != oldWidget.onBack ||
+      onClose != oldWidget.onClose ||
+      leadingAccessory != oldWidget.leadingAccessory ||
+      applyTopSafeArea != oldWidget.applyTopSafeArea ||
+      maxContentWidth != oldWidget.maxContentWidth ||
+      onNavigate != oldWidget.onNavigate;
+}
+
+/// Touch-friendly 44x44 non-blur icon button for embedded tablet pane headers.
+class PaneHeaderIconButton extends StatefulWidget {
+  const PaneHeaderIconButton({
+    super.key,
+    required this.icon,
+    required this.semanticLabel,
+    required this.onPressed,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String semanticLabel;
+  final VoidCallback? onPressed;
+  final bool active;
+
+  @override
+  State<PaneHeaderIconButton> createState() => _PaneHeaderIconButtonState();
+}
+
+class _PaneHeaderIconButtonState extends State<PaneHeaderIconButton> {
+  bool _hovered = false;
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = BotSeatTheme.of(context).palette;
+    final enabled = widget.onPressed != null;
+    final bg = _pressed
+        ? p.text.withValues(alpha: p.isDark ? 0.16 : 0.10)
+        : (widget.active || _hovered)
+            ? p.text.withValues(alpha: p.isDark ? 0.10 : 0.06)
+            : const Color(0x00000000);
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: widget.semanticLabel,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          onTap: enabled
+              ? () {
+                  playHaptic(HapticEffect.lightTap);
+                  widget.onPressed!();
+                }
+              : null,
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: Center(
+              child: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  widget.icon,
+                  size: 18,
+                  color: enabled ? (widget.active ? p.text : p.text2) : p.faint,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// Shared building blocks for the Step 2 shell screens (auth, account,
 /// directory, sidebar, search, conversation, settings, plugins): a floating
@@ -90,10 +213,107 @@ class _ShellPageState extends State<ShellPage> {
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final layout = ResponsiveScope.of(context);
+    final host = EmbeddedPaneHost.maybeOf(context);
+    final embedded = host?.embedded ?? false;
     final safe = MediaQuery.paddingOf(context);
     final bg =
         widget.background == ShellBackground.grouped ? theme.palette.settingsBackground : theme.palette.background;
     final hasBottom = widget.bottomBar != null;
+    final double? maxBodyWidth = host?.maxContentWidth ?? (layout.isTablet && !embedded ? layout.modalMaxWidth : null);
+
+    Widget wrapBodyWidth(Widget list) {
+      if (maxBodyWidth == null || !maxBodyWidth.isFinite) return list;
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth <= maxBodyWidth) return list;
+          return Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxBodyWidth),
+              child: list,
+            ),
+          );
+        },
+      );
+    }
+
+    if (embedded) {
+      final showBack = host?.showBack ?? false;
+      final onBack = host?.onBack ?? () => Navigator.of(context).maybePop();
+      final onClose = host?.onClose;
+      final s = S.of(context);
+      final topSafe = (host?.applyTopSafeArea ?? false) ? MediaQuery.viewPaddingOf(context).top : 0.0;
+      final bottomPad = hasBottom ? widget.bottomBarHeight + 24 : math.max(safe.bottom, 20.0);
+      return ColoredBox(
+        color: bg,
+        child: Column(
+          children: <Widget>[
+            Container(
+              height: 52 + topSafe,
+              padding: EdgeInsets.fromLTRB(6, topSafe, 6, 0),
+              decoration: BoxDecoration(
+                color: bg,
+                border: Border(bottom: BorderSide(color: p.hairline, width: 0.75)),
+              ),
+              child: Row(
+                children: <Widget>[
+                  if (showBack)
+                    PaneHeaderIconButton(
+                      key: const ValueKey<String>('embedded-pane-back'),
+                      icon: BotSeatIcons.chevronLeft,
+                      semanticLabel: s.back,
+                      onPressed: onBack,
+                    )
+                  else if (host?.leadingAccessory != null)
+                    host!.leadingAccessory!
+                  else
+                    const SizedBox(width: 10),
+                  Expanded(
+                    child: widget.titleWidget ??
+                        Text(
+                          widget.title ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.rowTitle.copyWith(fontSize: 15.5),
+                        ),
+                  ),
+                  for (final item in widget.trailing) item,
+                  if (onClose != null)
+                    PaneHeaderIconButton(
+                      key: const ValueKey<String>('embedded-pane-close'),
+                      icon: BotSeatIcons.close,
+                      semanticLabel: s.close,
+                      onPressed: onClose,
+                    ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fill(
+                    child: wrapBodyWidth(
+                      ListView(
+                        controller: _controller,
+                        padding: EdgeInsets.only(
+                          top: 8 + widget.extraTopPadding,
+                          bottom: bottomPad,
+                        ),
+                        children: widget.children,
+                      ),
+                    ),
+                  ),
+                  if (widget.overlay != null) Positioned.fill(child: widget.overlay!),
+                  if (hasBottom) Positioned(left: 0, right: 0, bottom: 0, child: widget.bottomBar!),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final bottomPad =
         hasBottom ? BotSeatMetrics.contentBottom(safe, barHeight: widget.bottomBarHeight) : safe.bottom + 28;
     Widget? leading = widget.leading;
@@ -107,13 +327,15 @@ class _ShellPageState extends State<ShellPage> {
               child: ScrollEdgeFeather.underBars(
                 context,
                 hasBottomBar: hasBottom,
-                child: ListView(
-                  controller: _controller,
-                  padding: EdgeInsets.only(
-                    top: BotSeatMetrics.contentTop(safe) + widget.extraTopPadding,
-                    bottom: bottomPad,
+                child: wrapBodyWidth(
+                  ListView(
+                    controller: _controller,
+                    padding: EdgeInsets.only(
+                      top: BotSeatMetrics.contentTop(safe) + widget.extraTopPadding,
+                      bottom: bottomPad,
+                    ),
+                    children: widget.children,
                   ),
-                  children: widget.children,
                 ),
               ),
             ),

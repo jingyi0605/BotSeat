@@ -9,6 +9,7 @@ import '../features/updates/app_update_service.dart';
 import '../features/updates/update_indicator.dart';
 import '../design_system/glass_quality_controller.dart';
 import '../design_system/haptics.dart';
+import '../design_system/responsive_layout.dart';
 import '../design_system/theme_tokens.dart';
 import '../l10n/app_strings.dart';
 import 'enterprise_branding.dart';
@@ -1125,12 +1126,14 @@ class _AppDesignHostState extends State<AppDesignHost> {
             : widget.child;
         return GlassQualityScope(
           controller: controller.glassQuality,
-          child: BotAvatarImageScope(
-            version: controller.avatarCacheVersion,
-            resolve: controller.avatarBytesFor,
-            child: BotSeatTheme(
-              data: theme,
-              child: ColoredBox(color: theme.palette.background, child: content),
+          child: ResponsiveScope(
+            child: BotAvatarImageScope(
+              version: controller.avatarCacheVersion,
+              resolve: controller.avatarBytesFor,
+              child: BotSeatTheme(
+                data: theme,
+                child: ColoredBox(color: theme.palette.background, child: content),
+              ),
             ),
           ),
         );

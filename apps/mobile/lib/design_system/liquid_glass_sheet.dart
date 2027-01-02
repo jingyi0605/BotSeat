@@ -7,6 +7,7 @@ import 'glass_budget_guard.dart';
 import 'glass_quality_controller.dart';
 import 'haptics.dart';
 import 'liquid_glass_surface.dart';
+import 'responsive_layout.dart';
 import 'theme_tokens.dart';
 
 /// Presents a spring-physics, multi-detent, draggable liquid glass sheet.
@@ -25,6 +26,7 @@ Future<T?> showLiquidGlassSheet<T>({
   bool isDismissible = true,
   bool showHandle = true,
   bool useRootNavigator = false,
+  double? maxTabletWidth,
   String? barrierLabel,
   RouteSettings? settings,
 }) {
@@ -40,6 +42,7 @@ Future<T?> showLiquidGlassSheet<T>({
       scaleBackground: scaleBackground,
       isDismissible: isDismissible,
       showHandle: showHandle,
+      maxTabletWidth: maxTabletWidth,
       capturedTheme: theme,
       capturedQuality: quality,
       budgetRegistry: registry,
@@ -59,6 +62,7 @@ class LiquidGlassSheetRoute<T> extends PopupRoute<T> {
     required this.isDismissible,
     required this.showHandle,
     required String barrierLabel,
+    this.maxTabletWidth,
     this.capturedTheme,
     this.capturedQuality,
     this.budgetRegistry,
@@ -71,6 +75,7 @@ class LiquidGlassSheetRoute<T> extends PopupRoute<T> {
   final bool scaleBackground;
   final bool isDismissible;
   final bool showHandle;
+  final double? maxTabletWidth;
   final BotSeatThemeData? capturedTheme;
   final GlassQualityData? capturedQuality;
   final GlassBudgetRegistry? budgetRegistry;
@@ -222,23 +227,36 @@ class _LiquidGlassSheetState<T> extends State<_LiquidGlassSheet<T>> with SingleT
             final ext = _extent.value;
             final height = _height * ext.clamp(minD, 1.0);
             final dragDown = ext < minD ? (minD - ext) * _height : 0.0;
-            Widget sheet = SizedBox(
-              height: height,
-              width: constraints.maxWidth,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onVerticalDragStart: _onDragStart,
-                onVerticalDragUpdate: _onDragUpdate,
-                onVerticalDragEnd: _onDragEnd,
-                child: LiquidGlassSurface(
-                  key: const ValueKey<String>('liquid-glass-sheet'),
-                  tier: GlassTier.overlay,
-                  borderRadius: const BorderRadius.vertical(top: Radius.circular(BotSeatMetrics.overlayRadius)),
-                  budgetRegistry: route.budgetRegistry,
-                  qualityOverride: quality?.quality,
-                  debugLabel: 'liquid-glass-sheet',
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: sheetBottomPadding),
+            final isTabletWide = constraints.maxWidth >= BotSeatLayoutMetrics.kMediumBreakpoint;
+            final sheetWidth = isTabletWide
+                ? math.min(constraints.maxWidth - 48, route.maxTabletWidth ?? 560.0)
+                : constraints.maxWidth;
+            final sheetRadius = isTabletWide
+                ? BorderRadius.circular(BotSeatMetrics.overlayRadius)
+                : const BorderRadius.vertical(top: Radius.circular(BotSeatMetrics.overlayRadius));
+            final outerBottomGap = isTabletWide ? math.max(16.0, keyboardBottom > 0 ? keyboardBottom + 12.0 : safeBottom + 16.0) : 0.0;
+            final effectiveHeight = isTabletWide
+                ? math.min(height, math.max(220.0, _height - outerBottomGap - 48.0))
+                : height;
+            Widget sheet = Padding(
+              padding: EdgeInsets.only(bottom: outerBottomGap),
+              child: SizedBox(
+                height: effectiveHeight,
+                width: sheetWidth,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragStart: _onDragStart,
+                  onVerticalDragUpdate: _onDragUpdate,
+                  onVerticalDragEnd: _onDragEnd,
+                  child: LiquidGlassSurface(
+                    key: const ValueKey<String>('liquid-glass-sheet'),
+                    tier: GlassTier.overlay,
+                    borderRadius: sheetRadius,
+                    budgetRegistry: route.budgetRegistry,
+                    qualityOverride: quality?.quality,
+                    debugLabel: 'liquid-glass-sheet',
+                    child: Padding(
+                      padding: EdgeInsets.only(bottom: isTabletWide ? 8 : sheetBottomPadding),
                     child: Column(
                       children: <Widget>[
                         if (route.showHandle)
@@ -259,6 +277,7 @@ class _LiquidGlassSheetState<T> extends State<_LiquidGlassSheet<T>> with SingleT
                         Expanded(child: Builder(builder: route.builder)),
                       ],
                     ),
+                  ),
                   ),
                 ),
               ),
