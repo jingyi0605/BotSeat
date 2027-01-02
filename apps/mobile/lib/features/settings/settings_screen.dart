@@ -136,7 +136,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           key: const ValueKey<String>('settings-calendar'),
           icon: BotSeatIcons.calendar,
           title: s.calendar,
-          subtitle: s.tr('订阅链接与 CalDAV 同步账号', 'Subscriptions and CalDAV accounts'),
+          subtitle: s.tr('与手机系统日历双向同步', 'Two-way sync with device calendar'),
           showChevron: true,
           onTap: () => _push(AppRoutes.calendarSettings),
         ),

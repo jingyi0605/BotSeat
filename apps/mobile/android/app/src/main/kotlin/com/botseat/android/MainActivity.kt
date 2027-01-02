@@ -21,6 +21,7 @@ import java.util.concurrent.Future
 
 class MainActivity : FlutterActivity() {
     private var composerMediaBridge: ComposerMediaBridge? = null
+    private var nativeCalendarBridge: NativeCalendarBridge? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -334,6 +335,14 @@ class MainActivity : FlutterActivity() {
             ComposerMediaBridge.CHANNEL,
         ).setMethodCallHandler(mediaBridge)
 
+        val nativeCalendarChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            NativeCalendarBridge.CHANNEL,
+        )
+        val calendarBridge = NativeCalendarBridge(this, nativeCalendarChannel)
+        nativeCalendarBridge = calendarBridge
+        nativeCalendarChannel.setMethodCallHandler(calendarBridge)
+
         val appUpdateChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             AppUpdateBridge.CHANNEL,
@@ -454,12 +463,17 @@ class MainActivity : FlutterActivity() {
         if (composerMediaBridge?.onRequestPermissionsResult(requestCode, permissions, grantResults) == true) {
             return
         }
+        if (nativeCalendarBridge?.onRequestPermissionsResult(requestCode, permissions, grantResults) == true) {
+            return
+        }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     override fun onDestroy() {
         composerMediaBridge?.dispose()
         composerMediaBridge = null
+        nativeCalendarBridge?.dispose()
+        nativeCalendarBridge = null
         ioExecutor.shutdown()
         super.onDestroy()
     }
