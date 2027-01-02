@@ -11,6 +11,9 @@ use crate::screenbot::capture::DisplayRect;
 pub const MAX_BOTDOCK_ACTIVE_BOTS: usize = 50;
 pub const MAX_BOTDOCK_ROSTER_BOTS: usize = 100;
 pub const CAPSULE_EDGE_MARGIN: i32 = 16;
+/// Vertical overlap between the capsule window and the composer window (both carry transparent
+/// padding for their shadows, mirroring OutcomeGo's `shadowOverlap = 21`).
+pub const COMPOSER_SHADOW_OVERLAP: i32 = 21;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +151,13 @@ pub struct BotDockSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DockComposerAnchor {
+    pub right: bool,
+    pub bottom: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ComputedDockBounds {
     pub x: i32,
     pub y: i32,
@@ -155,6 +165,15 @@ pub struct ComputedDockBounds {
     pub height: i32,
     pub side: DockSide,
     pub composer_anchor: ComposerAnchor,
+}
+
+impl ComputedDockBounds {
+    pub fn composer_anchor_flags(&self) -> DockComposerAnchor {
+        DockComposerAnchor {
+            right: self.side == DockSide::Right,
+            bottom: self.composer_anchor == ComposerAnchor::Above,
+        }
+    }
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -223,7 +242,7 @@ pub fn compute_anchored_bounds(
                 && center_y <= area.y + area.height
         }) {
             let area_mid_x = target_area.x + target_area.width / 2;
-            let side = if center_x >= area_mid_x {
+            let side = if center_x > area_mid_x {
                 DockSide::Right
             } else {
                 DockSide::Left
@@ -250,7 +269,8 @@ pub fn compute_anchored_bounds(
                 target_area.y
             };
 
-            let composer_anchor = if y - target_area.y >= (target_area.height / 2) {
+            let composer_anchor = if (y + clamped_h / 2) > (target_area.y + target_area.height / 2)
+            {
                 ComposerAnchor::Above
             } else {
                 ComposerAnchor::Below
@@ -277,6 +297,88 @@ pub fn compute_anchored_bounds(
         height: clamped_h,
         side: DockSide::Right,
         composer_anchor: ComposerAnchor::Above,
+    }
+}
+
+/// Resolves which horizontal half of its display a capsule rect currently occupies.
+pub fn resolve_dock_side_for_rect(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    displays: &[DisplayRect],
+    primary: DisplayRect,
+) -> DockSide {
+    let center_x = x + width / 2;
+    let center_y = y + height / 2;
+    let area = displays
+        .iter()
+        .copied()
+        .find(|area| {
+            center_x >= area.x
+                && center_x <= area.x + area.width
+                && center_y >= area.y
+                && center_y <= area.y + area.height
+        })
+        .unwrap_or(primary);
+    if center_x > area.x + area.width / 2 {
+        DockSide::Right
+    } else {
+        DockSide::Left
+    }
+}
+
+/// Places the composer window directly against the capsule on the same display, mirroring
+/// OutcomeGo's `placeDockComposer`: right-aligned when the capsule is on the right half,
+/// left-aligned when on the left half, above when in the lower half, and below when in the upper
+/// half, clamped cleanly inside the display work area.
+pub fn place_dock_composer(
+    capsule: &ComputedDockBounds,
+    width: i32,
+    height: i32,
+    displays: &[DisplayRect],
+    primary: DisplayRect,
+) -> ComputedDockBounds {
+    let center_x = capsule.x + capsule.width / 2;
+    let center_y = capsule.y + capsule.height / 2;
+    let area = displays
+        .iter()
+        .copied()
+        .find(|area| {
+            center_x >= area.x
+                && center_x <= area.x + area.width
+                && center_y >= area.y
+                && center_y <= area.y + area.height
+        })
+        .unwrap_or(primary);
+
+    let clamped_w = width.max(44).min(area.width.max(44));
+    let clamped_h = height.max(44).min(area.height.max(44));
+    let anchor = capsule.composer_anchor_flags();
+
+    let raw_x = if anchor.right {
+        capsule.x + capsule.width - clamped_w
+    } else {
+        capsule.x
+    };
+    let raw_y = if anchor.bottom {
+        capsule.y - clamped_h + COMPOSER_SHADOW_OVERLAP
+    } else {
+        capsule.y + capsule.height - COMPOSER_SHADOW_OVERLAP
+    };
+
+    let max_x = area.x + (area.width - clamped_w).max(0);
+    let max_y = area.y + (area.height - clamped_h).max(0);
+    let x = raw_x.clamp(area.x, max_x);
+    let y = raw_y.clamp(area.y, max_y);
+
+    ComputedDockBounds {
+        x,
+        y,
+        width: clamped_w,
+        height: clamped_h,
+        side: capsule.side,
+        composer_anchor: capsule.composer_anchor,
     }
 }
 

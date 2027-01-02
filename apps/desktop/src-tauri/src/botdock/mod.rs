@@ -26,6 +26,7 @@ use crate::screenbot::capture::DisplayRect;
 use crate::window::{
     BOTDOCK_CAPSULE_LABEL, BOTDOCK_COMPOSER_LABEL, BOTDOCK_INVITATION_LABEL, MAIN_WINDOW_LABEL,
     ensure_main_window, ensure_window_in, focus_main_window, query_monitor_work_areas,
+    show_and_focus_overlay_panel, show_overlay_panel_inactive,
 };
 
 use self::global_drag::{
@@ -33,17 +34,18 @@ use self::global_drag::{
     MAX_BOTDOCK_DROP_TOTAL_BYTES, ingest_dropped_paths, resolve_safe_mime, validate_safe_file_name,
 };
 use self::model::{
-    BotDockSettings, BotDockState, BotDockSurface, ComposerAnchor, ComputedDockBounds,
-    SavedDockPosition, SnoozePreset, compute_anchored_bounds, compute_snooze_until,
-    load_botdock_settings, now_unix_ms, save_botdock_settings,
+    BotDockSettings, BotDockState, BotDockSurface, ComputedDockBounds, DockComposerAnchor,
+    DockSide, SavedDockPosition, SnoozePreset, compute_anchored_bounds, compute_snooze_until,
+    load_botdock_settings, now_unix_ms, place_dock_composer, resolve_dock_side_for_rect,
+    save_botdock_settings,
 };
 
-pub const DEFAULT_CAPSULE_WIDTH: i32 = 224;
-pub const DEFAULT_CAPSULE_HEIGHT: i32 = 44;
+pub const DEFAULT_CAPSULE_WIDTH: i32 = 96;
+pub const DEFAULT_CAPSULE_HEIGHT: i32 = 96;
 pub const INVITATION_WIDTH: i32 = 304;
 pub const INVITATION_HEIGHT: i32 = 96;
-pub const COMPOSER_WIDTH: i32 = 368;
-pub const COMPOSER_HEIGHT: i32 = 276;
+pub const COMPOSER_WIDTH: i32 = 364;
+pub const COMPOSER_HEIGHT: i32 = 164;
 
 pub const MENU_ID_OPEN_APP: &str = "botdock.open_app";
 pub const MENU_ID_SNOOZE_5M: &str = "botdock.snooze.5m";
@@ -123,6 +125,8 @@ pub struct BotDockSnapshotView {
     pub state: Option<BotDockState>,
     pub account_epoch: u64,
     pub dropped_files: Vec<BotDockDroppedFilePublic>,
+    pub side: DockSide,
+    pub composer_anchor: Option<DockComposerAnchor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +152,10 @@ struct BotDockInner {
     surface: BotDockSurface,
     capsule_width: i32,
     capsule_height: i32,
+    composer_width: Option<i32>,
+    composer_height: Option<i32>,
+    side: DockSide,
+    composer_anchor: Option<DockComposerAnchor>,
     dropped_files: Vec<DroppedFileSummary>,
     pending_deliveries: HashMap<String, (String, Vec<String>)>,
     drag_active: Option<Arc<AtomicBool>>,
@@ -162,8 +170,8 @@ pub struct BotDockController {
     composer_opened_at: Mutex<Option<Instant>>,
 }
 
-/// Focus losses this soon after the composer opened are ignored.
-const COMPOSER_OPEN_GRACE: Duration = Duration::from_millis(800);
+/// Focus losses this soon after the composer opened are ignored (brief activation churn).
+const COMPOSER_OPEN_GRACE: Duration = Duration::from_millis(200);
 
 /// A capsule click this soon after the composer closed itself on blur is the click that closed it.
 const COMPOSER_BLUR_TOGGLE_WINDOW: Duration = Duration::from_millis(600);
@@ -191,6 +199,10 @@ impl BotDockController {
                 surface: initial_surface,
                 capsule_width: DEFAULT_CAPSULE_WIDTH,
                 capsule_height: DEFAULT_CAPSULE_HEIGHT,
+                composer_width: None,
+                composer_height: None,
+                side: DockSide::Right,
+                composer_anchor: None,
                 dropped_files: Vec::new(),
                 pending_deliveries: HashMap::new(),
                 drag_active: None,
@@ -218,6 +230,8 @@ impl BotDockController {
                     byte_size: f.byte_size,
                 })
                 .collect(),
+            side: guard.side,
+            composer_anchor: guard.composer_anchor,
         })
     }
 
@@ -233,6 +247,52 @@ impl BotDockController {
             g.capsule_width = width.max(44);
             g.capsule_height = height.max(44);
         }
+    }
+
+    pub fn composer_dimensions(&self) -> (i32, i32) {
+        self.inner
+            .lock()
+            .map(|g| {
+                (
+                    g.composer_width.unwrap_or(COMPOSER_WIDTH),
+                    g.composer_height.unwrap_or(COMPOSER_HEIGHT),
+                )
+            })
+            .unwrap_or((COMPOSER_WIDTH, COMPOSER_HEIGHT))
+    }
+
+    pub fn set_composer_dimensions(&self, width: i32, height: i32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.composer_width = Some(width.max(44));
+            g.composer_height = Some(height.max(44));
+        }
+    }
+
+    pub fn has_roster(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.state.as_ref().is_some_and(|s| !s.roster.is_empty()))
+            .unwrap_or(false)
+    }
+
+    pub fn set_side(&self, side: DockSide) -> bool {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.side != side {
+                g.side = side;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_composer_anchor(&self, anchor: Option<DockComposerAnchor>) -> bool {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.composer_anchor != anchor {
+                g.composer_anchor = anchor;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn start_drag_session(&self) -> Arc<AtomicBool> {
@@ -836,37 +896,41 @@ fn ensure_botdock_surface_window(
     Ok(win)
 }
 
-/// Vertical gap between the capsule window and the composer window. Negative because both windows
-/// carry transparent padding for their shadows, so the drawn surfaces still sit close together.
-const COMPOSER_GAP: i32 = -12;
+fn emit_dock_side(app: &AppHandle, side: DockSide) {
+    if let Some(ctrl) = app.try_state::<BotDockController>() {
+        ctrl.set_side(side);
+    }
+    for label in [BOTDOCK_CAPSULE_LABEL, BOTDOCK_INVITATION_LABEL] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.emit("botdock:side", side);
+        }
+    }
+}
 
-/// Places the composer window against the capsule: right edges aligned, above or below it.
-fn composer_window_bounds(
-    capsule: &ComputedDockBounds,
-    width: i32,
-    height: i32,
-    displays: &[DisplayRect],
-    primary: DisplayRect,
-) -> ComputedDockBounds {
-    let y = match capsule.composer_anchor {
-        ComposerAnchor::Above => capsule.y - height - COMPOSER_GAP,
-        ComposerAnchor::Below => capsule.y + capsule.height + COMPOSER_GAP,
-    };
-    compute_anchored_bounds(
-        Some(SavedDockPosition {
-            x: capsule.x + capsule.width - width,
-            y,
-            width,
-        }),
-        width,
-        height,
-        displays,
-        primary,
-    )
+fn emit_composer_anchor(app: &AppHandle, anchor: Option<DockComposerAnchor>) {
+    let changed = app
+        .try_state::<BotDockController>()
+        .map(|ctrl| ctrl.set_composer_anchor(anchor))
+        .unwrap_or(true);
+    if !changed {
+        return;
+    }
+    if let Some(capsule) = app.get_webview_window(BOTDOCK_CAPSULE_LABEL) {
+        let _ = capsule.emit("botdock:composer-anchor", anchor);
+    }
+}
+
+fn emit_composer_visible(app: &AppHandle, visible: bool) {
+    if let Some(composer) = app.get_webview_window(BOTDOCK_COMPOSER_LABEL) {
+        let _ = composer.emit("botdock:surface-visible", visible);
+    }
 }
 
 /// Synchronizes visibility AND real multi-monitor anchored positions for all three BotDock surfaces.
-/// Only focuses `botdock-composer` when transitioning INTO `Composer` so state updates never steal focus.
+/// Mirrors OutcomeGo: shows panels via non-activating ordering (`orderFrontRegardless` +
+/// `makeKeyAndOrderFront:nil` on macOS) so clicking the capsule from any window, Space, or
+/// full-screen app opens and focuses the composer right in place without switching back to the
+/// main window's Space.
 pub fn sync_botdock_surface_windows(
     app: &AppHandle,
     prefs: &PrefsStore,
@@ -878,13 +942,27 @@ pub fn sync_botdock_surface_windows(
     let show_composer = surface == BotDockSurface::Composer;
 
     let (displays, primary) = query_monitor_work_areas(app);
-    let (cap_w, cap_h, saved_pos, is_dragging) = app
+    let (cap_w, cap_h, saved_pos, is_dragging, has_roster, (comp_w, comp_h)) = app
         .try_state::<BotDockController>()
         .map(|c| {
             let (w, h, p) = c.capsule_dimensions();
-            (w, h, p, c.is_dragging())
+            (
+                w,
+                h,
+                p,
+                c.is_dragging(),
+                c.has_roster(),
+                c.composer_dimensions(),
+            )
         })
-        .unwrap_or((DEFAULT_CAPSULE_WIDTH, DEFAULT_CAPSULE_HEIGHT, None, false));
+        .unwrap_or((
+            DEFAULT_CAPSULE_WIDTH,
+            DEFAULT_CAPSULE_HEIGHT,
+            None,
+            false,
+            false,
+            (COMPOSER_WIDTH, COMPOSER_HEIGHT),
+        ));
 
     let capsule_bounds = compute_anchored_bounds(saved_pos, cap_w, cap_h, &displays, primary);
 
@@ -902,14 +980,30 @@ pub fn sync_botdock_surface_windows(
                 capsule_bounds.width as f64,
                 capsule_bounds.height as f64,
             )));
-            // Never snap the capsule back while the user is actively dragging it
+            // Never snap the capsule or flip its side back while the user is actively dragging it
             if !is_dragging {
                 let _ = win.set_position(Position::Logical(LogicalPosition::new(
                     capsule_bounds.x as f64,
                     capsule_bounds.y as f64,
                 )));
+                emit_dock_side(app, capsule_bounds.side);
             }
-            let _ = win.show();
+            if !win.is_visible().unwrap_or(false) {
+                show_overlay_panel_inactive(&win);
+            }
+        }
+        // Pre-warm the hidden composer window (like OutcomeGo's warmSurfaces) so clicking the
+        // capsule from any window/full-screen app opens the dialog instantaneously.
+        if has_roster && app.get_webview_window(BOTDOCK_COMPOSER_LABEL).is_none() {
+            let _ = ensure_botdock_surface_window(
+                app,
+                prefs,
+                BOTDOCK_COMPOSER_LABEL,
+                "composer",
+                true,
+                comp_w as f64,
+                comp_h as f64,
+            );
         }
     } else if let Some(win) = app.get_webview_window(BOTDOCK_CAPSULE_LABEL) {
         let _ = win.hide();
@@ -941,7 +1035,10 @@ pub fn sync_botdock_surface_windows(
                 inv_bounds.x as f64,
                 inv_bounds.y as f64,
             )));
-            let _ = win.show();
+            emit_dock_side(app, capsule_bounds.side);
+            if !win.is_visible().unwrap_or(false) {
+                show_overlay_panel_inactive(&win);
+            }
         }
     } else if let Some(win) = app.get_webview_window(BOTDOCK_INVITATION_LABEL) {
         let _ = win.hide();
@@ -954,35 +1051,41 @@ pub fn sync_botdock_surface_windows(
             BOTDOCK_COMPOSER_LABEL,
             "composer",
             true,
-            COMPOSER_WIDTH as f64,
-            COMPOSER_HEIGHT as f64,
+            comp_w as f64,
+            comp_h as f64,
         ) {
-            // A composer that already sized itself to its panel keeps that size.
-            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
-            let (comp_w, comp_h) = match (win.is_visible(), win.outer_size()) {
-                (Ok(true), Ok(size)) => (
-                    (size.width as f64 / scale).round() as i32,
-                    (size.height as f64 / scale).round() as i32,
-                ),
-                _ => (COMPOSER_WIDTH, COMPOSER_HEIGHT),
-            };
             let comp_bounds =
-                composer_window_bounds(&capsule_bounds, comp_w, comp_h, &displays, primary);
+                place_dock_composer(&capsule_bounds, comp_w, comp_h, &displays, primary);
+            let _ = win.set_size(Size::Logical(LogicalSize::new(
+                comp_bounds.width as f64,
+                comp_bounds.height as f64,
+            )));
             let _ = win.set_position(Position::Logical(LogicalPosition::new(
                 comp_bounds.x as f64,
                 comp_bounds.y as f64,
             )));
-            let _ = win.show();
-            // Focus ONLY when entering Composer — never repeatedly on snapshot refresh ticks!
+            emit_composer_anchor(app, Some(capsule_bounds.composer_anchor_flags()));
+            // Focus ONLY when entering Composer — never repeatedly on snapshot refresh ticks, and
+            // never activate NSApp (which would switch Spaces back to the main window on macOS).
             if prev_surface != BotDockSurface::Composer {
+                emit_composer_visible(app, true);
                 if let Some(ctrl) = app.try_state::<BotDockController>() {
                     ctrl.note_composer_opened();
                 }
-                let _ = win.set_focus();
+                show_and_focus_overlay_panel(&win);
+            } else if !win.is_visible().unwrap_or(false) {
+                emit_composer_visible(app, true);
+                show_overlay_panel_inactive(&win);
             }
         }
-    } else if let Some(win) = app.get_webview_window(BOTDOCK_COMPOSER_LABEL) {
-        let _ = win.hide();
+    } else {
+        if let Some(win) = app.get_webview_window(BOTDOCK_COMPOSER_LABEL) {
+            if prev_surface == BotDockSurface::Composer || win.is_visible().unwrap_or(false) {
+                emit_composer_visible(app, false);
+                let _ = win.hide();
+            }
+        }
+        emit_composer_anchor(app, None);
     }
 }
 
@@ -1147,9 +1250,10 @@ pub fn botdock_resize(
     let (displays, primary) = query_monitor_work_areas(&app);
     if window.label() == BOTDOCK_COMPOSER_LABEL {
         // The composer window follows its panel, kept against the capsule on the same side.
+        controller.set_composer_dimensions(width, height);
         let (cap_w, cap_h, saved_pos) = controller.capsule_dimensions();
         let capsule = compute_anchored_bounds(saved_pos, cap_w, cap_h, &displays, primary);
-        let bounds = composer_window_bounds(&capsule, width, height, &displays, primary);
+        let bounds = place_dock_composer(&capsule, width, height, &displays, primary);
         let _ = window.set_size(Size::Logical(LogicalSize::new(
             bounds.width as f64,
             bounds.height as f64,
@@ -1158,6 +1262,9 @@ pub fn botdock_resize(
             bounds.x as f64,
             bounds.y as f64,
         )));
+        if controller.current_surface() == BotDockSurface::Composer {
+            emit_composer_anchor(&app, Some(capsule.composer_anchor_flags()));
+        }
         return Ok(bounds);
     }
     let snap = controller.snapshot()?;
@@ -1169,11 +1276,23 @@ pub fn botdock_resize(
         bounds.width as f64,
         bounds.height as f64,
     )));
-    if window.label() == BOTDOCK_CAPSULE_LABEL {
+    if window.label() == BOTDOCK_CAPSULE_LABEL && !controller.is_dragging() {
         let _ = window.set_position(Position::Logical(LogicalPosition::new(
             bounds.x as f64,
             bounds.y as f64,
         )));
+        emit_dock_side(&app, bounds.side);
+        if controller.current_surface() == BotDockSurface::Composer {
+            let (comp_w, comp_h) = controller.composer_dimensions();
+            let comp_bounds = place_dock_composer(&bounds, comp_w, comp_h, &displays, primary);
+            if let Some(comp_win) = app.get_webview_window(BOTDOCK_COMPOSER_LABEL) {
+                let _ = comp_win.set_position(Position::Logical(LogicalPosition::new(
+                    comp_bounds.x as f64,
+                    comp_bounds.y as f64,
+                )));
+            }
+            emit_composer_anchor(&app, Some(bounds.composer_anchor_flags()));
+        }
     }
     Ok(bounds)
 }
@@ -1207,6 +1326,11 @@ pub async fn botdock_open(
 ) -> DesktopResult<()> {
     ensure_window_in(&window, ALL_BOTDOCK_LABELS, "botdock_open")?;
     if let Some(id) = bot_id {
+        if controller.current_surface() == BotDockSurface::Composer {
+            if let Ok((prev, next)) = controller.close_composer() {
+                sync_botdock_surface_windows(&app, &prefs, next, prev);
+            }
+        }
         focus_main_window(&app);
         if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = main_win.emit(
@@ -1222,8 +1346,18 @@ pub async fn botdock_open(
 }
 
 #[tauri::command]
-pub fn botdock_open_goals(window: WebviewWindow, app: AppHandle) -> DesktopResult<()> {
+pub fn botdock_open_goals(
+    window: WebviewWindow,
+    app: AppHandle,
+    controller: State<'_, BotDockController>,
+    prefs: State<'_, PrefsStore>,
+) -> DesktopResult<()> {
     ensure_window_in(&window, ALL_BOTDOCK_LABELS, "botdock_open_goals")?;
+    if controller.current_surface() == BotDockSurface::Composer {
+        if let Ok((prev, next)) = controller.close_composer() {
+            sync_botdock_surface_windows(&app, &prefs, next, prev);
+        }
+    }
     focus_main_window(&app);
     if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = main_win.emit(
@@ -1235,8 +1369,18 @@ pub fn botdock_open_goals(window: WebviewWindow, app: AppHandle) -> DesktopResul
 }
 
 #[tauri::command]
-pub fn botdock_focus_app(window: WebviewWindow, app: AppHandle) -> DesktopResult<()> {
+pub fn botdock_focus_app(
+    window: WebviewWindow,
+    app: AppHandle,
+    controller: State<'_, BotDockController>,
+    prefs: State<'_, PrefsStore>,
+) -> DesktopResult<()> {
     ensure_window_in(&window, ALL_BOTDOCK_LABELS, "botdock_focus_app")?;
+    if controller.current_surface() == BotDockSurface::Composer {
+        if let Ok((prev, next)) = controller.close_composer() {
+            sync_botdock_surface_windows(&app, &prefs, next, prev);
+        }
+    }
     focus_main_window(&app);
     Ok(())
 }
@@ -1367,7 +1511,9 @@ pub async fn botdock_reply_delivery(
 }
 
 /// Starts smooth 8ms cursor polling drag on `botdock-capsule` (30s safety timeout;
-/// avoids Windows titlebar drag system menu glitches).
+/// avoids Windows titlebar drag system menu glitches). Mirrors OutcomeGo by refusing to drag
+/// while expanded (composer / invitation open) and dynamically mirroring the mascot side as it
+/// crosses the display midpoint.
 #[tauri::command]
 pub fn botdock_drag_start(
     window: WebviewWindow,
@@ -1377,9 +1523,14 @@ pub fn botdock_drag_start(
     offset_y: f64,
 ) -> DesktopResult<()> {
     ensure_window_in(&window, &[BOTDOCK_CAPSULE_LABEL], "botdock_drag_start")?;
+    if controller.current_surface() != BotDockSurface::Compact {
+        return Ok(());
+    }
     let flag = controller.start_drag_session();
     let started = Instant::now();
     let cap_win = window.clone();
+    let (cap_w, cap_h, _) = controller.capsule_dimensions();
+    let (displays, primary) = query_monitor_work_areas(&app);
 
     tauri::async_runtime::spawn(async move {
         while flag.load(Ordering::Relaxed)
@@ -1391,6 +1542,19 @@ pub fn botdock_drag_start(
                 let next_y = (cursor.y / scale) - offset_y;
                 let _ =
                     cap_win.set_position(Position::Logical(LogicalPosition::new(next_x, next_y)));
+                let side = resolve_dock_side_for_rect(
+                    next_x.round() as i32,
+                    next_y.round() as i32,
+                    cap_w,
+                    cap_h,
+                    &displays,
+                    primary,
+                );
+                if let Some(ctrl) = app.try_state::<BotDockController>() {
+                    if ctrl.set_side(side) {
+                        let _ = cap_win.emit("botdock:side", side);
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(DRAG_POLL_INTERVAL_MS)).await;
         }
@@ -1445,6 +1609,7 @@ pub fn botdock_drag_end(
         bounds.x as f64,
         bounds.y as f64,
     )));
+    emit_dock_side(&app, bounds.side);
     Ok(bounds)
 }
 
@@ -1877,6 +2042,80 @@ mod tests {
         assert!(
             ctrl.accept_inline_raw_file("overflow.txt", b"too-many".to_vec())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn places_composer_aligned_to_capsule_quadrant_and_caches_measured_dimensions() {
+        let primary = DisplayRect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+
+        // Bottom-right capsule -> composer above, right-aligned, shadow overlap = 21
+        let bottom_right = compute_anchored_bounds(
+            Some(SavedDockPosition {
+                x: 860,
+                y: 700,
+                width: 96,
+            }),
+            96,
+            96,
+            &[primary],
+            primary,
+        );
+        assert_eq!(
+            bottom_right.composer_anchor_flags(),
+            DockComposerAnchor {
+                right: true,
+                bottom: true
+            }
+        );
+        let placed_br = place_dock_composer(&bottom_right, 356, 164, &[primary], primary);
+        assert_eq!(placed_br.x, bottom_right.x + bottom_right.width - 356);
+        assert_eq!(placed_br.y, bottom_right.y - 164 + 21);
+
+        // Top-left capsule -> composer below, left-aligned, shadow overlap = 21
+        let top_left = compute_anchored_bounds(
+            Some(SavedDockPosition {
+                x: 40,
+                y: 40,
+                width: 96,
+            }),
+            96,
+            96,
+            &[primary],
+            primary,
+        );
+        assert_eq!(
+            top_left.composer_anchor_flags(),
+            DockComposerAnchor {
+                right: false,
+                bottom: false
+            }
+        );
+        let placed_tl = place_dock_composer(&top_left, 356, 164, &[primary], primary);
+        assert_eq!(placed_tl.x, top_left.x);
+        assert_eq!(placed_tl.y, top_left.y + top_left.height - 21);
+
+        // Controller caches real composer size and anchor state
+        let dir = tempdir().unwrap();
+        let ctrl = BotDockController::new(dir.path().join("botdock-settings.json"));
+        ctrl.set_composer_dimensions(364, 172);
+        assert_eq!(ctrl.composer_dimensions(), (364, 172));
+        ctrl.set_composer_anchor(Some(DockComposerAnchor {
+            right: false,
+            bottom: true,
+        }));
+        let snap = ctrl.snapshot().unwrap();
+        assert_eq!(
+            snap.composer_anchor,
+            Some(DockComposerAnchor {
+                right: false,
+                bottom: true
+            })
         );
     }
 }
