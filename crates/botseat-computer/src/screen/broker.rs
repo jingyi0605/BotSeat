@@ -280,7 +280,10 @@ pub struct ScreenBroker {
     used_slots: Mutex<BTreeSet<u16>>,
     launching: Mutex<BTreeMap<String, Arc<LaunchWaiter>>>,
     desktops_cgroup_dir: PathBuf,
-    slot_memory_max_bytes: u64,
+    default_slot_memory_max_bytes: u64,
+    slot_memory_max_bytes: AtomicU64,
+    /// Per-slot CPU limit in millicores (`0` = unlimited).
+    slot_cpu_limit_millicores: AtomicU64,
     spawn_real_desktop: bool,
     viewer_public_port_base: u16,
 }
@@ -312,7 +315,9 @@ impl ScreenBroker {
             used_slots: Mutex::new(BTreeSet::new()),
             launching: Mutex::new(BTreeMap::new()),
             desktops_cgroup_dir,
-            slot_memory_max_bytes,
+            default_slot_memory_max_bytes: slot_memory_max_bytes,
+            slot_memory_max_bytes: AtomicU64::new(slot_memory_max_bytes),
+            slot_cpu_limit_millicores: AtomicU64::new(0),
             spawn_real_desktop,
             viewer_public_port_base,
         }
@@ -320,6 +325,53 @@ impl ScreenBroker {
 
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub fn desktops_cgroup_dir(&self) -> &Path {
+        &self.desktops_cgroup_dir
+    }
+
+    pub fn default_slot_memory_max_bytes(&self) -> u64 {
+        self.default_slot_memory_max_bytes
+    }
+
+    pub fn slot_memory_max_bytes(&self) -> u64 {
+        self.slot_memory_max_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn slot_cpu_limit_cores(&self) -> Option<f64> {
+        let mc = self.slot_cpu_limit_millicores.load(Ordering::Acquire);
+        if mc == 0 {
+            None
+        } else {
+            Some(mc as f64 / 1000.0)
+        }
+    }
+
+    /// Dynamically update the per-slot memory and CPU limits used for newly spawned desktops.
+    /// Passing `None` for memory restores the initial default slot memory budget.
+    pub fn set_slot_resource_limits(
+        &self,
+        slot_memory_max_bytes: Option<u64>,
+        slot_cpu_limit_cores: Option<f64>,
+    ) {
+        let next_mem = slot_memory_max_bytes.unwrap_or(self.default_slot_memory_max_bytes);
+        self.slot_memory_max_bytes
+            .store(next_mem, Ordering::Release);
+        let mc = slot_cpu_limit_cores
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map(|c| (c * 1000.0).round().max(100.0) as u64)
+            .unwrap_or(0);
+        self.slot_cpu_limit_millicores.store(mc, Ordering::Release);
+    }
+
+    pub fn active_bot_ids(&self) -> Vec<String> {
+        self.slots
+            .lock()
+            .expect("screen slots mutex poisoned")
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Bot IDs that currently have an active human VNC viewer or active human takeover lease
@@ -560,9 +612,12 @@ impl ScreenBroker {
         let prepared_cgroup = match prepare_desktop_slot_cgroup(
             &self.desktops_cgroup_dir,
             bot_id,
-            self.slot_memory_max_bytes,
+            self.slot_memory_max_bytes(),
         ) {
             Ok(cg) => {
+                if let Some(cpu_cores) = self.slot_cpu_limit_cores() {
+                    let _ = crate::init::cgroup::apply_cgroup_cpu_limit(&cg.dir, Some(cpu_cores));
+                }
                 info!(
                     bot_id,
                     cgroup = %cg.dir.display(),
@@ -1894,6 +1949,16 @@ mod tests {
         assert_eq!(reaped, vec!["bot-idle".to_owned()]);
         assert!(broker.get_screen("bot-idle").is_none());
         assert!(broker.get_screen("bot-human").is_some());
+
+        let default_mem = broker.default_slot_memory_max_bytes();
+        broker.set_slot_resource_limits(Some(2 * 1024 * 1024 * 1024), Some(2.5));
+        assert_eq!(broker.slot_memory_max_bytes(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(broker.slot_cpu_limit_cores(), Some(2.5));
+
+        // Resetting to None restores the default memory budget and clears CPU cap.
+        broker.set_slot_resource_limits(None, None);
+        assert_eq!(broker.slot_memory_max_bytes(), default_mem);
+        assert_eq!(broker.slot_cpu_limit_cores(), None);
     }
 
     #[test]

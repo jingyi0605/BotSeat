@@ -3,6 +3,7 @@
 //! and controlled host machine grants (`FP-056`).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use axum::Json;
@@ -26,9 +27,65 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
+use crate::spec007::docker_resources::{
+    StoredDockerConfig, apply_docker_resource_limits, inspect_docker_resources,
+    validate_docker_config,
+};
 use crate::state::AppState;
 
 const DEFAULT_SEEDED_COMPUTER_NAME: &str = "Default Computer";
+const MIN_COMPUTER_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_COMPUTER_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024 * 1024;
+const MIN_COMPUTER_CPU_LIMIT_CORES: f64 = 0.5;
+const MAX_COMPUTER_CPU_LIMIT_CORES: f64 = 256.0;
+
+static COMPUTER_ADMIN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn computer_admin_http_client() -> &'static reqwest::Client {
+    COMPUTER_ADMIN_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .pool_max_idle_per_host(8)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredComputerResourceLimits {
+    #[serde(default)]
+    pub cpu_limit_cores: Option<f64>,
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutComputerResourcesRequest {
+    #[serde(default)]
+    pub cpu_limit_cores: Option<f64>,
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
+    pub docker_config: Option<Option<StoredDockerConfig>>,
+}
+
+fn read_stored_resource_limits(capabilities: &Value) -> Option<StoredComputerResourceLimits> {
+    capabilities
+        .get("resourceLimits")
+        .and_then(|v| serde_json::from_value::<StoredComputerResourceLimits>(v.clone()).ok())
+}
+
+fn read_stored_docker_config(capabilities: &Value) -> Option<StoredDockerConfig> {
+    capabilities
+        .get("dockerConfig")
+        .and_then(|v| serde_json::from_value::<StoredDockerConfig>(v.clone()).ok())
+        .map(StoredDockerConfig::normalized)
+        .filter(|cfg| !cfg.is_empty())
+}
 
 /// Idempotently seed a default personal `computers` row from `BOTSEAT_COMPUTER_URL` for
 /// `owner_user_id` when that personal owner has zero registered computers yet.
@@ -238,6 +295,10 @@ pub struct PublicComputerView {
     pub notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer_port_base: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_limits: Option<StoredComputerResourceLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker_config: Option<StoredDockerConfig>,
     pub image_ref: Option<String>,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
 }
@@ -257,11 +318,26 @@ impl PublicComputerView {
             .and_then(|v| v.as_u64())
             .and_then(|p| u16::try_from(p).ok())
             .filter(|&p| p > 0);
-        // Enterprise frontend MUST NEVER see internal endpointUrl/baseUrl or controlToken!
+        let resource_limits = read_stored_resource_limits(&c.capabilities);
+        let docker_config = if is_enterprise {
+            None
+        } else {
+            read_stored_docker_config(&c.capabilities)
+        };
+        // Enterprise frontend MUST NEVER see internal endpointUrl/baseUrl, controlToken, or dockerConfig!
         let visible_url = if is_enterprise {
             None
         } else {
             Some(c.base_url)
+        };
+        let visible_capabilities = if is_enterprise {
+            let mut caps = c.capabilities;
+            if let Some(obj) = caps.as_object_mut() {
+                obj.remove("dockerConfig");
+            }
+            caps
+        } else {
+            c.capabilities
         };
         Self {
             id: c.id,
@@ -273,12 +349,14 @@ impl PublicComputerView {
             base_url: visible_url.clone(),
             endpoint_url: visible_url,
             control_epoch: c.control_epoch,
-            capabilities: c.capabilities,
+            capabilities: visible_capabilities,
             browser_profile_mode: c.browser_profile_mode,
             is_default: c.role == ComputerRole::Default,
             bound_bot_count,
             notes,
             viewer_port_base,
+            resource_limits,
+            docker_config,
             image_ref: c.image_ref,
             last_heartbeat_at: c.last_heartbeat_at,
         }
@@ -883,6 +961,341 @@ pub async fn test_execution_environment(
         "latencyMs": latency_ms,
         "error": error,
         "lifecycleState": updated.map(|u| u.lifecycle_state.as_str()),
+    })))
+}
+
+async fn query_computer_resources_runtime(state: &AppState, comp: &Computer) -> Value {
+    let client = computer_admin_http_client();
+    let base = comp.base_url.trim_end_matches('/');
+    let token = resolve_computer_token(state, comp);
+
+    let mut req = client.get(format!("{base}/v1/system/resources"));
+    if let Some(tok) = token.as_deref() {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(mut body) = resp.json::<Value>().await {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("online".to_owned(), json!(true));
+                }
+                return body;
+            }
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            // Older computer image without `/v1/system/resources`: fall back to `/v1/system/telemetry`
+            // so the UI still displays current container memory ceiling honestly.
+            let mut t_req = client.get(format!("{base}/v1/system/telemetry"));
+            if let Some(tok) = token.as_deref() {
+                t_req = t_req.bearer_auth(tok);
+            }
+            if let Ok(t_resp) = t_req.send().await
+                && t_resp.status().is_success()
+                && let Ok(t_body) = t_resp.json::<Value>().await
+            {
+                let mem_total = t_body
+                    .get("resources")
+                    .and_then(|r| r.get("memoryTotalBytes"))
+                    .and_then(|v| v.as_u64());
+                return json!({
+                    "online": true,
+                    "hostCpuCores": null,
+                    "hostMemoryBytes": null,
+                    "containerCpuLimitCores": null,
+                    "containerMemoryLimitBytes": mem_total,
+                    "effectiveCpuLimitCores": null,
+                    "effectiveMemoryLimitBytes": mem_total,
+                    "cgroupWritable": false,
+                    "applyState": "unsupported",
+                    "applyMessage": "The connected computer runtime does not expose /v1/system/resources yet; upgrade the cloud computer image to apply limits live.",
+                });
+            }
+        }
+        _ => {}
+    }
+
+    json!({
+        "online": false,
+        "hostCpuCores": null,
+        "hostMemoryBytes": null,
+        "containerCpuLimitCores": null,
+        "containerMemoryLimitBytes": null,
+        "effectiveCpuLimitCores": null,
+        "effectiveMemoryLimitBytes": null,
+        "cgroupWritable": false,
+        "applyState": "pending",
+        "applyMessage": "Cloud computer is currently unreachable; saved limits will be synced once it is online.",
+    })
+}
+
+async fn push_computer_resources_runtime(
+    state: &AppState,
+    comp: &Computer,
+    limits: &StoredComputerResourceLimits,
+) -> Value {
+    let client = computer_admin_http_client();
+    let base = comp.base_url.trim_end_matches('/');
+    let token = resolve_computer_token(state, comp);
+
+    let mut req = client
+        .put(format!("{base}/v1/system/resources"))
+        .json(&json!({
+            "cpuLimitCores": limits.cpu_limit_cores,
+            "memoryLimitBytes": limits.memory_limit_bytes,
+        }));
+    if let Some(tok) = token.as_deref() {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(mut body) = resp.json::<Value>().await {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("online".to_owned(), json!(true));
+                }
+                return body;
+            }
+            json!({
+                "online": true,
+                "cgroupWritable": false,
+                "applyState": "applied",
+                "applyMessage": null,
+            })
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            query_computer_resources_runtime(state, comp).await
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let msg = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| format!("Computer returned HTTP {}", status.as_u16()));
+            json!({
+                "online": true,
+                "cgroupWritable": false,
+                "applyState": "error",
+                "applyMessage": msg,
+            })
+        }
+        Err(_) => json!({
+            "online": false,
+            "cgroupWritable": false,
+            "applyState": "pending",
+            "applyMessage": "Saved on server; cloud computer is currently unreachable.",
+        }),
+    }
+}
+
+/// `GET /api/execution-environments/{id}/resources`
+pub async fn get_execution_environment_resources(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = ComputersRepo::new(state.pool.clone());
+    let comp = repo
+        .get_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("computer_not_found", "Computer not found"))?;
+    if comp.owner_user_id != auth.user_id {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "Not owner of this computer",
+        ));
+    }
+    let stored = read_stored_resource_limits(&comp.capabilities);
+    let stored_docker = if state.config.is_enterprise() {
+        None
+    } else {
+        read_stored_docker_config(&comp.capabilities)
+    };
+    let runtime = query_computer_resources_runtime(&state, &comp).await;
+    let runtime_container_id = runtime.get("containerId").and_then(Value::as_str);
+    let docker = if state.config.is_enterprise() {
+        Value::Null
+    } else {
+        let info =
+            inspect_docker_resources(stored_docker.as_ref(), runtime_container_id, &comp.base_url)
+                .await;
+        serde_json::to_value(info).unwrap_or(Value::Null)
+    };
+    let (cpu_limit_cores, memory_limit_bytes, updated_at) = if let Some(s) = stored.as_ref() {
+        // Explicit server-stored record (including `null` for unlimited) takes precedence over
+        // potentially stale runtime values.
+        (
+            s.cpu_limit_cores,
+            s.memory_limit_bytes,
+            s.updated_at.map(|ts| json!(ts)).unwrap_or(Value::Null),
+        )
+    } else {
+        (
+            runtime
+                .get("cpuLimitCores")
+                .and_then(|v| v.as_f64())
+                .or_else(|| docker.get("cpuCores").and_then(|v| v.as_f64())),
+            runtime
+                .get("memoryLimitBytes")
+                .and_then(|v| v.as_u64())
+                .or_else(|| docker.get("memoryBytes").and_then(|v| v.as_u64())),
+            runtime.get("updatedAt").cloned().unwrap_or(Value::Null),
+        )
+    };
+
+    Ok(Json(json!({
+        "computerId": comp.id,
+        "cpuLimitCores": cpu_limit_cores,
+        "memoryLimitBytes": memory_limit_bytes,
+        "updatedAt": updated_at,
+        "editable": !state.config.is_enterprise(),
+        "dockerConfig": stored_docker,
+        "docker": docker,
+        "runtime": runtime,
+    })))
+}
+
+/// `PUT /api/execution-environments/{id}/resources` (Personal only; 403 in enterprise)
+pub async fn put_execution_environment_resources(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PutComputerResourcesRequest>,
+) -> ApiResult<Json<Value>> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_computer_crud_forbidden",
+            "Personal computer modification is disabled in enterprise spaces",
+        ));
+    }
+    if let Some(cpu) = req.cpu_limit_cores
+        && (!cpu.is_finite()
+            || !(MIN_COMPUTER_CPU_LIMIT_CORES..=MAX_COMPUTER_CPU_LIMIT_CORES).contains(&cpu))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_resource_limits",
+            format!(
+                "cpuLimitCores must be between {MIN_COMPUTER_CPU_LIMIT_CORES} and {MAX_COMPUTER_CPU_LIMIT_CORES} (or null for unlimited)"
+            ),
+        ));
+    }
+    if let Some(mem) = req.memory_limit_bytes
+        && !(MIN_COMPUTER_MEMORY_LIMIT_BYTES..=MAX_COMPUTER_MEMORY_LIMIT_BYTES).contains(&mem)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_resource_limits",
+            "memoryLimitBytes must be between 512 MiB and 512 GiB (or null for container default)",
+        ));
+    }
+    let normalized_docker_patch = match req.docker_config {
+        Some(Some(raw)) => {
+            let norm = raw.normalized();
+            validate_docker_config(&norm)
+                .map_err(|msg| ApiError::bad_request("invalid_docker_config", msg))?;
+            Some(Some(norm))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+
+    let repo = ComputersRepo::new(state.pool.clone());
+    let existing = repo
+        .get_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("computer_not_found", "Computer not found"))?;
+    if existing.owner_user_id != auth.user_id {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "Not owner of this computer",
+        ));
+    }
+
+    let next_limits = StoredComputerResourceLimits {
+        cpu_limit_cores: req.cpu_limit_cores.map(|v| (v * 100.0).round() / 100.0),
+        memory_limit_bytes: req.memory_limit_bytes,
+        updated_at: Some(Utc::now()),
+    };
+
+    let effective_docker_cfg = match normalized_docker_patch {
+        Some(Some(cfg)) if !cfg.is_empty() => Some(cfg),
+        Some(_) => None,
+        None => read_stored_docker_config(&existing.capabilities),
+    };
+
+    let mut caps_map = match existing.capabilities.clone() {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    caps_map.insert(
+        "resourceLimits".to_owned(),
+        serde_json::to_value(&next_limits).unwrap_or_else(|_| json!({})),
+    );
+    match &effective_docker_cfg {
+        Some(cfg) => {
+            caps_map.insert(
+                "dockerConfig".to_owned(),
+                serde_json::to_value(cfg).unwrap_or_else(|_| json!({})),
+            );
+        }
+        None => {
+            caps_map.remove("dockerConfig");
+        }
+    }
+    let updated_caps = Value::Object(caps_map);
+
+    let updated = repo
+        .update_computer(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&updated_caps),
+            None,
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("computer_not_found", "Computer not found"))?;
+
+    // Probe containerId once if containerName wasn't explicitly configured.
+    let discovered_container_id = if effective_docker_cfg
+        .as_ref()
+        .and_then(|c| c.container_name.as_deref())
+        .is_none()
+    {
+        query_computer_resources_runtime(&state, &updated)
+            .await
+            .get("containerId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    // 1. Apply live Docker container limits (`docker update`) + Compose YAML first so the container
+    //    cgroup reflects the new ceiling immediately before `botseat-computer` refreshes its view.
+    let docker_view = apply_docker_resource_limits(
+        effective_docker_cfg.as_ref(),
+        discovered_container_id.as_deref(),
+        &updated.base_url,
+        next_limits.cpu_limit_cores,
+        next_limits.memory_limit_bytes,
+    )
+    .await;
+
+    // 2. Push updated limits to `botseat-computer` so telemetry cache invalidates & slot budgets sync.
+    let runtime = push_computer_resources_runtime(&state, &updated, &next_limits).await;
+
+    Ok(Json(json!({
+        "computerId": updated.id,
+        "cpuLimitCores": next_limits.cpu_limit_cores,
+        "memoryLimitBytes": next_limits.memory_limit_bytes,
+        "updatedAt": next_limits.updated_at,
+        "editable": true,
+        "dockerConfig": effective_docker_cfg,
+        "docker": docker_view,
+        "runtime": runtime,
     })))
 }
 

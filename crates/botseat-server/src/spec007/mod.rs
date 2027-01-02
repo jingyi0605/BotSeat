@@ -2,6 +2,7 @@
 
 pub mod acp_admission;
 pub mod browser_network;
+pub mod docker_resources;
 pub mod execution_environment;
 pub mod network_policy;
 pub mod screen_routes;
@@ -122,6 +123,11 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/execution-environments/{id}/test",
             post(execution_environment::test_execution_environment),
+        )
+        .route(
+            "/api/execution-environments/{id}/resources",
+            get(execution_environment::get_execution_environment_resources)
+                .put(execution_environment::put_execution_environment_resources),
         )
         // Multi-computer internal Hub governance (`FP-056`)
         .route(
