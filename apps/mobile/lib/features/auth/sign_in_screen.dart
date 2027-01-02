@@ -1196,14 +1196,22 @@ class _EntryScaffold extends StatelessWidget {
                 context,
                 hasBottomBar: false,
                 child: LayoutBuilder(
-                  builder: (context, constraints) => SingleChildScrollView(
-                    controller: scrollController,
-                    padding: EdgeInsets.fromLTRB(20, top, 20, bottom),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(minHeight: math.max(0, constraints.maxHeight - top - bottom)),
-                      child: child,
-                    ),
-                  ),
+                  builder: (context, constraints) {
+                    final isTablet = ResponsiveScope.of(context).isTablet;
+                    return SingleChildScrollView(
+                      controller: scrollController,
+                      padding: EdgeInsets.fromLTRB(20, top, 20, bottom),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: math.max(0, constraints.maxHeight - top - bottom),
+                            maxWidth: isTablet ? 500 : double.infinity,
+                          ),
+                          child: child,
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
             ),

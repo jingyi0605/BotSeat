@@ -1,4 +1,5 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -312,6 +313,32 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
     }
 
     final theme = BotSeatTheme.of(context);
+    final monthTitleButton = GestureDetector(
+      key: const ValueKey<String>('calendar-month-title'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        playHaptic(HapticEffect.lightTap);
+        _pickMonth(store);
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Flexible(
+              child: Text(
+                _monthTitle(month, s),
+                style: theme.typography.pageTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 3),
+            Icon(BotSeatIcons.chevronDown, size: 14, color: theme.palette.muted),
+          ],
+        ),
+      ),
+    );
     return FeatureScaffold(
       wrapBudget: false,
       scrollKey: const ValueKey<String>('calendar-scroll'),
@@ -319,32 +346,36 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
       bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
       centerTitle: false,
       leading: const GlassBackButton(),
-      title: GestureDetector(
-        key: const ValueKey<String>('calendar-month-title'),
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          playHaptic(HapticEffect.lightTap);
-          _pickMonth(store);
-        },
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Flexible(
-                child: Text(
-                  _monthTitle(month, s),
-                  style: theme.typography.pageTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              const SizedBox(width: 3),
-              Icon(BotSeatIcons.chevronDown, size: 14, color: theme.palette.muted),
-            ],
+      title: monthTitleButton,
+      embeddedTitle: monthTitleButton,
+      embeddedTrailing: <Widget>[
+        GestureDetector(
+          key: const ValueKey<String>('calendar-today'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            playHaptic(HapticEffect.lightTap);
+            _goToday(store);
+          },
+          child: Container(
+            height: 34,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            margin: const EdgeInsets.symmetric(horizontal: 4),
+            decoration: BoxDecoration(
+              color: theme.palette.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: theme.palette.hairline, width: 0.75),
+            ),
+            child: Text(s.today, style: theme.typography.caption.copyWith(fontWeight: uiWeight(FontWeight.w600))),
           ),
         ),
-      ),
+        PaneHeaderIconButton(
+          key: const ValueKey<String>('calendar-settings-button'),
+          icon: BotSeatIcons.gear,
+          semanticLabel: s.tr('日历同步设置', 'Calendar sync settings'),
+          onPressed: () => Navigator.of(context).pushNamed(AppRoutes.calendarSettings),
+        ),
+      ],
       trailing: <Widget>[
         GlassTextCapsuleButton(
             key: const ValueKey<String>('calendar-today'), label: s.today, onPressed: () => _goToday(store)),

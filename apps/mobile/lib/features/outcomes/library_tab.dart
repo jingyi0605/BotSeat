@@ -585,33 +585,43 @@ class _EntryGrid extends StatelessWidget {
         ),
       );
     }
-    final rows = <Widget>[];
-    for (var i = 0; i < entries.length; i += 2) {
-      rows.add(Padding(
-        padding: EdgeInsets.only(top: i == 0 ? 0 : 9),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            for (var j = i; j < i + 2; j++) ...<Widget>[
-              if (j > i) const SizedBox(width: 9),
-              Expanded(
-                child: j < entries.length
-                    ? LibraryEntryCard(
-                        entry: entries[j],
-                        bot: entries[j].botId == null ? null : app.botById(entries[j].botId!),
-                        onTap: () => onTap(entries[j]),
-                        onLongPress: () => onLongPress(entries[j]),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-            ],
-          ],
-        ),
-      ));
-    }
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
-      child: Column(children: rows),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final cols = ResponsiveScope.of(context).gridColumnsFor(
+          constraints.maxWidth,
+          minTileWidth: 210,
+          minCols: 2,
+          maxCols: 4,
+        );
+        final rows = <Widget>[];
+        for (var i = 0; i < entries.length; i += cols) {
+          rows.add(Padding(
+            padding: EdgeInsets.only(top: i == 0 ? 0 : 9),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                for (var j = i; j < i + cols; j++) ...<Widget>[
+                  if (j > i) const SizedBox(width: 9),
+                  Expanded(
+                    child: j < entries.length
+                        ? LibraryEntryCard(
+                            entry: entries[j],
+                            bot: entries[j].botId == null ? null : app.botById(entries[j].botId!),
+                            onTap: () => onTap(entries[j]),
+                            onLongPress: () => onLongPress(entries[j]),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ],
+            ),
+          ));
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
+          child: Column(children: rows),
+        );
+      },
     );
   }
 }

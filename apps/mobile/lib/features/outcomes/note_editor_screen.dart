@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/chat/markdown_view.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
@@ -1075,16 +1076,46 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> with NoticeState<No
                   duration: const Duration(milliseconds: 200),
                   switchInCurve: Curves.easeOutCubic,
                   child: _sourceMode
-                      ? Padding(
+                      ? LayoutBuilder(
                           key: const ValueKey<String>('note-source-pane'),
-                          padding: const EdgeInsets.only(top: 4),
-                          child: TextAreaBox(
-                            fieldKey: const ValueKey<String>('note-content-input'),
-                            controller: _sourceCtrl,
-                            minLines: 10,
-                            readOnly: readOnly,
-                            placeholder: s.tr('使用 Markdown 编写笔记内容…', 'Write note in Markdown…'),
-                          ),
+                          builder: (context, constraints) {
+                            final editor = TextAreaBox(
+                              fieldKey: const ValueKey<String>('note-content-input'),
+                              controller: _sourceCtrl,
+                              minLines: 10,
+                              readOnly: readOnly,
+                              placeholder: s.tr('使用 Markdown 编写笔记内容…', 'Write note in Markdown…'),
+                            );
+                            if (constraints.maxWidth < 760) {
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: editor,
+                              );
+                            }
+                            return Padding(
+                              key: const ValueKey<String>('note-source-split-preview'),
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Expanded(child: editor),
+                                  const SizedBox(width: 14),
+                                  Expanded(
+                                    child: Container(
+                                      constraints: const BoxConstraints(minHeight: 240),
+                                      padding: const EdgeInsets.all(14),
+                                      decoration: BoxDecoration(
+                                        color: theme.palette.surface,
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(color: theme.palette.hairline, width: 0.75),
+                                      ),
+                                      child: MarkdownView(data: _sourceCtrl.text),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
                         )
                       : Container(
                           key: const ValueKey<String>('note-wysiwyg-editor'),

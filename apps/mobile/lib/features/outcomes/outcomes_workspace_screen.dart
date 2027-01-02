@@ -1,4 +1,5 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:flutter/widgets.dart';
 
@@ -41,6 +42,7 @@ class OutcomesWorkspaceScreen extends StatefulWidget {
     this.calendarEnabled = true,
     this.libraryEnabled = true,
     this.enableSwipeBack = true,
+    this.onTabChanged,
     this.deepLinkOutcomeId,
     this.deepLinkDecisionId,
   });
@@ -56,6 +58,9 @@ class OutcomesWorkspaceScreen extends StatefulWidget {
 
   /// Right swipe at the workspace root returns to the directory.
   final bool enableSwipeBack;
+
+  /// Notifies the host shell when the active Outcomes tab changes.
+  final ValueChanged<OutcomesTab>? onTabChanged;
 
   /// Push / deep-link targets opened right after the workspace appears.
   final String? deepLinkOutcomeId;
@@ -89,6 +94,7 @@ class OutcomesWorkspaceScreenState extends State<OutcomesWorkspaceScreen> {
   void selectTab(OutcomesTab tab) {
     if (tab == _tab) return;
     setState(() => _tab = tab);
+    widget.onTabChanged?.call(tab);
   }
 
   void _openIntake() {
@@ -98,25 +104,31 @@ class OutcomesWorkspaceScreenState extends State<OutcomesWorkspaceScreen> {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    final bottomBar = FloatingBottomCapsuleBar(
-      key: const ValueKey<String>('outcomes-bottom-bar'),
-      height: BotSeatMetrics.tabCapsuleHeight,
-      children: <Widget>[
-        Expanded(
-          child: FloatingBottomTabCapsule(
-            key: const ValueKey<String>('outcomes-tab-capsule'),
-            items: <GlassTabItem>[
-              GlassTabItem(icon: BotSeatIcons.target, label: s.outcomes),
-              GlassTabItem(icon: BotSeatIcons.calendar, label: s.calendar),
-              GlassTabItem(icon: BotSeatIcons.doc, label: s.tr('笔记', 'Notes')),
-              GlassTabItem(icon: BotSeatIcons.book, label: s.library),
+    final p = BotSeatTheme.of(context).palette;
+    final host = EmbeddedPaneHost.maybeOf(context);
+    final embedded = host?.embedded ?? false;
+
+    final Widget bottomBar = embedded
+        ? const SizedBox.shrink()
+        : FloatingBottomCapsuleBar(
+            key: const ValueKey<String>('outcomes-bottom-bar'),
+            height: BotSeatMetrics.tabCapsuleHeight,
+            children: <Widget>[
+              Expanded(
+                child: FloatingBottomTabCapsule(
+                  key: const ValueKey<String>('outcomes-tab-capsule'),
+                  items: <GlassTabItem>[
+                    GlassTabItem(icon: BotSeatIcons.target, label: s.outcomes),
+                    GlassTabItem(icon: BotSeatIcons.calendar, label: s.calendar),
+                    GlassTabItem(icon: BotSeatIcons.doc, label: s.tr('笔记', 'Notes')),
+                    GlassTabItem(icon: BotSeatIcons.book, label: s.library),
+                  ],
+                  selectedIndex: _tab.index,
+                  onChanged: (i) => selectTab(OutcomesTab.values[i]),
+                ),
+              ),
             ],
-            selectedIndex: _tab.index,
-            onChanged: (i) => selectTab(OutcomesTab.values[i]),
-          ),
-        ),
-      ],
-    );
+          );
 
     final Widget page;
     switch (_tab) {
@@ -151,6 +163,56 @@ class OutcomesWorkspaceScreenState extends State<OutcomesWorkspaceScreen> {
           onOpenTab: selectTab,
           onAdd: _openIntake,
         );
+    }
+
+    if (embedded) {
+      final topSafe = (host?.applyTopSafeArea ?? false) ? MediaQuery.viewPaddingOf(context).top : 0.0;
+      return ColoredBox(
+        color: p.background,
+        child: Column(
+          children: <Widget>[
+            Container(
+              key: const ValueKey<String>('tablet-outcomes-top-bar'),
+              height: 54 + topSafe,
+              padding: EdgeInsets.fromLTRB(10, topSafe, 10, 0),
+              decoration: BoxDecoration(
+                color: p.background,
+                border: Border(bottom: BorderSide(color: p.hairline, width: 0.75)),
+              ),
+              child: Row(
+                children: <Widget>[
+                  if (host?.leadingAccessory != null) host!.leadingAccessory! else const SizedBox(width: 6),
+                  Expanded(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 420),
+                        child: GlassSegmentedControl<OutcomesTab>(
+                          key: const ValueKey<String>('tablet-outcomes-seg'),
+                          selected: _tab,
+                          segments: <GlassSegment<OutcomesTab>>[
+                            GlassSegment<OutcomesTab>(value: OutcomesTab.goals, label: s.outcomes),
+                            GlassSegment<OutcomesTab>(value: OutcomesTab.calendar, label: s.calendar),
+                            GlassSegment<OutcomesTab>(value: OutcomesTab.notes, label: s.tr('笔记', 'Notes')),
+                            GlassSegment<OutcomesTab>(value: OutcomesTab.library, label: s.library),
+                          ],
+                          onChanged: selectTab,
+                        ),
+                      ),
+                    ),
+                  ),
+                  PaneHeaderIconButton(
+                    key: const ValueKey<String>('tablet-outcomes-add'),
+                    icon: BotSeatIcons.plus,
+                    semanticLabel: s.tr('新建目标', 'New goal'),
+                    onPressed: _openIntake,
+                  ),
+                ],
+              ),
+            ),
+            Expanded(child: page),
+          ],
+        ),
+      );
     }
 
     return GlassBudgetScope(

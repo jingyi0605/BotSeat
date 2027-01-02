@@ -319,15 +319,24 @@ class _BotMemoryScreenState extends State<BotMemoryScreen> {
     final items = controller.memoriesFor(botId).where((m) => _kindFilter == null || m.kind == _kindFilter).toList();
     final isLive = controller.isLive;
 
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     return ShellPage(
       title: s.tr('$botName · 记忆', '$botName · Memory'),
       trailing: <Widget>[
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('memory-add-btn'),
-          icon: BotSeatIcons.plus,
-          semanticLabel: s.tr('新增记忆', 'Add memory'),
-          onPressed: _busyAction ? null : () => _openAddMemorySheet(context),
-        ),
+        if (embedded)
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('memory-add-btn'),
+            icon: BotSeatIcons.plus,
+            semanticLabel: s.tr('新增记忆', 'Add memory'),
+            onPressed: _busyAction ? null : () => _openAddMemorySheet(context),
+          )
+        else
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('memory-add-btn'),
+            icon: BotSeatIcons.plus,
+            semanticLabel: s.tr('新增记忆', 'Add memory'),
+            onPressed: _busyAction ? null : () => _openAddMemorySheet(context),
+          ),
       ],
       children: <Widget>[
         if (_statusMessage != null)

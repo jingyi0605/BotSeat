@@ -6,6 +6,7 @@ import 'bridge/api.dart' as ffi;
 import 'design_system/design_system.dart';
 import 'design_system/enterprise_watermark_overlay.dart';
 import 'features/chat/chat_state.dart';
+import 'features/tablet/tablet_shell_controller.dart';
 import 'live/live_backend_service.dart';
 import 'router/app_router.dart';
 import 'router/app_routes.dart';
@@ -50,10 +51,14 @@ class BotSeatMobileApp extends StatefulWidget {
 }
 
 class _RouteTrackingObserver extends NavigatorObserver {
+  _RouteTrackingObserver({this.onRouteChanged});
+
+  final ValueChanged<String?>? onRouteChanged;
   String? currentRouteName;
 
   void _update(Route<dynamic>? route) {
     currentRouteName = route?.settings.name;
+    onRouteChanged?.call(currentRouteName);
   }
 
   @override
@@ -76,8 +81,11 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
           ? AppController(seed: AppSeed.empty(), signedIn: false, connectionMode: ConnectionMode.liveBackend)
           : AppController());
   late final bool _ownsController = widget.controller == null;
+  final TabletShellController _tabletShellController = TabletShellController();
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
-  final _RouteTrackingObserver _routeObserver = _RouteTrackingObserver();
+  late final _RouteTrackingObserver _routeObserver = _RouteTrackingObserver(
+    onRouteChanged: (name) => _tabletShellController.syncFromRouteName(name),
+  );
   LiveBackendService? _liveService;
   bool _bootReady = false;
   String _resolvedInitialRoute = AppRoutes.directory;
@@ -114,6 +122,26 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     }
   }
 
+  bool _isCurrentViewportTablet() {
+    final ctx = _navigatorKey.currentContext;
+    if (ctx != null) {
+      final size = MediaQuery.maybeSizeOf(ctx);
+      if (size != null) return size.width >= BotSeatLayoutMetrics.kMediumBreakpoint;
+    }
+    final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+    if (view == null || view.devicePixelRatio <= 0) return false;
+    return (view.physicalSize.width / view.devicePixelRatio) >= BotSeatLayoutMetrics.kMediumBreakpoint;
+  }
+
+  bool _shouldRouteDeepLinkIntoTabletShell(DeepLinkResolution resolution) {
+    if (resolution.routeName == AppRoutes.login) return false;
+    if (resolution.oauthCode != null || resolution.oauthState != null) return false;
+    final match = AppRoutes.match(resolution.routeName);
+    if (match == null) return false;
+    if (match.query.containsKey('outcome') || match.query.containsKey('decision')) return false;
+    return TabletShellController.isShellHostedRoute(resolution.routeName);
+  }
+
   Future<void> _boot() async {
     final live = _liveService!;
     final restored = widget.bootInitializerForTest != null
@@ -134,7 +162,12 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     _pendingInitialResolution = resolution;
     final String route;
     if (resolution != null && (restored || resolution.routeName == AppRoutes.login)) {
-      route = resolution.routeName;
+      if (_isCurrentViewportTablet() && _shouldRouteDeepLinkIntoTabletShell(resolution)) {
+        _tabletShellController.syncFromRouteName(resolution.routeName);
+        route = AppRoutes.directory;
+      } else {
+        route = resolution.routeName;
+      }
     } else {
       route = widget.initialRoute ?? (restored ? AppRoutes.directory : AppRoutes.login);
     }
@@ -178,6 +211,13 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     // Replace existing /login route when a fresh enterprise invite deep link arrives.
     if (resolution.routeName == AppRoutes.login && _routeObserver.currentRouteName == AppRoutes.login) {
       _navigatorKey.currentState?.pushReplacementNamed(resolution.routeName, arguments: resolution);
+      return;
+    }
+    // On tablet viewports, route shell-hosted deep links directly into TabletWorkspaceShell
+    // and pop any transient overlay back to root so duplicate fullscreen routes never stack.
+    if (_isCurrentViewportTablet() && _shouldRouteDeepLinkIntoTabletShell(resolution)) {
+      _tabletShellController.syncFromRouteName(resolution.routeName);
+      _navigatorKey.currentState?.popUntil((r) => r.isFirst);
       return;
     }
     _navigatorKey.currentState?.pushNamed(resolution.routeName, arguments: resolution);
@@ -251,6 +291,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     activeLive?.pushAndShare.setOnDeepLinkHandler(null);
     activeLive?.pushAndShare.setOnPushTokenHandler(null);
     _liveService?.dispose();
+    _tabletShellController.dispose();
     if (_ownsController) {
       _controller.dispose();
     }
@@ -304,7 +345,9 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
 
     return AppScope(
       controller: _controller,
-      child: WidgetsApp(
+      child: TabletShellScope(
+        controller: _tabletShellController,
+        child: WidgetsApp(
         navigatorKey: _navigatorKey,
         navigatorObservers: <NavigatorObserver>[_routeObserver],
         title: 'BotSeat',
@@ -335,6 +378,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
             ),
           ),
         ),
+      ),
       ),
     );
   }

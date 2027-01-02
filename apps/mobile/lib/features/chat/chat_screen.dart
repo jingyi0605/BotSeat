@@ -14,6 +14,8 @@ import 'package:flutter/widgets.dart';
 import '../outbox/outbox_store.dart';
 import '../rich_media/media_models.dart';
 import '../settings/shell_kit.dart';
+import '../tablet/tablet_popover_menu.dart';
+import '../tablet/tablet_shell_controller.dart';
 import 'activity_panel_sheet.dart';
 import 'bot_thinking_slot.dart';
 import 'chat_attachments.dart';
@@ -41,6 +43,12 @@ class ChatScreen extends StatefulWidget {
     this.initialReply,
     this.mediaHooks,
     this.activityLoader,
+    this.embeddedInShell = false,
+    this.leadingAccessory,
+    this.inspectorOpen = false,
+    this.onToggleInspector,
+    this.onOpenRunLog,
+    this.onOpenPlugins,
   });
 
   final String conversationId;
@@ -52,6 +60,24 @@ class ChatScreen extends StatefulWidget {
 
   /// Optional override for `GET /api/v0/channels/{id}/activity` (used by widget tests).
   final Future<List<ChannelActivityRun>> Function(String channelId)? activityLoader;
+
+  /// True when hosted inside the desktop-style tablet workspace shell.
+  final bool embeddedInShell;
+
+  /// Optional left-side top bar control when embedded (e.g. collapsed sidebar toggle).
+  final Widget? leadingAccessory;
+
+  /// Whether the right inspector pane is currently open (highlights the toggle button).
+  final bool inspectorOpen;
+
+  /// Toggles the right inspector pane in tablet mode instead of pushing a fullscreen route.
+  final VoidCallback? onToggleInspector;
+
+  /// Opens run log inside the right inspector pane when embedded.
+  final void Function(String botId, String? runId)? onOpenRunLog;
+
+  /// Opens plugins section inside the tablet shell when embedded.
+  final VoidCallback? onOpenPlugins;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -82,6 +108,7 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _previewScope;
   SimulatedStream? _simStream;
   LiveBackendService? _liveRef;
+  TabletShellController? _shellRef;
   ChatMediaHooks? _cachedLiveHooks;
   LiveBackendService? _cachedHooksLive;
   String? _cachedHooksBotId;
@@ -298,6 +325,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _drafts.removeListener(_handleDraftStoreChanged);
     _stopActivityPolling();
     _liveRef?.clearActiveChannel(_activeChannelId);
+    _shellRef?.setStopGenerationHandler(null);
     _simStream?.stop();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -669,6 +697,7 @@ class _ChatScreenState extends State<ChatScreen> {
     required String messageId,
     required String author,
     required String copyText,
+    Offset? anchor,
   }) async {
     playHaptic(HapticEffect.mediumImpact);
     setState(() => _selectedMessageId = messageId);
@@ -679,38 +708,64 @@ class _ChatScreenState extends State<ChatScreen> {
         !controller.sideChatsUnsupported &&
         !controller.enterpriseFailClosed;
     final s = S.of(context);
-    final action = await showLiquidGlassSheet<String>(
-      context: context,
-      detents: canCreateSideChat ? const <double>[0.38] : const <double>[0.32],
-      builder: (sheetCtx) => ShellSheetBody(
-        title: s.tr('消息操作', 'Message actions'),
-        children: <Widget>[
-          GroupedSection(
-            children: <Widget>[
-              GroupedRow(
-                key: const ValueKey<String>('chat-msg-action-copy'),
-                icon: BotSeatIcons.copy,
-                title: s.tr('复制文本', 'Copy text'),
-                onTap: () => Navigator.of(sheetCtx).pop('copy'),
-              ),
-              GroupedRow(
-                key: const ValueKey<String>('chat-msg-action-quote'),
-                icon: BotSeatIcons.message,
-                title: s.tr('引用回复', 'Reply with quote'),
-                onTap: () => Navigator.of(sheetCtx).pop('quote'),
-              ),
-              if (canCreateSideChat)
-                GroupedRow(
-                  key: const ValueKey<String>('chat-msg-action-create-side-chat'),
-                  icon: BotSeatIcons.messagePlus,
-                  title: s.createTemporarySession,
-                  onTap: () => Navigator.of(sheetCtx).pop('side_chat'),
-                ),
-            ],
+    final String? action;
+    if (anchor != null && ResponsiveScope.of(context).isTablet) {
+      action = await showAnchoredGlassMenu<String>(
+        context: context,
+        anchor: anchor,
+        items: <AnchoredMenuItem<String>>[
+          AnchoredMenuItem<String>(
+            value: 'copy',
+            icon: BotSeatIcons.copy,
+            label: s.tr('复制文本', 'Copy text'),
           ),
+          AnchoredMenuItem<String>(
+            value: 'quote',
+            icon: BotSeatIcons.message,
+            label: s.tr('引用回复', 'Reply with quote'),
+          ),
+          if (canCreateSideChat)
+            AnchoredMenuItem<String>(
+              value: 'side_chat',
+              icon: BotSeatIcons.messagePlus,
+              label: s.createTemporarySession,
+            ),
         ],
-      ),
-    );
+      );
+    } else {
+      action = await showLiquidGlassSheet<String>(
+        context: context,
+        detents: canCreateSideChat ? const <double>[0.38] : const <double>[0.32],
+        builder: (sheetCtx) => ShellSheetBody(
+          title: s.tr('消息操作', 'Message actions'),
+          children: <Widget>[
+            GroupedSection(
+              children: <Widget>[
+                GroupedRow(
+                  key: const ValueKey<String>('chat-msg-action-copy'),
+                  icon: BotSeatIcons.copy,
+                  title: s.tr('复制文本', 'Copy text'),
+                  onTap: () => Navigator.of(sheetCtx).pop('copy'),
+                ),
+                GroupedRow(
+                  key: const ValueKey<String>('chat-msg-action-quote'),
+                  icon: BotSeatIcons.message,
+                  title: s.tr('引用回复', 'Reply with quote'),
+                  onTap: () => Navigator.of(sheetCtx).pop('quote'),
+                ),
+                if (canCreateSideChat)
+                  GroupedRow(
+                    key: const ValueKey<String>('chat-msg-action-create-side-chat'),
+                    icon: BotSeatIcons.messagePlus,
+                    title: s.createTemporarySession,
+                    onTap: () => Navigator.of(sheetCtx).pop('side_chat'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
     if (!mounted) return;
     setState(() => _selectedMessageId = null);
     if (action == 'copy' && copyText.isNotEmpty) {
@@ -894,6 +949,10 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _openProfile(ConversationSummary? conv, BotProfile? bot) {
+    if (widget.embeddedInShell && widget.onToggleInspector != null) {
+      widget.onToggleInspector!();
+      return;
+    }
     if (conv != null && conv.isGroup) {
       Navigator.of(context).pushNamed(AppRoutes.conversationProfilePath(conv.id));
     } else if (bot != null) {
@@ -904,6 +963,10 @@ class _ChatScreenState extends State<ChatScreen> {
   void _openRunLog({required String? botId, required String? runId}) {
     if (botId == null || botId.isEmpty) return;
     final cleanRunId = runId?.trim() ?? '';
+    if (widget.embeddedInShell && widget.onOpenRunLog != null) {
+      widget.onOpenRunLog!(botId, cleanRunId.isEmpty ? null : cleanRunId);
+      return;
+    }
     if (cleanRunId.isNotEmpty) {
       Navigator.of(context).pushNamed(AppRoutes.botRunDetailPath(botId, cleanRunId));
     } else {
@@ -1861,6 +1924,10 @@ class _ChatScreenState extends State<ChatScreen> {
         : title;
 
     final currentChannelRunning = _streaming || effectiveRuns.isNotEmpty;
+    if (widget.embeddedInShell) {
+      _shellRef = TabletShellScope.maybeOf(context);
+      _shellRef?.setStopGenerationHandler(currentChannelRunning ? _stopGeneration : null);
+    }
     final Widget? aboveComposerTrailing = showActivityCapsule
         ? _buildActivityCapsule(
             context,
@@ -1882,96 +1949,116 @@ class _ChatScreenState extends State<ChatScreen> {
           )
         : null;
 
-    return PopScope(
-      canPop: !activityExpanded,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && activityExpanded) {
-          _collapseActivityPopover();
-        }
-      },
-      child: GlassBudgetScope(
-        child: ColoredBox(
-          color: p.background,
-          child: Stack(
-            children: <Widget>[
-              Positioned.fill(
-                child: _ChatThreadList(
-                  controller: _scrollController,
-                  items: reversedItems,
-                  extraTop: showHeaderSessionBar ? 34 : 0,
-                  extraBottom: (_quote != null ? 44 : 0) + (showActivityCapsule ? 36 : 0),
+    final layout = ResponsiveScope.of(context);
+    final chatBody = ColoredBox(
+      color: p.background,
+      child: Stack(
+        children: <Widget>[
+          Positioned.fill(
+            child: _ChatThreadList(
+              controller: _scrollController,
+              items: reversedItems,
+              maxContentWidth: layout.chatMaxWidth,
+              extraTop: showHeaderSessionBar ? 34 : 0,
+              extraBottom: (_quote != null ? 44 : 0) + (showActivityCapsule ? 36 : 0),
+            ),
+          ),
+          // Thin status-bar / home-indicator veils only (zero live-blur budget cost): content must
+          // stay visibly alive behind the floating glass bars so the shader has something to refract.
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: safeTop + 10,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      p.background.withValues(alpha: 0.86),
+                      p.background.withValues(alpha: 0),
+                    ],
+                  ),
                 ),
               ),
-              // Thin status-bar / home-indicator veils only (zero live-blur budget cost): content must
-              // stay visibly alive behind the floating glass bars so the shader has something to refract.
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                height: safeTop + 10,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: <Color>[
-                          p.background.withValues(alpha: 0.86),
-                          p.background.withValues(alpha: 0),
-                        ],
+            ),
+          ),
+          _KeyboardBottomVeil(color: p.background),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: FloatingTopCapsuleBar(
+              scrollController: _scrollController,
+              centerTitle: true,
+              leading: widget.embeddedInShell
+                  ? widget.leadingAccessory
+                  : GlassIconCapsuleButton(
+                      key: const ValueKey<String>('chat-back'),
+                      icon: BotSeatIcons.chevronLeft,
+                      semanticLabel: s.back,
+                      onPressed: () {
+                        if (activityExpanded) {
+                          _collapseActivityPopover();
+                        } else {
+                          Navigator.of(context).maybePop();
+                        }
+                      },
+                    ),
+              title: GestureDetector(
+                onLongPress: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
+                child: GlassTitlePill(
+                  key: const ValueKey<String>('chat-title-pill'),
+                  title: title,
+                  subtitle: activeSideChat != null
+                      ? Text('${s.temporarySession}${botDisplayName != null ? ' · $botDisplayName' : ''}')
+                      : null,
+                  leading: bot == null
+                      ? null
+                      : BotAvatar(
+                          spec: bot.avatar,
+                          size: 28,
+                          imageBytes: controller.avatarBytesFor(bot.avatarUrl),
+                        ),
+                  onPressed: () => _openProfile(conv, bot),
+                ),
+              ),
+              trailing: <Widget>[
+                if (widget.embeddedInShell && widget.onToggleInspector != null)
+                  GlassCapsuleGroup(
+                    debugLabel: 'chat-top-trailing',
+                    children: <Widget>[
+                      GlassIconCapsuleButton(
+                        key: const ValueKey<String>('chat-call-btn'),
+                        icon: BotSeatIcons.phone,
+                        embedded: true,
+                        semanticLabel: s.tr('实时语音', 'Voice call'),
+                        onPressed: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
                       ),
-                    ),
+                      GlassIconCapsuleButton(
+                        key: const ValueKey<String>('chat-inspector-toggle'),
+                        icon: BotSeatIcons.sidebar,
+                        color: widget.inspectorOpen ? theme.accent.color : null,
+                        embedded: true,
+                        semanticLabel: widget.inspectorOpen
+                            ? s.tr('收起详情栏', 'Hide details')
+                            : s.tr('展开详情栏', 'Show details'),
+                        onPressed: widget.onToggleInspector,
+                      ),
+                    ],
+                  )
+                else
+                  GlassIconCapsuleButton(
+                    key: const ValueKey<String>('chat-call-btn'),
+                    icon: BotSeatIcons.phone,
+                    semanticLabel: s.tr('实时语音', 'Voice call'),
+                    onPressed: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
                   ),
-                ),
-              ),
-              _KeyboardBottomVeil(color: p.background),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: FloatingTopCapsuleBar(
-                  scrollController: _scrollController,
-                  centerTitle: true,
-                  leading: GlassIconCapsuleButton(
-                    key: const ValueKey<String>('chat-back'),
-                    icon: BotSeatIcons.chevronLeft,
-                    semanticLabel: s.back,
-                    onPressed: () {
-                      if (activityExpanded) {
-                        _collapseActivityPopover();
-                      } else {
-                        Navigator.of(context).maybePop();
-                      }
-                    },
-                  ),
-                  title: GestureDetector(
-                    onLongPress: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
-                    child: GlassTitlePill(
-                      key: const ValueKey<String>('chat-title-pill'),
-                      title: title,
-                      subtitle: activeSideChat != null
-                          ? Text('${s.temporarySession}${botDisplayName != null ? ' · $botDisplayName' : ''}')
-                          : null,
-                      leading: bot == null
-                          ? null
-                          : BotAvatar(
-                              spec: bot.avatar,
-                              size: 28,
-                              imageBytes: controller.avatarBytesFor(bot.avatarUrl),
-                            ),
-                      onPressed: () => _openProfile(conv, bot),
-                    ),
-                  ),
-                  trailing: <Widget>[
-                    GlassIconCapsuleButton(
-                      key: const ValueKey<String>('chat-call-btn'),
-                      icon: BotSeatIcons.phone,
-                      semanticLabel: s.tr('实时语音', 'Voice call'),
-                      onPressed: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
-                    ),
-                  ],
-                ),
-              ),
+              ],
+            ),
+          ),
               // Compact temporary-session header bar (shown only while inside a temporary session).
               if (showHeaderSessionBar)
                 Positioned(
@@ -2108,21 +2195,27 @@ class _ChatScreenState extends State<ChatScreen> {
                 left: 0,
                 right: 0,
                 bottom: 0,
-                child: ChatComposer(
-                  channelId: _activeChannelId,
-                  draftKey: sessionCtx.draftKey,
-                  legacyDraftKey: sessionCtx.legacyDraftKey,
-                  placeholder: s.tr('询问 $placeholderTarget', 'Ask $placeholderTarget'),
-                  streaming: _streaming || (controller.isLive && _activityRuns.isNotEmpty),
-                  disabled: controller.enterpriseFailClosed,
-                  onStopGeneration: _stopGeneration,
-                  quote: _quote,
-                  onClearQuote: () => setState(() => _quote = null),
-                  draftStore: widget.draftStore,
-                  mediaHooks: effectiveMediaHooks,
-                  onManageStoragePlugins: () => Navigator.of(context).pushNamed(AppRoutes.plugins),
-                  onSend: (sub) => _handleSend(controller, conv, sub),
-                  aboveComposerPopup: aboveComposerPopup,
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: layout.chatMaxWidth),
+                    child: ChatComposer(
+                      channelId: _activeChannelId,
+                      draftKey: sessionCtx.draftKey,
+                      legacyDraftKey: sessionCtx.legacyDraftKey,
+                      placeholder: s.tr('询问 $placeholderTarget', 'Ask $placeholderTarget'),
+                      streaming: _streaming || (controller.isLive && _activityRuns.isNotEmpty),
+                      disabled: controller.enterpriseFailClosed,
+                      onStopGeneration: _stopGeneration,
+                      quote: _quote,
+                      onClearQuote: () => setState(() => _quote = null),
+                      draftStore: widget.draftStore,
+                      mediaHooks: effectiveMediaHooks,
+                      onManageStoragePlugins: widget.embeddedInShell && widget.onOpenPlugins != null
+                          ? widget.onOpenPlugins
+                          : () => Navigator.of(context).pushNamed(AppRoutes.plugins),
+                      onSend: (sub) => _handleSend(controller, conv, sub),
+                      aboveComposerPopup: aboveComposerPopup,
                   // Centered jump-to-bottom button shares the composer's backdrop group
                   // so steady state stays within the 2/3 live glass slot budget.
                   aboveComposerCenter: (_showScrollToBottom || (!_followStream && _streaming))
@@ -2139,13 +2232,23 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                         )
                       : null,
-                  aboveComposerTrailing: aboveComposerTrailing,
+                      aboveComposerTrailing: aboveComposerTrailing,
+                    ),
+                  ),
                 ),
               ),
             ],
           ),
-        ),
-      ),
+        );
+
+    return PopScope(
+      canPop: !activityExpanded,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && activityExpanded) {
+          _collapseActivityPopover();
+        }
+      },
+      child: widget.embeddedInShell ? chatBody : GlassBudgetScope(child: chatBody),
     );
   }
 
@@ -2533,7 +2636,13 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_isPresentationBlock(msg)) {
       return _BotBubble(
         selected: _selectedMessageId == msg.id,
-        onLongPress: () => _showMessageActions(context, messageId: msg.id, author: s.tr('机器人', 'Bot'), copyText: text),
+        onContextMenu: (anchor) => _showMessageActions(
+          context,
+          messageId: msg.id,
+          author: s.tr('机器人', 'Bot'),
+          copyText: text,
+          anchor: anchor,
+        ),
         child: _buildPresentationBlock(msg, s),
       );
     }
@@ -2559,11 +2668,12 @@ class _ChatScreenState extends State<ChatScreen> {
     final hasPresentation = rawPresentation is Map;
     final hasBubbleContent = hasPresentation || caption.isNotEmpty;
     final copyText = caption.isNotEmpty ? caption : attachments.map((a) => a.name).join('\n');
-    void handleBotLongPress() => _showMessageActions(
+    void handleBotLongPress([Offset? anchor]) => _showMessageActions(
           context,
           messageId: msg.id,
           author: authorName,
           copyText: copyText,
+          anchor: anchor,
         );
 
     Widget buildBotBody(Widget? media) {
@@ -2577,7 +2687,7 @@ class _ChatScreenState extends State<ChatScreen> {
       ];
       return _BotBubble(
         selected: _selectedMessageId == msg.id,
-        onLongPress: handleBotLongPress,
+        onContextMenu: handleBotLongPress,
         child: children.length == 1
             ? children.first
             : Column(
@@ -2754,11 +2864,13 @@ class _BotBubble extends StatelessWidget {
     required this.child,
     this.selected = false,
     this.onLongPress,
+    this.onContextMenu,
   });
 
   final Widget child;
   final bool selected;
   final VoidCallback? onLongPress;
+  final ValueChanged<Offset>? onContextMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -2774,10 +2886,12 @@ class _BotBubble extends StatelessWidget {
       ),
       child: child,
     );
-    if (onLongPress == null) return content;
+    if (onLongPress == null && onContextMenu == null) return content;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onLongPress: onLongPress,
+      onLongPress: onContextMenu == null ? onLongPress : null,
+      onLongPressStart: onContextMenu == null ? null : (d) => onContextMenu!(d.globalPosition),
+      onSecondaryTapDown: onContextMenu == null ? null : (d) => onContextMenu!(d.globalPosition),
       child: content,
     );
   }
@@ -2899,12 +3013,14 @@ class _ChatThreadList extends StatelessWidget {
   const _ChatThreadList({
     required this.controller,
     required this.items,
+    this.maxContentWidth = double.infinity,
     this.extraTop = 0,
     required this.extraBottom,
   });
 
   final ScrollController controller;
   final List<Widget> items;
+  final double maxContentWidth;
   final double extraTop;
   final double extraBottom;
 
@@ -2913,23 +3029,32 @@ class _ChatThreadList extends StatelessWidget {
     final safe = MediaQuery.paddingOf(context);
     final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
     final bottomClearance = math.max(keyboardInset, safe.bottom);
-    return ScrollEdgeFeather.underBars(
-      context,
-      hasBottomBar: true,
-      child: ListView.builder(
-        key: const ValueKey<String>('chat-thread'),
-        controller: controller,
-        reverse: true,
-        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        padding: EdgeInsets.fromLTRB(
-          BotSeatMetrics.pagePaddingX + 2,
-          BotSeatMetrics.contentTop(safe) + 12 + extraTop,
-          BotSeatMetrics.pagePaddingX + 2,
-          bottomClearance + BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 44 + extraBottom,
-        ),
-        itemCount: items.length,
-        itemBuilder: (context, index) => items[index],
-      ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final baseSidePad = BotSeatMetrics.pagePaddingX + 2;
+        final extraSide = maxContentWidth.isFinite && constraints.maxWidth > maxContentWidth
+            ? (constraints.maxWidth - maxContentWidth) / 2
+            : 0.0;
+        final sidePad = baseSidePad + extraSide;
+        return ScrollEdgeFeather.underBars(
+          context,
+          hasBottomBar: true,
+          child: ListView.builder(
+            key: const ValueKey<String>('chat-thread'),
+            controller: controller,
+            reverse: true,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: EdgeInsets.fromLTRB(
+              sidePad,
+              BotSeatMetrics.contentTop(safe) + 12 + extraTop,
+              sidePad,
+              bottomClearance + BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 44 + extraBottom,
+            ),
+            itemCount: items.length,
+            itemBuilder: (context, index) => items[index],
+          ),
+        );
+      },
     );
   }
 }

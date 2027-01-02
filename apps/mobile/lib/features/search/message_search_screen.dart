@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/outcomes/library_tab.dart' show openLibraryEntry;
+import 'package:botseat_mobile/features/tablet/tablet_shell_controller.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -159,7 +160,16 @@ class _MessageSearchScreenState extends State<MessageSearchScreen> {
                       size: 34,
                     ),
                     showChevron: true,
-                    onTap: () => Navigator.of(context).pushNamed(AppRoutes.chatPath(c.id)),
+                    onTap: () {
+                      final shell = TabletShellScope.maybeOf(context);
+                      if (ResponsiveScope.of(context).isTablet && shell != null) {
+                        controller.markConversationRead(c.id);
+                        shell.selectConversation(c.id);
+                        Navigator.of(context).popUntil((r) => r.isFirst);
+                        return;
+                      }
+                      Navigator.of(context).pushNamed(AppRoutes.chatPath(c.id));
+                    },
                   ),
               ],
             ),
@@ -174,10 +184,19 @@ class _MessageSearchScreenState extends State<MessageSearchScreen> {
                     subtitle: m.text.resolve(s.locale),
                     icon: BotSeatIcons.message,
                     showChevron: true,
-                    onTap: () => Navigator.of(context).pushNamed(
-                      AppRoutes.chatPath(m.conversationId),
-                      arguments: <String, Object?>{'highlightMessageId': m.id},
-                    ),
+                    onTap: () {
+                      final shell = TabletShellScope.maybeOf(context);
+                      if (ResponsiveScope.of(context).isTablet && shell != null) {
+                        controller.markConversationRead(m.conversationId);
+                        shell.selectConversation(m.conversationId);
+                        Navigator.of(context).popUntil((r) => r.isFirst);
+                        return;
+                      }
+                      Navigator.of(context).pushNamed(
+                        AppRoutes.chatPath(m.conversationId),
+                        arguments: <String, Object?>{'highlightMessageId': m.id},
+                      );
+                    },
                   ),
               ],
             ),

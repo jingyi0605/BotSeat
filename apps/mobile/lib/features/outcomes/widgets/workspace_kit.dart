@@ -1,4 +1,5 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:flutter/widgets.dart';
 
@@ -15,6 +16,8 @@ class FeatureScaffold extends StatefulWidget {
     this.leading,
     this.title,
     this.trailing = const <Widget>[],
+    this.embeddedTitle,
+    this.embeddedTrailing = const <Widget>[],
     this.centerTitle = true,
     this.bottomBar,
     this.bottomBarHeight = BotSeatMetrics.bottomBarHeight,
@@ -29,6 +32,12 @@ class FeatureScaffold extends StatefulWidget {
   final Widget? leading;
   final Widget? title;
   final List<Widget> trailing;
+
+  /// Non-blur header title shown when embedded inside a tablet workspace pane.
+  final Widget? embeddedTitle;
+
+  /// Non-blur header actions shown when embedded inside a tablet workspace pane.
+  final List<Widget> embeddedTrailing;
   final bool centerTitle;
   final Widget? bottomBar;
   final double bottomBarHeight;
@@ -61,11 +70,39 @@ class _FeatureScaffoldState extends State<FeatureScaffold> {
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
+    final layout = ResponsiveScope.of(context);
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     final safe = MediaQuery.paddingOf(context);
-    final hasBottom = widget.bottomBar != null;
-    final top = BotSeatMetrics.contentTop(safe) + widget.contentTopOffset;
-    final bottom = hasBottom ? BotSeatMetrics.contentBottom(safe, barHeight: widget.bottomBarHeight) : safe.bottom + 28;
-    Widget body = Stack(
+    final hasBottom = widget.bottomBar != null && !embedded;
+    final top = embedded
+        ? 12.0 + widget.contentTopOffset
+        : BotSeatMetrics.contentTop(safe) + widget.contentTopOffset;
+    final bottom = hasBottom
+        ? BotSeatMetrics.contentBottom(safe, barHeight: widget.bottomBarHeight)
+        : safe.bottom + 28;
+    final Widget rawList = ListView(
+      key: widget.scrollKey,
+      controller: _scroll,
+      padding: EdgeInsets.only(top: top, bottom: bottom),
+      children: widget.children,
+    );
+    final Widget list = layout.isTablet
+        ? LayoutBuilder(
+            builder: (context, constraints) {
+              const maxW = 1020.0;
+              if (constraints.maxWidth <= maxW) return rawList;
+              return Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: maxW),
+                  child: rawList,
+                ),
+              );
+            },
+          )
+        : rawList;
+    final hasEmbeddedSubHeader =
+        embedded && (widget.embeddedTitle != null || widget.embeddedTrailing.isNotEmpty);
+    final Widget bodyContent = Stack(
       children: <Widget>[
         Positioned.fill(child: ColoredBox(color: widget.grouped ? p.settingsBackground : p.background)),
         if (widget.background != null) widget.background!,
@@ -73,30 +110,50 @@ class _FeatureScaffoldState extends State<FeatureScaffold> {
           child: ScrollEdgeFeather.underBars(
             context,
             hasBottomBar: hasBottom,
-            child: ListView(
-              key: widget.scrollKey,
-              controller: _scroll,
-              padding: EdgeInsets.only(top: top, bottom: bottom),
-              children: widget.children,
+            child: list,
+          ),
+        ),
+        if (!embedded)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            child: FloatingTopCapsuleBar(
+              scrollController: _scroll,
+              centerTitle: widget.centerTitle,
+              leading: widget.leading,
+              title: widget.title,
+              trailing: widget.trailing,
             ),
           ),
-        ),
-        Positioned(
-          left: 0,
-          right: 0,
-          top: 0,
-          child: FloatingTopCapsuleBar(
-            scrollController: _scroll,
-            centerTitle: widget.centerTitle,
-            leading: widget.leading,
-            title: widget.title,
-            trailing: widget.trailing,
-          ),
-        ),
         if (hasBottom) Positioned(left: 0, right: 0, bottom: 0, child: widget.bottomBar!),
       ],
     );
-    if (widget.wrapBudget) body = GlassBudgetScope(child: body);
+    Widget body = hasEmbeddedSubHeader
+        ? ColoredBox(
+            color: widget.grouped ? p.settingsBackground : p.background,
+            child: Column(
+              children: <Widget>[
+                Container(
+                  height: 46,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    color: widget.grouped ? p.settingsBackground : p.background,
+                    border: Border(bottom: BorderSide(color: p.hairline, width: 0.75)),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      if (widget.embeddedTitle != null) Expanded(child: widget.embeddedTitle!) else const Spacer(),
+                      for (final action in widget.embeddedTrailing) action,
+                    ],
+                  ),
+                ),
+                Expanded(child: bodyContent),
+              ],
+            ),
+          )
+        : bodyContent;
+    if (widget.wrapBudget && !embedded) body = GlassBudgetScope(child: body);
     return body;
   }
 }
