@@ -2158,6 +2158,174 @@ impl Spec010PluginRepo {
         row.as_ref().map(row_to_approval).transpose()
     }
 
+    /// Atomically consume one unexpired, already-approved single-use `plugin_tool_write`
+    /// approval for a bot retrying with a fresh LLM-generated `call_id`.
+    /// Prefers an exact `argsHash` match first, then falls back to the oldest approved
+    /// request for the same `(owner_user_id, bot_id, connection_id, tool_name)`.
+    pub async fn consume_approved_plugin_tool_write_for_bot(
+        &self,
+        owner_user_id: &str,
+        bot_id: Option<Uuid>,
+        connection_id: Uuid,
+        tool_name: &str,
+        args_hash: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'consumed',
+                consumed_at = now(),
+                updated_at = now()
+            WHERE id = (
+                SELECT id FROM approval_requests
+                WHERE kind = $1
+                  AND owner_user_id = $2
+                  AND bot_id IS NOT DISTINCT FROM $3
+                  AND status = 'approved'
+                  AND (expires_at IS NULL OR expires_at > now())
+                  AND request_payload->>'approvalType' = 'plugin_tool_write'
+                  AND request_payload->>'connectionId' = $4
+                  AND request_payload->>'toolName' = $5
+                ORDER BY
+                  CASE WHEN request_payload->>'argsHash' = $6 THEN 0 ELSE 1 END ASC,
+                  decided_at ASC NULLS LAST,
+                  created_at ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(ApprovalKind::HostAction.as_str())
+        .bind(owner_user_id)
+        .bind(bot_id)
+        .bind(connection_id.to_string())
+        .bind(tool_name)
+        .bind(args_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Find an existing unexpired pending `plugin_tool_write` approval for the same
+    /// `(owner_user_id, bot_id, connection_id, tool_name, args_hash)` so retrying bots
+    /// reuse the existing pending card instead of creating duplicate approval cards.
+    pub async fn find_pending_plugin_tool_write_approval(
+        &self,
+        owner_user_id: &str,
+        bot_id: Option<Uuid>,
+        connection_id: Uuid,
+        tool_name: &str,
+        args_hash: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                   status, policy_version, read_lease_digest, request_payload, decision_payload,
+                   expires_at, decided_at, consumed_at, created_at, updated_at
+            FROM approval_requests
+            WHERE kind = $1
+              AND owner_user_id = $2
+              AND bot_id IS NOT DISTINCT FROM $3
+              AND status IN ('pending', 'approval_pending', 'verification_pending')
+              AND (expires_at IS NULL OR expires_at > now())
+              AND request_payload->>'approvalType' = 'plugin_tool_write'
+              AND request_payload->>'connectionId' = $4
+              AND request_payload->>'toolName' = $5
+              AND request_payload->>'argsHash' = $6
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(ApprovalKind::HostAction.as_str())
+        .bind(owner_user_id)
+        .bind(bot_id)
+        .bind(connection_id.to_string())
+        .bind(tool_name)
+        .bind(args_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// When the owner selects "always allow this tool" on a `plugin_tool_write` card,
+    /// settle any sibling pending approval cards for the same `(owner_user_id, tool_id)`.
+    pub async fn approve_pending_plugin_tool_writes_for_tool(
+        &self,
+        owner_user_id: &str,
+        tool_id: &str,
+        exclude_approval_id: Uuid,
+        decision_payload: Option<&Value>,
+    ) -> Result<Vec<ApprovalRequest>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'approved',
+                decision_payload = COALESCE($4, decision_payload),
+                decided_at = now(),
+                updated_at = now()
+            WHERE kind = $1
+              AND owner_user_id = $2
+              AND id <> $3
+              AND status IN ('pending', 'approval_pending')
+              AND (expires_at IS NULL OR expires_at > now())
+              AND request_payload->>'approvalType' = 'plugin_tool_write'
+              AND request_payload->>'toolId' = $5
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(ApprovalKind::HostAction.as_str())
+        .bind(owner_user_id)
+        .bind(exclude_approval_id)
+        .bind(decision_payload)
+        .bind(tool_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_approval).collect()
+    }
+
+    /// When the owner selects "always allow all tools of this plugin" on a `plugin_tool_write`
+    /// card, settle any sibling pending approval cards for the same `(owner_user_id, plugin_key)`.
+    pub async fn approve_pending_plugin_tool_writes_for_plugin(
+        &self,
+        owner_user_id: &str,
+        plugin_key: &str,
+        exclude_approval_id: Uuid,
+        decision_payload: Option<&Value>,
+    ) -> Result<Vec<ApprovalRequest>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'approved',
+                decision_payload = COALESCE($4, decision_payload),
+                decided_at = now(),
+                updated_at = now()
+            WHERE kind = $1
+              AND owner_user_id = $2
+              AND id <> $3
+              AND status IN ('pending', 'approval_pending')
+              AND (expires_at IS NULL OR expires_at > now())
+              AND request_payload->>'approvalType' = 'plugin_tool_write'
+              AND request_payload->>'pluginKey' = $5
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(ApprovalKind::HostAction.as_str())
+        .bind(owner_user_id)
+        .bind(exclude_approval_id)
+        .bind(decision_payload)
+        .bind(plugin_key)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_approval).collect()
+    }
+
     /// Atomically verify and consume a single-use `storage_bot_write` approval strictly bound to
     /// `(owner_user_id, bot_id, source_call_id, connection_id, tool_name, args_hash)`.
     pub async fn consume_storage_bot_write_approval(

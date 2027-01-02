@@ -1035,7 +1035,7 @@ impl Spec023Repo {
             return Ok(None);
         };
         let task = row_to_bot_task(&r)?;
-        if task.generation != expected_generation
+        if task.generation < expected_generation
             || task.status == BotTaskStatus::Cancelled
             || !matches!(
                 task.status,
@@ -1051,6 +1051,26 @@ impl Spec023Repo {
             tx.commit().await?;
             return Ok(None);
         };
+
+        // When a sibling approval card from the same earlier generation already resumed the task
+        // (`task.generation > expected_generation`) and the task is currently running/queued, deliver
+        // the additional approval notification to the active subagent without invalidating the
+        // in-flight generation. If the task is waiting for approval again, bump generation and resume.
+        if task.generation > expected_generation && task.status != BotTaskStatus::WaitingApproval {
+            if let Some(note) = approval_note.filter(|s| !s.trim().is_empty()) {
+                let _ = enqueue_subagent_message_in_tx(
+                    &mut tx,
+                    sub_id,
+                    Some(task_id),
+                    SubagentMessageSenderKind::ParentAgent,
+                    &format!("approval-resume:{approval_id}"),
+                    note,
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(Some(task));
+        }
 
         let next_gen = task.generation + 1;
         let updated_row = sqlx::query(
