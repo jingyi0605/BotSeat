@@ -103,15 +103,24 @@ class OutcomesStore extends ChangeNotifier {
   OutcomeRecord? outcomeById(String id) => _outcomes.where((o) => o.id == id).firstOrNull;
 
   /// Replaces the store's outcome list with authoritative server data.
-  /// Clears any local preview seed state when transitioning into live mode.
+  /// Clears local preview seed state on the first transition into live mode,
+  /// and subsequently preserves hydrated decisions / human actions that belong
+  /// to still-existing outcomes so active detail screens are never wiped mid-flow.
   void applyLiveOutcomes(List<OutcomeRecord> records) {
+    final firstLive = !_hasLiveOutcomes;
     _hasLiveOutcomes = true;
     _outcomes
       ..clear()
       ..addAll(records);
     _todos.clear();
-    _decisions.clear();
-    _humanActions.clear();
+    if (firstLive) {
+      _decisions.clear();
+      _humanActions.clear();
+    } else {
+      final validIds = <String>{for (final r in records) r.id};
+      _decisions.removeWhere((d) => d.outcomeId != null && d.outcomeId!.isNotEmpty && !validIds.contains(d.outcomeId));
+      _humanActions.removeWhere((h) => h.outcomeId != null && h.outcomeId!.isNotEmpty && !validIds.contains(h.outcomeId));
+    }
     notifyListeners();
   }
 
@@ -150,6 +159,13 @@ class OutcomesStore extends ChangeNotifier {
     final i = _outcomes.indexWhere((o) => o.id == outcomeId);
     if (i < 0) return;
     _outcomes[i] = _outcomes[i].copyWith(transcript: entries);
+    notifyListeners();
+  }
+
+  void applyOutcomePlannerTurns(String outcomeId, List<OutcomePlannerTurn> turns) {
+    final i = _outcomes.indexWhere((o) => o.id == outcomeId);
+    if (i < 0) return;
+    _outcomes[i] = _outcomes[i].copyWith(plannerTurns: turns);
     notifyListeners();
   }
 
@@ -909,7 +925,7 @@ class OutcomeActionException implements Exception {
 // Models
 // -----------------------------------------------------------------------------
 
-enum PostponeOption { tomorrow, inThreeDays, nextWeek }
+enum PostponeOption { tomorrow, inThreeDays, nextWeek, nextMonth }
 
 extension PostponeOptionX on PostponeOption {
   LocalizedText get label {
@@ -920,6 +936,8 @@ extension PostponeOptionX on PostponeOption {
         return const LocalizedText('3 天后', 'In 3 days');
       case PostponeOption.nextWeek:
         return const LocalizedText('下周', 'Next week');
+      case PostponeOption.nextMonth:
+        return const LocalizedText('下月', 'Next month');
     }
   }
 
@@ -935,6 +953,10 @@ extension PostponeOptionX on PostponeOption {
       case PostponeOption.nextWeek:
         final daysToMonday = 8 - now.weekday;
         return DateTime(now.year, now.month, now.day + daysToMonday, h, m);
+      case PostponeOption.nextMonth:
+        final lastDayNextMonth = DateTime(now.year, now.month + 2, 0).day;
+        final clampedDay = now.day > lastDayNextMonth ? lastDayNextMonth : now.day;
+        return DateTime(now.year, now.month + 1, clampedDay, h, m);
     }
   }
 }
@@ -1083,6 +1105,65 @@ class EvidenceItem {
 }
 
 @immutable
+class OutcomeCriterionRecord {
+  const OutcomeCriterionRecord({
+    required this.id,
+    required this.statement,
+    this.required = true,
+    this.verificationMethod,
+    this.latestResult,
+    this.evidenceIds = const <String>[],
+    this.missingEvidence = false,
+  });
+
+  final String id;
+  final String statement;
+  final bool required;
+  final String? verificationMethod;
+  final String? latestResult;
+  final List<String> evidenceIds;
+  final bool missingEvidence;
+}
+
+@immutable
+class OutcomeOutputRecord {
+  const OutcomeOutputRecord({
+    required this.id,
+    required this.title,
+    this.workItemId,
+    this.content,
+    this.assetSha256,
+  });
+
+  final String id;
+  final String title;
+  final String? workItemId;
+  final String? content;
+  final String? assetSha256;
+}
+
+@immutable
+class OutcomePlannerTurn {
+  const OutcomePlannerTurn({
+    required this.id,
+    required this.sequence,
+    required this.purpose,
+    required this.status,
+    this.prompt,
+    this.summary,
+    this.createdAt,
+  });
+
+  final String id;
+  final int sequence;
+  final String purpose;
+  final String status;
+  final String? prompt;
+  final String? summary;
+  final DateTime? createdAt;
+}
+
+@immutable
 class WorkItemRecord {
   const WorkItemRecord({
     required this.id,
@@ -1092,6 +1173,13 @@ class WorkItemRecord {
     required this.status,
     required this.summary,
     this.dueAt,
+    this.displayState,
+    this.botId,
+    this.scheduledAt,
+    this.instructions,
+    this.prerequisites = const <String>[],
+    this.pendingReceiptId,
+    this.receipt,
   });
 
   final String id;
@@ -1101,8 +1189,39 @@ class WorkItemRecord {
   final String status;
   final LocalizedText summary;
   final DateTime? dueAt;
+  final String? displayState;
+  final String? botId;
+  final DateTime? scheduledAt;
+  final String? instructions;
+  final List<String> prerequisites;
+  final String? pendingReceiptId;
+  final String? receipt;
 
   bool get isHuman => executorType == 'human';
+
+  WorkItemRecord copyWith({
+    String? status,
+    String? displayState,
+    String? pendingReceiptId,
+    String? receipt,
+    DateTime? scheduledAt,
+  }) =>
+      WorkItemRecord(
+        id: id,
+        outcomeId: outcomeId,
+        title: title,
+        executorType: executorType,
+        status: status ?? this.status,
+        summary: summary,
+        dueAt: dueAt,
+        displayState: displayState ?? this.displayState,
+        botId: botId,
+        scheduledAt: scheduledAt ?? this.scheduledAt,
+        instructions: instructions,
+        prerequisites: prerequisites,
+        pendingReceiptId: pendingReceiptId ?? this.pendingReceiptId,
+        receipt: receipt ?? this.receipt,
+      );
 }
 
 enum TranscriptKind { system, bot, tool, user }
@@ -1160,6 +1279,12 @@ class OutcomeRecord {
     this.planningFailed = false,
     this.actionableHumanCount,
     this.tags = const <String>[],
+    this.description,
+    this.criteria = const <OutcomeCriterionRecord>[],
+    this.outputs = const <OutcomeOutputRecord>[],
+    this.decisions = const <DecisionRecord>[],
+    this.plannerTurns = const <OutcomePlannerTurn>[],
+    this.isDetailSnapshot = false,
   });
 
   final String id;
@@ -1203,6 +1328,12 @@ class OutcomeRecord {
   final bool planningFailed;
   final int? actionableHumanCount;
   final List<String> tags;
+  final String? description;
+  final List<OutcomeCriterionRecord> criteria;
+  final List<OutcomeOutputRecord> outputs;
+  final List<DecisionRecord> decisions;
+  final List<OutcomePlannerTurn> plannerTurns;
+  final bool isDetailSnapshot;
 
   ContractRevision get latestRevision => revisions.last;
   ContractRevision? get previousRevision => revisions.length > 1 ? revisions[revisions.length - 2] : null;
@@ -1224,6 +1355,12 @@ class OutcomeRecord {
     String? rawStatus,
     DateTime? due,
     String? dueAtRaw,
+    String? description,
+    List<OutcomeCriterionRecord>? criteria,
+    List<OutcomeOutputRecord>? outputs,
+    List<DecisionRecord>? decisions,
+    List<OutcomePlannerTurn>? plannerTurns,
+    bool? isDetailSnapshot,
   }) {
     return OutcomeRecord(
       id: id,
@@ -1267,6 +1404,12 @@ class OutcomeRecord {
       planningFailed: planningFailed,
       actionableHumanCount: actionableHumanCount,
       tags: tags,
+      description: description ?? this.description,
+      criteria: criteria ?? this.criteria,
+      outputs: outputs ?? this.outputs,
+      decisions: decisions ?? this.decisions,
+      plannerTurns: plannerTurns ?? this.plannerTurns,
+      isDetailSnapshot: isDetailSnapshot ?? this.isDetailSnapshot,
     );
   }
 }
@@ -1383,6 +1526,8 @@ class HumanActionRecord {
     this.status = HumanActionStatus.notStarted,
     this.receipt,
     this.knowledge = const <KnowledgeDoc>[],
+    this.pendingReceiptId,
+    this.rawStatus,
   });
 
   final String id;
@@ -1395,8 +1540,17 @@ class HumanActionRecord {
   final HumanActionStatus status;
   final String? receipt;
   final List<KnowledgeDoc> knowledge;
+  final String? pendingReceiptId;
+  final String? rawStatus;
 
-  HumanActionRecord copyWith({HumanActionStatus? status, String? receipt}) => HumanActionRecord(
+  HumanActionRecord copyWith({
+    HumanActionStatus? status,
+    String? receipt,
+    String? pendingReceiptId,
+    String? rawStatus,
+    bool clearPendingReceiptId = false,
+  }) =>
+      HumanActionRecord(
         id: id,
         title: title,
         instructions: instructions,
@@ -1407,6 +1561,8 @@ class HumanActionRecord {
         status: status ?? this.status,
         receipt: receipt ?? this.receipt,
         knowledge: knowledge,
+        pendingReceiptId: clearPendingReceiptId ? null : (pendingReceiptId ?? this.pendingReceiptId),
+        rawStatus: rawStatus ?? this.rawStatus,
       );
 }
 
@@ -1427,13 +1583,15 @@ class PluginWorkItem {
     this.workspace,
     this.agentType,
     this.outcomeId,
+    this.requestRunId,
+    this.hasServerRevision = true,
   });
 
   final String id;
   final LocalizedText plugin;
   final LocalizedText title;
   final int revision;
-  final int acknowledgedRevision;
+  final int? acknowledgedRevision;
   final List<LocalizedText> history;
   final DateTime updatedAt;
   final String state;
@@ -1443,12 +1601,17 @@ class PluginWorkItem {
   final String? workspace;
   final String? agentType;
   final String? outcomeId;
+  final String? requestRunId;
+  final bool hasServerRevision;
 
-  bool get acknowledged => acknowledgedRevision >= revision;
+  bool get acknowledged => acknowledgedRevision != null && acknowledgedRevision! >= revision;
 
   /// Matches desktop `PluginActivity.tsx` `needsAttention(item)`.
   bool get needsAttention =>
-      attention != null && attention!.isNotEmpty && needsMeVisible && revision != acknowledgedRevision;
+      attention != null &&
+      attention!.isNotEmpty &&
+      needsMeVisible &&
+      (!hasServerRevision || revision != acknowledgedRevision);
 
   bool get isRunning => !needsAttention && state == 'working';
 
@@ -1470,6 +1633,8 @@ class PluginWorkItem {
         workspace: workspace,
         agentType: agentType,
         outcomeId: outcomeId,
+        requestRunId: requestRunId,
+        hasServerRevision: hasServerRevision,
       );
 }
 

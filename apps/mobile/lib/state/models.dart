@@ -413,6 +413,8 @@ class CalendarEvent {
     this.timeLabel,
     this.botId,
     this.overdue = false,
+    this.outcomeId,
+    this.workItemId,
   });
 
   final String id;
@@ -425,6 +427,8 @@ class CalendarEvent {
   final LocalizedText meta;
   final String? botId;
   final bool overdue;
+  final String? outcomeId;
+  final String? workItemId;
 
   bool get allDay => timeLabel == null;
 }
@@ -948,6 +952,9 @@ class ActiveTask {
     this.totalSteps,
     this.queued = false,
     this.collaboration = false,
+    this.origin,
+    this.channelId,
+    this.startedAt,
   });
 
   final String id;
@@ -958,6 +965,9 @@ class ActiveTask {
   final int? totalSteps;
   final bool queued;
   final bool collaboration;
+  final String? origin;
+  final String? channelId;
+  final DateTime? startedAt;
 
   double? get progress {
     final current = step;

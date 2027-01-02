@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../bridge/api.dart' as ffi;
+import '../features/outcomes/goal_model.dart';
 import '../features/outcomes/outcomes_store.dart';
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
+import 'live_backend_service.dart';
 
 // -----------------------------------------------------------------------------
 // Activity Panel Live Models (`GET /api/v0/activity/panel*`)
@@ -89,6 +91,12 @@ class ActivityPanelSnapshot {
   final List<ActivityApprovalView> approvals;
 }
 
+typedef OutcomeApiRequestFn = Future<String> Function({
+  required String method,
+  required String apiPath,
+  String? bodyJson,
+});
+
 // -----------------------------------------------------------------------------
 // Live Outcome, Work Item, Decision Inbox & Activity Panel Gateway
 // -----------------------------------------------------------------------------
@@ -96,9 +104,16 @@ class ActivityPanelSnapshot {
 /// Real-server gateway for Spec 006 Outcomes, Work Items, Decision Inbox,
 /// Human Action Cards, Plugin Work, and Spec 004 Activity Panel.
 class LiveOutcomeGateway {
-  LiveOutcomeGateway({required this.controller});
+  LiveOutcomeGateway({
+    required this.controller,
+    OutcomeApiRequestFn? request,
+    Future<void> Function()? onRefreshWorkspace,
+  })  : _request = request ?? ffi.apiRequest,
+        _onRefreshWorkspace = onRefreshWorkspace;
 
   final AppController controller;
+  final OutcomeApiRequestFn _request;
+  final Future<void> Function()? _onRefreshWorkspace;
   int _reqCounter = 0;
   String? lastSyncError;
 
@@ -107,430 +122,181 @@ class LiveOutcomeGateway {
     return 'mob-$prefix-${DateTime.now().microsecondsSinceEpoch}-$_reqCounter';
   }
 
-  /// Syncs outcomes, todos, pending decision/acceptance/human inbox items,
-  /// and plugin work items from the live server into [AppController] and
-  /// [OutcomesStore].
+  /// Syncs outcomes and plugin work via the single desktop-aligned pipeline so
+  /// list and detail snapshots never diverge or overwrite each other with
+  /// legacy defaults.
   Future<void> syncWorkspace(OutcomesStore store) async {
     if (!controller.isLive) return;
     lastSyncError = null;
     store.setSyncError(null);
-
-    await Future.wait<void>(<Future<void>>[
-      _syncOutcomesAndTodos(store),
-      _syncOutcomeInbox(store),
-      _syncPluginWork(store),
-    ]);
-    store.setSyncError(lastSyncError);
-  }
-
-  Future<void> _syncOutcomesAndTodos(OutcomesStore store) async {
+    if (_onRefreshWorkspace != null) {
+      await _onRefreshWorkspace();
+      lastSyncError = store.syncError;
+      return;
+    }
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes?limit=100');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['outcomes'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-
-      final summaries = <OutcomeSummary>[];
-      final records = <OutcomeRecord>[];
-      final todos = <TodoEntry>[];
-      final now = DateTime.now();
-      final weekEnd = now.add(const Duration(days: 7));
-      var inProgress = 0;
-      var dueThisWeek = 0;
-      var doneThisWeek = 0;
-
-      for (final rawItem in list.whereType<Map>()) {
-        final item = Map<String, dynamic>.from(rawItem);
-        final id = (item['id'] ?? '').toString();
-        if (id.isEmpty) continue;
-        final kind = (item['kind'] ?? 'goal').toString().toLowerCase();
-        final status = (item['status'] ?? 'draft').toString().toLowerCase();
-        final title = (item['title'] ?? '未命名目标').toString();
-        final dueDt = _parseDateTime(item['dueAt'] ?? item['due_at'] ?? item['scheduledAt'] ?? item['scheduled_at']);
-        final revision = _asInt(item['revision']) ?? 1;
-        final contractRev = _asInt(item['currentContractRevision'] ?? item['current_contract_revision']) ?? 1;
-        final botId = (item['leadBotId'] ?? item['lead_bot_id'] ?? item['botId'] ?? item['bot_id'])?.toString();
-
-        if (kind == 'todo') {
-          final done = status == 'completed' || status == 'done' || status == 'closed' || status == 'cancelled';
-          todos.add(
-            TodoEntry(
-              id: id,
-              title: LocalizedText.same(title),
-              due: dueDt ?? now.add(const Duration(hours: 8)),
-              done: done,
-              serverRevision: revision,
-            ),
-          );
-          if (done) doneThisWeek++;
-          continue;
-        }
-
-        final phase = _mapOutcomePhase(status);
-        if (phase == OutcomePhase.running || phase == OutcomePhase.waiting || phase == OutcomePhase.approved) {
-          inProgress++;
-        }
-        if (phase == OutcomePhase.accepted) {
-          doneThisWeek++;
-        }
-        if (dueDt != null && !dueDt.isAfter(weekEnd) && phase != OutcomePhase.accepted && phase != OutcomePhase.cancelled) {
-          dueThisWeek++;
-        }
-
-        final completedSteps = _asInt(item['completedSteps'] ?? item['completed_steps']) ?? 0;
-        final totalSteps = (_asInt(item['totalSteps'] ?? item['total_steps']) ?? 1).clamp(1, 99);
-        final summaryText = (item['summary'] ?? status).toString();
-
-        summaries.add(
-          OutcomeSummary(
-            id: id,
-            title: LocalizedText.same(title),
-            status: LocalizedText.same(summaryText),
-            stepsDone: completedSteps,
-            stepsTotal: totalSteps,
-            due: _formatShortDate(dueDt),
-            botId: botId,
-          ),
-        );
-
-        final existing = store.outcomeById(id);
-        records.add(
-          OutcomeRecord(
-            id: id,
-            title: LocalizedText.same(title),
-            botId: botId ?? (controller.bots.isNotEmpty ? controller.bots.first.id : ''),
-            phase: phase,
-            origin: OutcomeOrigin.planner,
-            due: dueDt ?? now.add(const Duration(days: 7)),
-            stepsDone: completedSteps,
-            stepsTotal: totalSteps,
-            statusLine: LocalizedText.same(summaryText),
-            serverRevision: revision,
-            contractRevision: contractRev,
-            approvedRevision: phase == OutcomePhase.approved || phase == OutcomePhase.running || phase == OutcomePhase.accepted
-                ? contractRev
-                : existing?.approvedRevision,
-            revisions: existing?.revisions ??
-                <ContractRevision>[
-                  ContractRevision(
-                    number: contractRev,
-                    summary: LocalizedText.same(summaryText),
-                    clauses: <LocalizedText>[LocalizedText.same(title)],
-                  ),
-                ],
-            workItems: existing?.workItems ?? const <WorkItemRecord>[],
-            transcript: existing?.transcript ?? const <TranscriptEntry>[],
-            evidence: existing?.evidence ?? const <EvidenceItem>[],
-          ),
-        );
+      final rawItems = <Map>[];
+      String? cursor;
+      for (var page = 0; page < 50; page++) {
+        final query = cursor == null || cursor.isEmpty
+            ? 'includeArchived=true&limit=100'
+            : 'includeArchived=true&limit=100&cursor=${Uri.encodeQueryComponent(cursor)}';
+        final raw = await _request(method: 'GET', apiPath: '/api/v0/outcomes?$query');
+        final decoded = jsonDecode(raw);
+        final list = decoded is Map
+            ? (decoded['items'] as List? ?? decoded['outcomes'] as List? ?? const <dynamic>[])
+            : (decoded is List ? decoded : const <dynamic>[]);
+        rawItems.addAll(list.whereType<Map>());
+        final next = decoded is Map ? decoded['nextCursor']?.toString() : null;
+        if (next == null || next.isEmpty) break;
+        cursor = next;
       }
-
-      store.applyLiveOutcomes(records);
-      store.applyLiveTodos(todos);
-      controller.applyOutcomes(
-        summaries,
-        OutcomeStats(
-          needsMe: controller.needsMeCount + todos.where((t) => !t.done).length,
-          inProgress: inProgress,
-          dueThisWeek: dueThisWeek,
-          doneThisWeek: doneThisWeek,
-        ),
+      final records = <OutcomeRecord>[
+        for (final row in rawItems)
+          (() {
+            final id = (row['id'] ?? '').toString();
+            final existing = id.isEmpty ? null : store.outcomeById(id);
+            final rowRev = _asInt(row['revision']) ?? 1;
+            final reusable = (existing != null && existing.serverRevision == rowRev) ? existing : null;
+            return parseOutcomeRecordFromWire(row, existing: reusable);
+          })(),
+      ];
+      List<PluginWorkItem> pluginWork = const <PluginWorkItem>[];
+      if (!controller.enterpriseFailClosed) {
+        try {
+          final pwRaw = await _request(method: 'GET', apiPath: '/api/v0/plugin-work?includeAll=true');
+          pluginWork = LiveBackendService.parsePluginWorkJson(pwRaw);
+        } catch (_) {}
+      }
+      LiveBackendService.applyDesktopAlignedOutcomes(
+        controller: controller,
+        records: records,
+        pluginWork: pluginWork,
       );
     } catch (err) {
       lastSyncError = err.toString();
       store.setSyncError(lastSyncError);
-      debugPrint('[LiveOutcomeGateway] _syncOutcomesAndTodos failed: $err');
+      debugPrint('[LiveOutcomeGateway] syncWorkspace failed: $err');
     }
   }
 
-  Future<void> _syncOutcomeInbox(OutcomesStore store) async {
-    try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcome-inbox?status=pending&limit=50');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['items'] as List? ?? decoded['entries'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-
-      final decisions = <DecisionRecord>[];
-      final humanActions = <HumanActionRecord>[];
-      final inboxNeedsMe = <NeedsMeItem>[];
-
-      for (final rawItem in list.whereType<Map>()) {
-        final item = Map<String, dynamic>.from(rawItem);
-        final category = (item['category'] ?? item['kind'] ?? '').toString().toLowerCase();
-        final title = (item['title'] ?? item['outcomeTitle'] ?? '待处理事项').toString();
-        final summary = (item['summary'] ?? item['prompt'] ?? item['outcomeTitle'] ?? '').toString();
-        final outcomeId = (item['outcomeId'] ?? item['outcome_id'])?.toString();
-        final decisionId = (item['decisionId'] ?? item['decision_id'])?.toString();
-        final workItemId = (item['workItemId'] ?? item['work_item_id'])?.toString();
-        final contractRev = _asInt(item['contractRevision'] ?? item['contract_revision']) ?? 1;
-        final botId = (item['botId'] ?? item['bot_id'])?.toString();
-
-        if (category == 'decision_pending' || decisionId != null) {
-          final id = decisionId ?? (item['id'] ?? '').toString();
-          if (id.isEmpty) continue;
-          final existing = store.decisionById(id);
-          final opts = _parseDecisionOptions(item['options']) ?? existing?.options ?? const <DecisionOption>[];
-          decisions.add(
-            DecisionRecord(
-              id: id,
-              needsMeId: 'inbox-dec-$id',
-              outcomeId: outcomeId,
-              expectedContractRevision: contractRev,
-              title: LocalizedText.same(title),
-              context: LocalizedText.same(summary),
-              botId: botId,
-              options: opts,
-              status: DecisionStatus.open,
-            ),
-          );
-          inboxNeedsMe.add(
-            NeedsMeItem(
-              id: 'inbox-dec-$id',
-              kind: NeedsMeKind.decision,
-              title: LocalizedText.same(title),
-              meta: LocalizedText.same(summary),
-              botId: botId,
-            ),
-          );
-        } else if (category == 'human_action_pending' || workItemId != null) {
-          final wid = workItemId ?? (item['id'] ?? '').toString();
-          if (wid.isEmpty) continue;
-          humanActions.add(
-            HumanActionRecord(
-              id: wid,
-              outcomeId: outcomeId,
-              expectedContractRevision: contractRev,
-              title: LocalizedText.same(title),
-              instructions: LocalizedText.same(summary.isEmpty ? title : summary),
-              botId: botId,
-              status: _mapHumanStatus((item['status'] ?? 'pending').toString()),
-            ),
-          );
-          inboxNeedsMe.add(
-            NeedsMeItem(
-              id: 'inbox-ha-$wid',
-              kind: NeedsMeKind.todo,
-              title: LocalizedText.same(title),
-              meta: LocalizedText.same(summary),
-              botId: botId,
-            ),
-          );
-        } else if (category == 'acceptance_pending' && outcomeId != null) {
-          inboxNeedsMe.add(
-            NeedsMeItem(
-              id: 'inbox-acc-$outcomeId',
-              kind: NeedsMeKind.acceptance,
-              title: LocalizedText.same(title),
-              meta: LocalizedText.same(summary),
-              botId: botId,
-            ),
-          );
-          store.bindNeedsMeToOutcome(outcomeId, 'inbox-acc-$outcomeId');
-        }
-      }
-
-      store.applyLiveDecisions(decisions);
-      if (humanActions.isNotEmpty) {
-        store.mergeLiveHumanActions(humanActions);
-      }
-      if (inboxNeedsMe.isNotEmpty) {
-        final merged = <NeedsMeItem>[
-          ...controller.needsMe.where((n) => !n.id.startsWith('inbox-')),
-          ...inboxNeedsMe,
-        ];
-        controller.applyNeedsMe(merged);
-      }
-    } catch (err) {
-      lastSyncError = err.toString();
-      store.setSyncError(lastSyncError);
-      debugPrint('[LiveOutcomeGateway] _syncOutcomeInbox failed: $err');
-    }
-  }
-
-  Future<void> _syncPluginWork(OutcomesStore store) async {
-    try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugin-work?includeAll=true');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['items'] as List? ?? decoded['work'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-      final items = <PluginWorkItem>[];
-      for (final rawItem in list.whereType<Map>()) {
-        final id = (rawItem['id'] ?? '').toString();
-        if (id.isEmpty) continue;
-        final rev = _asInt(rawItem['revision']) ?? 1;
-        final ackRev = _asInt(rawItem['acknowledgedRevision'] ?? rawItem['acknowledged_revision']) ?? 0;
-        final pluginName = (rawItem['pluginName'] ?? rawItem['pluginKey'] ?? rawItem['plugin'] ?? 'Plugin').toString();
-        final title = (rawItem['title'] ?? rawItem['summary'] ?? pluginName).toString();
-        final historyRaw = rawItem['history'] as List? ?? const <dynamic>[];
-        final history = <LocalizedText>[
-          for (final h in historyRaw)
-            LocalizedText.same(h is Map ? (h['summary'] ?? h['text'] ?? h.toString()).toString() : h.toString()),
-        ];
-        items.add(
-          PluginWorkItem(
-            id: id,
-            plugin: LocalizedText.same(pluginName),
-            title: LocalizedText.same(title),
-            revision: rev,
-            acknowledgedRevision: ackRev,
-            history: history,
-            updatedAt: _parseDateTime(rawItem['updatedAt'] ?? rawItem['updated_at']) ?? DateTime.now(),
-          ),
-        );
-      }
-      store.applyLivePluginWork(items);
-    } catch (err) {
-      debugPrint('[LiveOutcomeGateway] _syncPluginWork failed: $err');
-    }
-  }
-
-  /// Hydrates a single outcome's full contract revisions, criteria, evidence,
-  /// and work items (`GET /api/v0/outcomes/{id}` + `GET /api/v0/outcomes/{id}/work-items`).
+  /// Hydrates a single outcome's full contract revision, pending proposal,
+  /// criteria, reviews, evidence, outputs, decisions, and work items
+  /// (including pending human receipts), mirroring desktop `api-client.ts:getOutcome`.
   Future<OutcomeRecord?> loadOutcomeDetail(OutcomesStore store, String outcomeId) async {
     if (!controller.isLive) return store.outcomeById(outcomeId);
+    final encodedId = Uri.encodeComponent(outcomeId);
     try {
-      final results = await Future.wait<String>(<Future<String>>[
-        ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes/$outcomeId'),
-        ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes/$outcomeId/work-items'),
-      ]);
-
-      final detailRoot = jsonDecode(results[0]);
-      final detailMap = detailRoot is Map ? Map<String, dynamic>.from(detailRoot) : const <String, dynamic>{};
-      final outcomeObj = detailMap['outcome'] is Map
+      final rawDetail = await _request(method: 'GET', apiPath: '/api/v0/outcomes/$encodedId');
+      final decoded = jsonDecode(rawDetail);
+      if (decoded is! Map) return store.outcomeById(outcomeId);
+      final detailMap = Map<String, dynamic>.from(decoded);
+      final base = detailMap['outcome'] is Map
           ? Map<String, dynamic>.from(detailMap['outcome'] as Map)
           : detailMap;
 
-      final title = (outcomeObj['title'] ?? '目标').toString();
-      final status = (outcomeObj['status'] ?? 'draft').toString().toLowerCase();
-      final serverRev = _asInt(outcomeObj['revision']) ?? 1;
-      final contractRev = _asInt(outcomeObj['currentContractRevision'] ?? outcomeObj['current_contract_revision']) ?? 1;
-      final prereviewTurnId = (detailMap['prereviewTurnId'] ??
-              detailMap['prereview_turn_id'] ??
-              outcomeObj['prereviewTurnId'] ??
-              outcomeObj['prereview_turn_id'])
-          ?.toString();
-      final botId = (outcomeObj['leadBotId'] ?? outcomeObj['lead_bot_id'] ?? outcomeObj['botId'])?.toString() ?? '';
-      final dueDt = _parseDateTime(outcomeObj['dueAt'] ?? outcomeObj['due_at']) ?? DateTime.now().add(const Duration(days: 7));
-
-      // Parse contract revisions
-      final revRaw = detailMap['revisions'] as List? ??
-          (detailMap['contractRevision'] != null ? <dynamic>[detailMap['contractRevision']] : const <dynamic>[]);
-      final criteriaRaw = detailMap['criteria'] as List? ?? const <dynamic>[];
-      final revisions = <ContractRevision>[];
-      for (final r in revRaw.whereType<Map>()) {
-        final num = _asInt(r['revision']) ?? 1;
-        final summary = (r['changeSummary'] ?? r['summary'] ?? r['goal'] ?? '合同 v$num').toString();
-        final clauses = <LocalizedText>[];
-        if (r['goal'] is String && (r['goal'] as String).isNotEmpty) {
-          clauses.add(LocalizedText.same(r['goal'] as String));
-        }
-        for (final c in criteriaRaw.whereType<Map>()) {
-          final stmt = (c['statement'] ?? c['title'] ?? '').toString().trim();
-          if (stmt.isNotEmpty) clauses.add(LocalizedText.same(stmt));
-        }
-        if (clauses.isEmpty) clauses.add(LocalizedText.same(title));
-        revisions.add(ContractRevision(number: num, summary: LocalizedText.same(summary), clauses: clauses));
-      }
-      if (revisions.isEmpty) {
-        revisions.add(
-          ContractRevision(
-            number: contractRev,
-            summary: LocalizedText.same((outcomeObj['summary'] ?? title).toString()),
-            clauses: <LocalizedText>[
-              for (final c in criteriaRaw.whereType<Map>())
-                if ((c['statement'] ?? '').toString().isNotEmpty) LocalizedText.same(c['statement'].toString()),
-              if (criteriaRaw.isEmpty) LocalizedText.same(title),
-            ],
-          ),
-        );
+      // Legacy server fallback: fetch newer proposal revision if omitted from detail.
+      final revisionsCount = _asInt(base['revisionsCount']);
+      final currentRevNum = (base['contractRevision'] is Map
+              ? _asInt((base['contractRevision'] as Map)['revision'])
+              : null) ??
+          0;
+      if (base['pendingContractRevision'] == null &&
+          revisionsCount != null &&
+          revisionsCount > currentRevNum) {
+        try {
+          final revRaw = await _request(
+            method: 'GET',
+            apiPath: '/api/v0/outcomes/$encodedId/revisions/$revisionsCount',
+          );
+          final revDecoded = jsonDecode(revRaw);
+          if (revDecoded is Map && revDecoded['revision'] is Map) {
+            final rev = Map<String, dynamic>.from(revDecoded['revision'] as Map);
+            if (rev['status']?.toString() == 'pending_approval') {
+              base['pendingContractRevision'] = rev['revision'];
+              base['proposal'] = <String, Object?>{
+                'id': rev['id'],
+                'revision': rev['revision'],
+                'status': rev['status'],
+                'goalStatement': rev['goal_statement'] ?? rev['goalStatement'] ?? '',
+                'deliverables': rev['deliverables'],
+                'criteria': revDecoded['criteria'] ?? const <dynamic>[],
+              };
+            }
+          }
+        } catch (_) {}
       }
 
-      // Parse evidence
-      final evidenceRaw = detailMap['evidence'] as List? ?? const <dynamic>[];
-      final evidence = <EvidenceItem>[
-        for (final ev in evidenceRaw.whereType<Map>())
-          EvidenceItem(
-            id: (ev['id'] ?? '').toString(),
-            criterionId: (ev['criterionId'] ?? ev['criterion_id'])?.toString(),
-            title: LocalizedText.same((ev['contentSummary'] ?? ev['sourceType'] ?? '证据').toString()),
-            level: _mapCredibility((ev['credibility'] ?? 'self_checked').toString()),
-            note: LocalizedText.same((ev['sourceRef'] ?? ev['sourceType'] ?? '').toString()),
-          ),
-      ];
+      final existing = store.outcomeById(outcomeId);
+      var record = parseOutcomeRecordFromWire(base, existing: existing);
 
-      // Parse work items
-      final wiRoot = jsonDecode(results[1]);
-      final wiList = wiRoot is Map
-          ? (wiRoot['workItems'] as List? ?? wiRoot['items'] as List? ?? const <dynamic>[])
-          : (wiRoot is List ? wiRoot : const <dynamic>[]);
-      final workItems = <WorkItemRecord>[];
+      // Hydrate pending human receipt details for submitted/review_pending human work items.
+      final hydratedWorkItems = <WorkItemRecord>[];
       final humanActions = <HumanActionRecord>[];
-      var doneCount = 0;
-      for (final rawWi in wiList.whereType<Map>()) {
-        final wi = Map<String, dynamic>.from(rawWi);
-        final wid = (wi['id'] ?? '').toString();
-        if (wid.isEmpty) continue;
-        final wiTitle = (wi['title'] ?? wi['workKey'] ?? '工作项').toString();
-        final wiStatus = (wi['status'] ?? 'pending').toString().toLowerCase();
-        final execType = (wi['executorType'] ?? wi['executor_type'] ?? 'bot').toString().toLowerCase();
-        final wiSummary = (wi['description'] ?? wi['statusReason'] ?? wi['summary'] ?? '').toString();
-        if (wiStatus == 'completed' || wiStatus == 'done' || wiStatus == 'accepted') {
-          doneCount++;
+      for (final wi in record.workItems) {
+        var nextWi = wi;
+        if (wi.isHuman &&
+            (wi.status == 'submitted' || wi.status == 'review_pending') &&
+            !wi.id.startsWith('plan:')) {
+          try {
+            final wiRaw = await _request(
+              method: 'GET',
+              apiPath: '/api/v0/work-items/${Uri.encodeComponent(wi.id)}',
+            );
+            final wiDecoded = jsonDecode(wiRaw);
+            if (wiDecoded is Map) {
+              final receipts = (wiDecoded['receipts'] as List? ?? const <dynamic>[])
+                  .whereType<Map>()
+                  .where((r) => r['status']?.toString() == 'submitted')
+                  .toList()
+                ..sort((a, b) => (_asInt(b['sequence']) ?? 0).compareTo(_asInt(a['sequence']) ?? 0));
+              if (receipts.isNotEmpty) {
+                final latest = receipts.first;
+                final payload = latest['payload'] is Map ? latest['payload'] as Map : const <String, dynamic>{};
+                final receiptText = (payload['text'] ?? payload['comment'])?.toString();
+                nextWi = wi.copyWith(
+                  pendingReceiptId: latest['id']?.toString(),
+                  receipt: receiptText,
+                );
+              }
+            }
+          } catch (_) {}
         }
-        workItems.add(
-          WorkItemRecord(
-            id: wid,
-            outcomeId: outcomeId,
-            title: LocalizedText.same(wiTitle),
-            executorType: execType,
-            status: wiStatus,
-            summary: LocalizedText.same(wiSummary),
-            dueAt: _parseDateTime(wi['dueAt'] ?? wi['due_at'] ?? wi['scheduledAt']),
-          ),
-        );
-        if (execType == 'human') {
+        hydratedWorkItems.add(nextWi);
+
+        if (nextWi.isHuman && !nextWi.id.startsWith('plan:')) {
           humanActions.add(
             HumanActionRecord(
-              id: wid,
+              id: nextWi.id,
               outcomeId: outcomeId,
-              expectedContractRevision: contractRev,
-              title: LocalizedText.same(wiTitle),
-              instructions: LocalizedText.same(wiSummary.isEmpty ? wiTitle : wiSummary),
-              botId: botId,
-              status: _mapHumanStatus(wiStatus),
+              expectedContractRevision: record.currentContractRevision > 0
+                  ? record.currentContractRevision
+                  : record.contractRevision,
+              title: nextWi.title,
+              instructions: LocalizedText.same(
+                (nextWi.instructions ?? nextWi.summary.zh).trim().isNotEmpty
+                    ? (nextWi.instructions ?? nextWi.summary.zh).trim()
+                    : nextWi.title.zh,
+              ),
+              botId: record.botId.isEmpty ? null : record.botId,
+              status: _mapHumanStatus(nextWi.status),
+              receipt: nextWi.receipt,
+              pendingReceiptId: nextWi.pendingReceiptId,
+              rawStatus: nextWi.status,
             ),
           );
         }
       }
 
+      if (hydratedWorkItems.isNotEmpty) {
+        record = record.copyWith(workItems: hydratedWorkItems);
+      }
       if (humanActions.isNotEmpty) {
         store.mergeLiveHumanActions(humanActions);
       }
-
-      final existing = store.outcomeById(outcomeId);
-      final record = OutcomeRecord(
-        id: outcomeId,
-        needsMeId: existing?.needsMeId,
-        title: LocalizedText.same(title),
-        botId: botId,
-        phase: _mapOutcomePhase(status),
-        origin: OutcomeOrigin.planner,
-        due: dueDt,
-        stepsDone: doneCount,
-        stepsTotal: workItems.isEmpty ? 1 : workItems.length,
-        serverRevision: serverRev,
-        contractRevision: contractRev,
-        prereviewTurnId: (prereviewTurnId != null && prereviewTurnId.isNotEmpty)
-            ? prereviewTurnId
-            : existing?.prereviewTurnId,
-        revisions: revisions,
-        workItems: workItems,
-        evidence: evidence,
-        transcript: existing?.transcript ?? const <TranscriptEntry>[],
-      );
+      for (final dec in record.decisions) {
+        store.upsertLiveDecision(dec);
+      }
       store.upsertLiveOutcome(record);
       return record;
     } catch (err) {
@@ -541,32 +307,103 @@ class LiveOutcomeGateway {
     }
   }
 
-  /// Adopts a prereview verdict (`POST /api/v0/outcomes/{id}/reviews/adopt-prereview`)
-  /// matching server `AdoptPrereviewRequest { expectedRevision, turnId, clientRequestId }`.
-  Future<void> adoptPrereview(
-    OutcomesStore store,
-    String outcomeId,
-    String evidenceId,
-  ) async {
-    var record = store.outcomeById(outcomeId);
-    if (record == null || record.prereviewTurnId == null || record.prereviewTurnId!.isEmpty) {
-      record = await loadOutcomeDetail(store, outcomeId);
+  /// Hydrates one human work item detail (`GET /api/v0/work-items/{wid}`),
+  /// including its latest pending receipt so `HumanActionScreen` can be opened
+  /// directly from Calendar or Notifications.
+  Future<HumanActionRecord?> loadWorkItemDetail(OutcomesStore store, String workItemId) async {
+    if (!controller.isLive) return store.humanActionById(workItemId);
+    try {
+      final raw = await _request(
+        method: 'GET',
+        apiPath: '/api/v0/work-items/${Uri.encodeComponent(workItemId)}',
+      );
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return store.humanActionById(workItemId);
+      final wi = decoded['workItem'] is Map
+          ? Map<String, dynamic>.from(decoded['workItem'] as Map)
+          : Map<String, dynamic>.from(decoded);
+      final card = decoded['card'] is Map ? Map<String, dynamic>.from(decoded['card'] as Map) : null;
+      final receipts = (decoded['receipts'] as List? ?? const <dynamic>[])
+          .whereType<Map>()
+          .toList()
+        ..sort((a, b) => (_asInt(b['sequence']) ?? 0).compareTo(_asInt(a['sequence']) ?? 0));
+      final pending = receipts.where((r) => r['status']?.toString() == 'submitted').firstOrNull;
+      final latestReceipt = pending ?? receipts.firstOrNull;
+      final payload = latestReceipt?['payload'] is Map ? latestReceipt!['payload'] as Map : const <String, dynamic>{};
+      final existing = store.humanActionById(workItemId);
+      final outcomeId = (wi['outcomeId'] ?? wi['outcome_id'] ?? existing?.outcomeId)?.toString();
+      var outcome = (outcomeId == null || outcomeId.isEmpty) ? null : store.outcomeById(outcomeId);
+      if (outcome == null && outcomeId != null && outcomeId.isNotEmpty) {
+        outcome = await loadOutcomeDetail(store, outcomeId);
+      }
+      final rawStatus = (wi['status'] ?? existing?.rawStatus ?? 'pending').toString().toLowerCase();
+      final title = (wi['title'] ?? card?['title'] ?? existing?.title.zh ?? '人工步骤').toString();
+      final instructions = (card?['purpose'] ??
+              card?['instructions'] ??
+              wi['instructions'] ??
+              wi['status_reason'] ??
+              wi['statusReason'] ??
+              existing?.instructions.zh ??
+              title)
+          .toString();
+
+      final rec = HumanActionRecord(
+        id: workItemId,
+        outcomeId: outcomeId,
+        expectedContractRevision: _asInt(wi['contractRevision'] ?? wi['contract_revision']) ??
+            (outcome != null ? outcome.currentContractRevision : existing?.expectedContractRevision ?? 1),
+        eventId: existing?.eventId,
+        title: LocalizedText.same(title),
+        instructions: LocalizedText.same(instructions),
+        botId: (wi['botId'] ?? wi['bot_id'] ?? existing?.botId)?.toString(),
+        status: _mapHumanStatus(rawStatus),
+        receipt: (payload['text'] ?? payload['comment'] ?? existing?.receipt)?.toString(),
+        pendingReceiptId: pending?['id']?.toString(),
+        rawStatus: rawStatus,
+        knowledge: existing?.knowledge ?? const <KnowledgeDoc>[],
+      );
+      store.mergeLiveHumanActions(<HumanActionRecord>[rec]);
+      return rec;
+    } catch (err) {
+      debugPrint('[LiveOutcomeGateway] loadWorkItemDetail($workItemId) failed: $err');
+      return store.humanActionById(workItemId);
     }
-    final turnId = record?.prereviewTurnId;
-    if (record == null || turnId == null || turnId.isEmpty) {
-      throw StateError('No prereview turn available to adopt for this outcome');
+  }
+
+  /// Loads planner conversation turns (`GET /api/v0/outcomes/{id}/thread`).
+  Future<List<OutcomePlannerTurn>> loadOutcomeThread(OutcomesStore store, String outcomeId) async {
+    if (!controller.isLive) return store.outcomeById(outcomeId)?.plannerTurns ?? const <OutcomePlannerTurn>[];
+    try {
+      final raw = await _request(
+        method: 'GET',
+        apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/thread',
+      );
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const <OutcomePlannerTurn>[];
+      final turnsRaw = (decoded['plannerTurns'] as List? ?? const <dynamic>[]).whereType<Map>();
+      final turns = <OutcomePlannerTurn>[];
+      var idx = 0;
+      for (final t in turnsRaw) {
+        idx += 1;
+        final payload = t['payload'] is Map ? t['payload'] as Map : const <String, dynamic>{};
+        turns.add(
+          OutcomePlannerTurn(
+            id: (t['id'] ?? 'turn-$idx').toString(),
+            sequence: _asInt(t['sequence']) ?? idx,
+            purpose: (t['purpose'] ?? 'plan').toString(),
+            status: (t['status'] ?? 'completed').toString(),
+            prompt: (payload['text'] ?? payload['prompt'])?.toString(),
+            summary: payload['summary']?.toString(),
+            createdAt: _parseDateTime(t['created_at'] ?? t['createdAt']),
+          ),
+        );
+      }
+      store.applyOutcomePlannerTurns(outcomeId, turns);
+      return turns;
+    } catch (err) {
+      debugPrint('[LiveOutcomeGateway] loadOutcomeThread($outcomeId) failed: $err');
+      return store.outcomeById(outcomeId)?.plannerTurns ?? const <OutcomePlannerTurn>[];
     }
-    await ffi.apiRequest(
-      method: 'POST',
-      apiPath: '/api/v0/outcomes/$outcomeId/reviews/adopt-prereview',
-      bodyJson: jsonEncode(<String, Object?>{
-        'expectedRevision': record.serverRevision,
-        'turnId': turnId,
-        'clientRequestId': _nextClientRequestId('adopt'),
-      }),
-    );
-    store.adoptEvidence(outcomeId, evidenceId);
-    await loadOutcomeDetail(store, outcomeId);
   }
 
   /// Fetches execution transcript for a specific work item
@@ -578,9 +415,10 @@ class LiveOutcomeGateway {
   ) async {
     if (!controller.isLive) return store.outcomeById(outcomeId)?.transcript ?? const <TranscriptEntry>[];
     try {
-      final raw = await ffi.apiRequest(
+      final raw = await _request(
         method: 'GET',
-        apiPath: '/api/v0/outcomes/$outcomeId/work-items/$workItemId/transcript?limit=50',
+        apiPath:
+            '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/work-items/${Uri.encodeComponent(workItemId)}/transcript?limit=50',
       );
       final decoded = jsonDecode(raw);
       final list = decoded is Map
@@ -603,27 +441,233 @@ class LiveOutcomeGateway {
   }
 
   /// Submits smart intake to `POST /api/v0/outcomes/intake`.
-  Future<void> submitIntake(OutcomesStore store, {required String text, String? botId}) async {
-    final res = await ffi.apiRequest(
+  Future<void> submitIntake(
+    OutcomesStore store, {
+    required String text,
+    String? botId,
+    bool botSpecified = false,
+  }) async {
+    await _request(
       method: 'POST',
       apiPath: '/api/v0/outcomes/intake',
       bodyJson: jsonEncode(<String, Object?>{
         'text': text.trim(),
         if (botId != null && botId.isNotEmpty) 'botId': botId,
+        if (botSpecified) 'botSpecified': true,
         'clientRequestId': _nextClientRequestId('intake'),
       }),
     );
-    debugPrint('[LiveOutcomeGateway] intake response len=${res.length}');
     await syncWorkspace(store);
   }
 
-  Future<void> approveContract(OutcomesStore store, String outcomeId, int revision, {required int expectedRevision}) async {
-    await ffi.apiRequest(
+  /// Directly creates an outcome (`standard`, `todo`, `note`, etc.) via `POST /api/v0/outcomes`.
+  Future<OutcomeRecord?> createOutcome(
+    OutcomesStore store, {
+    required String kind,
+    required String title,
+    String? description,
+    String? botId,
+    DateTime? dueAt,
+    bool autoPlan = true,
+  }) async {
+    final raw = await _request(
       method: 'POST',
-      apiPath: '/api/v0/outcomes/$outcomeId/revisions/$revision/approve',
+      apiPath: '/api/v0/outcomes',
+      bodyJson: jsonEncode(<String, Object?>{
+        'kind': kind,
+        'title': title.trim(),
+        if (description != null && description.trim().isNotEmpty) 'description': description.trim(),
+        if (botId != null && botId.isNotEmpty) 'botId': botId,
+        if (dueAt != null) 'dueAt': dueAt.toUtc().toIso8601String(),
+        if (kind == 'standard') 'autoPlan': autoPlan,
+        'clientRequestId': _nextClientRequestId('create'),
+      }),
+    );
+    OutcomeRecord? created;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        created = parseOutcomeRecordFromWire(decoded);
+        store.upsertLiveOutcome(created);
+      }
+    } catch (_) {}
+    await syncWorkspace(store);
+    return created;
+  }
+
+  /// Unified lifecycle action (`POST /api/v0/outcomes/{id}/actions`):
+  /// `complete`, `accept_todo`, `dismiss`, `restore`, `pause`, `resume`,
+  /// `archive`, `unarchive`, `cancel`, `close_tracked`, `handoff_to_bot`.
+  Future<void> performAction(
+    OutcomesStore store,
+    String outcomeId,
+    String action, {
+    int? expectedRevision,
+    String? botId,
+    DateTime? snoozeUntil,
+    bool reloadDetail = false,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/actions',
+      bodyJson: jsonEncode(<String, Object?>{
+        'action': action,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (botId != null && botId.isNotEmpty) 'botId': botId,
+        if (snoozeUntil != null) 'snoozeUntil': snoozeUntil.toUtc().toIso8601String(),
+        'clientRequestId': _nextClientRequestId('act-$action'),
+      }),
+    );
+    if (reloadDetail) {
+      await loadOutcomeDetail(store, outcomeId);
+    }
+    await syncWorkspace(store);
+  }
+
+  /// Converts an outcome in-place (`POST /api/v0/outcomes/{id}/convert`).
+  Future<void> convertOutcome(
+    OutcomesStore store,
+    String outcomeId, {
+    required String targetKind,
+    required int expectedRevision,
+    String? botId,
+    bool autoPlan = true,
+    bool reloadDetail = false,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/convert',
+      bodyJson: jsonEncode(<String, Object?>{
+        'targetKind': targetKind,
+        'expectedRevision': expectedRevision,
+        if (botId != null && botId.isNotEmpty) 'botId': botId,
+        if (targetKind == 'standard') 'autoPlan': autoPlan,
+        'clientRequestId': _nextClientRequestId('convert'),
+      }),
+    );
+    if (reloadDetail) {
+      await loadOutcomeDetail(store, outcomeId);
+    }
+    await syncWorkspace(store);
+  }
+
+  /// Sets or clears an outcome's orthogonal due date (`PUT /api/v0/outcomes/{id}/due`).
+  Future<void> updateDueDate(
+    OutcomesStore store,
+    String outcomeId,
+    DateTime? dueAt, {
+    bool reloadDetail = false,
+  }) async {
+    await _request(
+      method: 'PUT',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/due',
+      bodyJson: jsonEncode(<String, Object?>{
+        'dueAt': dueAt?.toUtc().toIso8601String(),
+        'clientRequestId': _nextClientRequestId('due'),
+      }),
+    );
+    if (reloadDetail) {
+      await loadOutcomeDetail(store, outcomeId);
+    }
+    await syncWorkspace(store);
+  }
+
+  /// Updates editable outcome metadata (`PATCH /api/v0/outcomes/{id}`).
+  Future<void> patchOutcome(
+    OutcomesStore store,
+    String outcomeId, {
+    required int expectedRevision,
+    String? title,
+    String? summary,
+    String? description,
+    String? urgency,
+  }) async {
+    await _request(
+      method: 'PATCH',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}',
+      bodyJson: jsonEncode(<String, Object?>{
+        if (title != null) 'title': title.trim(),
+        if (summary != null) 'summary': summary.trim(),
+        if (description != null) 'description': description.trim(),
+        if (urgency != null) 'urgency': urgency,
+        'expectedRevision': expectedRevision,
+        'clientRequestId': _nextClientRequestId('patch'),
+      }),
+    );
+    await loadOutcomeDetail(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  /// Requests planning or note triage (`POST /api/v0/outcomes/{id}/plan`).
+  Future<void> requestPlan(
+    OutcomesStore store,
+    String outcomeId, {
+    required String mode,
+    int? expectedRevision,
+    bool reloadDetail = true,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/plan',
+      bodyJson: jsonEncode(<String, Object?>{
+        'mode': mode,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        'clientRequestId': _nextClientRequestId('plan'),
+      }),
+    );
+    if (reloadDetail) {
+      await loadOutcomeDetail(store, outcomeId);
+    }
+    await syncWorkspace(store);
+  }
+
+  /// Sends owner feedback or follow-up instructions to the planner thread
+  /// (`POST /api/v0/outcomes/{id}/thread/messages`).
+  Future<void> sendThreadMessage(
+    OutcomesStore store,
+    String outcomeId, {
+    required String text,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/thread/messages',
+      bodyJson: jsonEncode(<String, Object?>{
+        'text': text.trim(),
+        'clientRequestId': _nextClientRequestId('msg'),
+      }),
+    );
+    await loadOutcomeDetail(store, outcomeId);
+    await loadOutcomeThread(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  /// Reconciles stalled/failed outcome work items (`POST /api/v0/outcomes/{id}/reconcile`).
+  Future<void> reconcileOutcome(OutcomesStore store, String outcomeId) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/reconcile',
+      bodyJson: jsonEncode(<String, Object?>{
+        'clientRequestId': _nextClientRequestId('reconcile'),
+      }),
+    );
+    await loadOutcomeDetail(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  Future<void> approveContract(
+    OutcomesStore store,
+    String outcomeId,
+    int revision, {
+    required int expectedRevision,
+    String? confirmationText,
+  }) async {
+    final text = (confirmationText ?? '').trim();
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/revisions/$revision/approve',
       bodyJson: jsonEncode(<String, Object?>{
         'expectedRevision': expectedRevision,
-        'confirmationText': 'approved',
+        'confirmationText': text.isNotEmpty ? text : 'approved',
         'clientRequestId': _nextClientRequestId('approve'),
       }),
     );
@@ -632,9 +676,9 @@ class LiveOutcomeGateway {
   }
 
   Future<void> startRun(OutcomesStore store, String outcomeId, {required int expectedRevision}) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/outcomes/$outcomeId/runs',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/runs',
       bodyJson: jsonEncode(<String, Object?>{
         'expectedRevision': expectedRevision,
         'clientRequestId': _nextClientRequestId('run'),
@@ -645,9 +689,9 @@ class LiveOutcomeGateway {
   }
 
   Future<void> cancelRun(OutcomesStore store, String outcomeId, {String? reason}) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/outcomes/$outcomeId/cancel',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/cancel',
       bodyJson: jsonEncode(<String, Object?>{
         if (reason != null && reason.isNotEmpty) 'reason': reason,
         'clientRequestId': _nextClientRequestId('cancel'),
@@ -657,15 +701,92 @@ class LiveOutcomeGateway {
     await syncWorkspace(store);
   }
 
-  Future<void> acceptOutcome(OutcomesStore store, String outcomeId, {required int expectedRevision, String? note}) async {
-    await ffi.apiRequest(
+  /// Submits per-criterion PASS/FAIL review verdicts (`POST /api/v0/outcomes/{id}/reviews`).
+  Future<void> submitCriterionReviews(
+    OutcomesStore store,
+    String outcomeId, {
+    required int expectedRevision,
+    required List<Map<String, Object?>> results,
+  }) async {
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/outcomes/$outcomeId/acceptance',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/reviews',
+      bodyJson: jsonEncode(<String, Object?>{
+        'expectedRevision': expectedRevision,
+        'results': results,
+        'clientRequestId': _nextClientRequestId('review'),
+      }),
+    );
+    await loadOutcomeDetail(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  /// Adopts a prereview verdict (`POST /api/v0/outcomes/{id}/reviews/adopt-prereview`).
+  Future<void> adoptPrereview(
+    OutcomesStore store,
+    String outcomeId, [
+    String? evidenceId,
+  ]) async {
+    var record = store.outcomeById(outcomeId);
+    if (record == null || record.prereviewTurnId == null || record.prereviewTurnId!.isEmpty) {
+      record = await loadOutcomeDetail(store, outcomeId);
+    }
+    final turnId = record?.prereviewTurnId;
+    if (record == null || turnId == null || turnId.isEmpty) {
+      throw StateError('No prereview turn available to adopt for this outcome');
+    }
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/reviews/adopt-prereview',
+      bodyJson: jsonEncode(<String, Object?>{
+        'expectedRevision': record.serverRevision,
+        'turnId': turnId,
+        'clientRequestId': _nextClientRequestId('adopt'),
+      }),
+    );
+    if (evidenceId != null && evidenceId.isNotEmpty) {
+      store.adoptEvidence(outcomeId, evidenceId);
+    }
+    await loadOutcomeDetail(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  Future<void> acceptOutcome(
+    OutcomesStore store,
+    String outcomeId, {
+    required int expectedRevision,
+    List<String> confirmedCriterionIds = const <String>[],
+    String? note,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/acceptance',
       bodyJson: jsonEncode(<String, Object?>{
         'decision': 'approve',
         'expectedRevision': expectedRevision,
+        if (confirmedCriterionIds.isNotEmpty) 'confirmedCriterionIds': confirmedCriterionIds,
         if (note != null && note.isNotEmpty) 'reason': note,
         'clientRequestId': _nextClientRequestId('accept'),
+      }),
+    );
+    await loadOutcomeDetail(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  Future<void> rejectAcceptance(
+    OutcomesStore store,
+    String outcomeId, {
+    required int expectedRevision,
+    required String reason,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/acceptance',
+      bodyJson: jsonEncode(<String, Object?>{
+        'decision': 'reject',
+        'expectedRevision': expectedRevision,
+        'reason': reason.trim(),
+        'clientRequestId': _nextClientRequestId('reject'),
       }),
     );
     await loadOutcomeDetail(store, outcomeId);
@@ -679,9 +800,13 @@ class LiveOutcomeGateway {
     required String comment,
     List<String> criterionIds = const <String>[],
   }) async {
-    await ffi.apiRequest(
+    if (criterionIds.isEmpty) {
+      await rejectAcceptance(store, outcomeId, expectedRevision: expectedRevision, reason: comment);
+      return;
+    }
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/outcomes/$outcomeId/rework',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/rework',
       bodyJson: jsonEncode(<String, Object?>{
         'criterionIds': criterionIds,
         'comment': comment.trim(),
@@ -693,68 +818,114 @@ class LiveOutcomeGateway {
     await syncWorkspace(store);
   }
 
-  Future<void> completeTodo(OutcomesStore store, TodoEntry todo) async {
-    await ffi.apiRequest(
+  /// Stops a running bot work item (`POST /api/v0/outcomes/{id}/work-items/{wid}/stop`).
+  Future<void> stopWorkItem(OutcomesStore store, String outcomeId, String workItemId) async {
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/outcomes/${todo.id}/actions',
+      apiPath:
+          '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/work-items/${Uri.encodeComponent(workItemId)}/stop',
       bodyJson: jsonEncode(<String, Object?>{
-        'action': 'complete',
-        'expectedRevision': todo.serverRevision,
-        'clientRequestId': _nextClientRequestId('todo-done'),
+        'clientRequestId': _nextClientRequestId('wi-stop'),
       }),
     );
-    store.completeTodo(todo.id);
+    await loadOutcomeDetail(store, outcomeId);
     await syncWorkspace(store);
+  }
+
+  /// Updates a queued work item's scheduled start time
+  /// (`PUT /api/v0/outcomes/{id}/work-items/{wid}/schedule`).
+  Future<void> scheduleWorkItem(
+    OutcomesStore store,
+    String outcomeId,
+    String workItemId,
+    DateTime? scheduledAt,
+  ) async {
+    await _request(
+      method: 'PUT',
+      apiPath:
+          '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/work-items/${Uri.encodeComponent(workItemId)}/schedule',
+      bodyJson: jsonEncode(<String, Object?>{
+        'scheduledAt': scheduledAt?.toUtc().toIso8601String(),
+        'clientRequestId': _nextClientRequestId('wi-sched'),
+      }),
+    );
+    await loadOutcomeDetail(store, outcomeId);
+    await syncWorkspace(store);
+  }
+
+  Future<void> completeTodo(OutcomesStore store, TodoEntry todo) async {
+    await performAction(store, todo.id, 'complete', expectedRevision: todo.serverRevision);
+    store.completeTodo(todo.id);
   }
 
   Future<void> postponeTodo(OutcomesStore store, TodoEntry todo, DateTime nextDue) async {
-    await ffi.apiRequest(
-      method: 'PUT',
-      apiPath: '/api/v0/outcomes/${todo.id}/due',
-      bodyJson: jsonEncode(<String, Object?>{
-        'dueAt': nextDue.toUtc().toIso8601String(),
-        'clientRequestId': _nextClientRequestId('todo-due'),
-      }),
-    );
-    await syncWorkspace(store);
+    await updateDueDate(store, todo.id, nextDue);
   }
 
-  Future<void> convertTodo(OutcomesStore store, TodoEntry todo) async {
-    await ffi.apiRequest(
-      method: 'POST',
-      apiPath: '/api/v0/outcomes/${todo.id}/convert',
-      bodyJson: jsonEncode(<String, Object?>{
-        'targetKind': 'standard',
-        'expectedRevision': todo.serverRevision,
-        'autoPlan': true,
-        'clientRequestId': _nextClientRequestId('todo-convert'),
-      }),
+  Future<void> convertTodo(OutcomesStore store, TodoEntry todo, {String? botId}) async {
+    await convertOutcome(
+      store,
+      todo.id,
+      targetKind: 'standard',
+      expectedRevision: todo.serverRevision,
+      botId: botId,
+      autoPlan: true,
     );
-    await syncWorkspace(store);
   }
 
   /// Presents a decision (`GET /api/v0/decisions/{id}`), returning full frozen options.
   Future<DecisionRecord?> presentDecision(OutcomesStore store, String decisionId) async {
     if (!controller.isLive) return store.decisionById(decisionId);
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/decisions/$decisionId');
+      final raw = await _request(
+        method: 'GET',
+        apiPath: '/api/v0/decisions/${Uri.encodeComponent(decisionId)}',
+      );
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return store.decisionById(decisionId);
       final map = Map<String, dynamic>.from(decoded);
       final existing = store.decisionById(decisionId);
+      final outcomeId = (map['outcomeId'] ?? map['outcome_id'] ?? existing?.outcomeId)?.toString();
+      var outcome = (outcomeId == null || outcomeId.isEmpty) ? null : store.outcomeById(outcomeId);
+      if (outcome == null && outcomeId != null && outcomeId.isNotEmpty) {
+        outcome = await loadOutcomeDetail(store, outcomeId);
+      }
+      final expectedContractRev = _asInt(map['contractRevision'] ?? map['contract_revision']) ??
+          (outcome != null ? outcome.currentContractRevision : existing?.expectedContractRevision ?? 1);
+      final resolution = map['resolution'] is Map ? map['resolution'] as Map : null;
+      final contextParts = <String>[
+        for (final key in const <String>[
+          'summary',
+          'context',
+          'prompt',
+          'completed_summary',
+          'completedSummary',
+          'next_step_summary',
+          'nextStepSummary',
+          'recommendation',
+        ])
+          if (map[key] != null && map[key].toString().trim().isNotEmpty) map[key].toString().trim(),
+      ];
+      final contextText = contextParts.isNotEmpty ? contextParts.join('\n') : (existing?.context.zh ?? '');
       final record = DecisionRecord(
         id: decisionId,
         needsMeId: existing?.needsMeId ?? 'inbox-dec-$decisionId',
-        outcomeId: (map['outcomeId'] ?? map['outcome_id'] ?? existing?.outcomeId)?.toString(),
-        expectedContractRevision: _asInt(map['contractRevision'] ?? map['contract_revision']) ??
-            existing?.expectedContractRevision ??
-            1,
-        title: LocalizedText.same((map['title'] ?? map['question'] ?? existing?.title.zh ?? '决策').toString()),
-        context: LocalizedText.same((map['summary'] ?? map['context'] ?? map['prompt'] ?? existing?.context.zh ?? '').toString()),
-        botId: existing?.botId,
+        outcomeId: outcomeId,
+        expectedContractRevision: expectedContractRev,
+        title: LocalizedText.same(
+          (map['problem_summary'] ?? map['problemSummary'] ?? map['title'] ?? map['question'] ?? existing?.title.zh ?? '决策')
+              .toString(),
+        ),
+        context: LocalizedText.same(contextText),
+        botId: existing?.botId ?? (outcome != null && outcome.botId.isNotEmpty ? outcome.botId : null),
         options: _parseDecisionOptions(map['options']) ?? existing?.options ?? const <DecisionOption>[],
         status: _mapDecisionStatus((map['status'] ?? 'open').toString()),
-        chosenOptionId: (map['resolvedOptionId'] ?? map['resolved_option_id'])?.toString(),
+        chosenOptionId: (resolution?['optionId'] ??
+                resolution?['option_id'] ??
+                map['resolvedOptionId'] ??
+                map['resolved_option_id'])
+            ?.toString(),
+        rationale: (resolution?['customText'] ?? resolution?['custom_text'])?.toString(),
       );
       store.upsertLiveDecision(record);
       return record;
@@ -770,9 +941,9 @@ class LiveOutcomeGateway {
     String? optionId,
     String? customText,
   }) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/decisions/${decision.id}/resolve',
+      apiPath: '/api/v0/decisions/${Uri.encodeComponent(decision.id)}/resolve',
       bodyJson: jsonEncode(<String, Object?>{
         if (optionId != null && optionId.isNotEmpty) 'optionId': optionId,
         if (customText != null && customText.trim().isNotEmpty) 'customText': customText.trim(),
@@ -781,38 +952,48 @@ class LiveOutcomeGateway {
       }),
     );
     store.resolveDecision(decision.id, optionId ?? '', customText ?? '');
+    if (decision.outcomeId != null && decision.outcomeId!.isNotEmpty) {
+      await loadOutcomeDetail(store, decision.outcomeId!);
+    }
     await syncWorkspace(store);
   }
 
   Future<void> withdrawDecision(OutcomesStore store, DecisionRecord decision, {String? reason}) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/decisions/${decision.id}/withdraw',
+      apiPath: '/api/v0/decisions/${Uri.encodeComponent(decision.id)}/withdraw',
       bodyJson: jsonEncode(<String, Object?>{
         if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
         'clientRequestId': _nextClientRequestId('dec-withdraw'),
       }),
     );
     store.withdrawDecision(decision.id, reason ?? '');
+    if (decision.outcomeId != null && decision.outcomeId!.isNotEmpty) {
+      await loadOutcomeDetail(store, decision.outcomeId!);
+    }
     await syncWorkspace(store);
   }
 
   Future<void> startHumanAction(OutcomesStore store, HumanActionRecord action) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/work-items/${action.id}/start',
+      apiPath: '/api/v0/work-items/${Uri.encodeComponent(action.id)}/start',
       bodyJson: jsonEncode(<String, Object?>{
         'expectedContractRevision': action.expectedContractRevision,
         'clientRequestId': _nextClientRequestId('ha-start'),
       }),
     );
     store.setHumanActionStatus(action.id, HumanActionStatus.inProgress);
+    if (action.outcomeId != null && action.outcomeId!.isNotEmpty) {
+      await loadOutcomeDetail(store, action.outcomeId!);
+    }
+    await syncWorkspace(store);
   }
 
   Future<void> pauseHumanAction(OutcomesStore store, HumanActionRecord action, {String? reason}) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/work-items/${action.id}/pause',
+      apiPath: '/api/v0/work-items/${Uri.encodeComponent(action.id)}/pause',
       bodyJson: jsonEncode(<String, Object?>{
         'expectedContractRevision': action.expectedContractRevision,
         if (reason != null) 'reason': reason,
@@ -820,12 +1001,16 @@ class LiveOutcomeGateway {
       }),
     );
     store.setHumanActionStatus(action.id, HumanActionStatus.paused);
+    if (action.outcomeId != null && action.outcomeId!.isNotEmpty) {
+      await loadOutcomeDetail(store, action.outcomeId!);
+    }
+    await syncWorkspace(store);
   }
 
   Future<void> submitHumanReceipt(OutcomesStore store, HumanActionRecord action, {required String text}) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/work-items/${action.id}/receipts',
+      apiPath: '/api/v0/work-items/${Uri.encodeComponent(action.id)}/receipts',
       bodyJson: jsonEncode(<String, Object?>{
         'expectedContractRevision': action.expectedContractRevision,
         'text': text.trim(),
@@ -834,15 +1019,51 @@ class LiveOutcomeGateway {
       }),
     );
     store.setHumanActionStatus(action.id, HumanActionStatus.submitted, receipt: text.trim());
+    if (action.outcomeId != null && action.outcomeId!.isNotEmpty) {
+      await loadOutcomeDetail(store, action.outcomeId!);
+    }
     await syncWorkspace(store);
   }
 
+  /// Accepts or rejects a submitted human receipt
+  /// (`POST /api/v0/work-items/{wid}/receipts/{rid}/decide`).
+  Future<void> decideHumanReceipt(
+    OutcomesStore store, {
+    String? outcomeId,
+    required String workItemId,
+    required String receiptId,
+    required String decision,
+    String? reviewComment,
+  }) async {
+    await _request(
+      method: 'POST',
+      apiPath:
+          '/api/v0/work-items/${Uri.encodeComponent(workItemId)}/receipts/${Uri.encodeComponent(receiptId)}/decide',
+      bodyJson: jsonEncode(<String, Object?>{
+        'decision': decision,
+        if (reviewComment != null && reviewComment.trim().isNotEmpty) 'reviewComment': reviewComment.trim(),
+        'clientRequestId': _nextClientRequestId('ha-decide'),
+      }),
+    );
+    await loadWorkItemDetail(store, workItemId);
+    if (outcomeId != null && outcomeId.isNotEmpty) {
+      await loadOutcomeDetail(store, outcomeId);
+    }
+    await syncWorkspace(store);
+  }
+
+  /// Searches read-only outcome knowledge via `POST /api/v0/outcomes/{id}/knowledge/search`.
   Future<List<KnowledgeDoc>> searchOutcomeKnowledge(String outcomeId, String query) async {
-    if (!controller.isLive || outcomeId.isEmpty) return const <KnowledgeDoc>[];
+    final trimmed = query.trim();
+    if (!controller.isLive || outcomeId.isEmpty || trimmed.isEmpty) return const <KnowledgeDoc>[];
     try {
-      final raw = await ffi.apiRequest(
-        method: 'GET',
-        apiPath: '/api/v0/outcomes/$outcomeId/knowledge/search?q=${Uri.encodeQueryComponent(query.trim())}&limit=20',
+      final raw = await _request(
+        method: 'POST',
+        apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/knowledge/search',
+        bodyJson: jsonEncode(<String, Object?>{
+          'text': trimmed,
+          'limit': 20,
+        }),
       );
       final decoded = jsonDecode(raw);
       final hits = decoded is Map
@@ -863,12 +1084,13 @@ class LiveOutcomeGateway {
   }
 
   Future<void> acknowledgePluginWork(OutcomesStore store, PluginWorkItem work) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/plugin-work/${work.id}/acknowledge',
+      apiPath: '/api/v0/plugin-work/${Uri.encodeComponent(work.id)}/acknowledge',
       bodyJson: jsonEncode(<String, Object?>{'revision': work.revision}),
     );
     store.acknowledgePluginWork(work.id);
+    await syncWorkspace(store);
   }
 
   // ---------------------------------------------------------------------------
@@ -879,7 +1101,7 @@ class LiveOutcomeGateway {
     if (!controller.isLive) {
       return const ActivityPanelSnapshot();
     }
-    final overviewRaw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel');
+    final overviewRaw = await _request(method: 'GET', apiPath: '/api/v0/activity/panel');
     final overview = jsonDecode(overviewRaw);
     final overviewMap = overview is Map ? Map<String, dynamic>.from(overview) : const <String, dynamic>{};
     final global = overviewMap['global'] is Map
@@ -904,9 +1126,9 @@ class LiveOutcomeGateway {
     final targetBotId = botId ?? (bots.isNotEmpty ? bots.first.botId : null);
     if (targetBotId != null && targetBotId.isNotEmpty) {
       try {
-        final detailRaw = await ffi.apiRequest(
+        final detailRaw = await _request(
           method: 'GET',
-          apiPath: '/api/v0/activity/panel/bots/$targetBotId',
+          apiPath: '/api/v0/activity/panel/bots/${Uri.encodeComponent(targetBotId)}',
         );
         final detail = jsonDecode(detailRaw);
         if (detail is Map) {
@@ -958,17 +1180,17 @@ class LiveOutcomeGateway {
   }
 
   Future<void> dismissActivityTask(String taskId) async {
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/activity/panel/tasks/$taskId/dismiss',
+      apiPath: '/api/v0/activity/panel/tasks/${Uri.encodeComponent(taskId)}/dismiss',
     );
   }
 
   Future<void> decideActivityApproval(String approvalId, {required bool approve}) async {
     final verb = approve ? 'approve' : 'reject';
-    await ffi.apiRequest(
+    await _request(
       method: 'POST',
-      apiPath: '/api/v0/activity/panel/approvals/$approvalId/$verb',
+      apiPath: '/api/v0/activity/panel/approvals/${Uri.encodeComponent(approvalId)}/$verb',
     );
   }
 
@@ -981,44 +1203,6 @@ class LiveOutcomeGateway {
   static DateTime? _parseDateTime(Object? raw) {
     if (raw == null) return null;
     return DateTime.tryParse(raw.toString())?.toLocal();
-  }
-
-  static LocalizedText _formatShortDate(DateTime? dt) {
-    if (dt == null) return const LocalizedText('未设期限', 'No due date');
-    return LocalizedText('${dt.month}月${dt.day}日', '${dt.month}/${dt.day}');
-  }
-
-  static OutcomePhase _mapOutcomePhase(String status) {
-    switch (status) {
-      case 'draft':
-      case 'planning':
-        return OutcomePhase.planning;
-      case 'contract_review':
-      case 'awaiting_approval':
-        return OutcomePhase.awaitingApproval;
-      case 'approved':
-        return OutcomePhase.approved;
-      case 'running':
-      case 'in_progress':
-        return OutcomePhase.running;
-      case 'waiting':
-      case 'blocked':
-      case 'paused':
-        return OutcomePhase.waiting;
-      case 'awaiting_acceptance':
-      case 'review':
-      case 'review_pending':
-        return OutcomePhase.awaitingAcceptance;
-      case 'accepted':
-      case 'completed':
-      case 'done':
-        return OutcomePhase.accepted;
-      case 'cancelled':
-      case 'closed':
-        return OutcomePhase.cancelled;
-      default:
-        return OutcomePhase.running;
-    }
   }
 
   static DecisionStatus _mapDecisionStatus(String status) {
@@ -1042,29 +1226,11 @@ class LiveOutcomeGateway {
         return HumanActionStatus.paused;
       case 'completed':
       case 'submitted':
+      case 'review_pending':
       case 'accepted':
         return HumanActionStatus.submitted;
       default:
         return HumanActionStatus.notStarted;
-    }
-  }
-
-  static CredibilityLevel _mapCredibility(String raw) {
-    switch (raw.toLowerCase()) {
-      case 'human_confirmed':
-      case 'system_verified':
-      case 'verified':
-        return CredibilityLevel.verified;
-      case 'tool_verified':
-      case 'sourced':
-        return CredibilityLevel.sourced;
-      case 'self_checked':
-      case 'agent_verified':
-        return CredibilityLevel.selfChecked;
-      case 'inferred':
-        return CredibilityLevel.inferred;
-      default:
-        return CredibilityLevel.unverified;
     }
   }
 

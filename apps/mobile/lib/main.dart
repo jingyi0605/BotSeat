@@ -244,6 +244,8 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     final isForeground = state == AppLifecycleState.resumed;
     if (isForeground) {
       unawaited(live.refreshPreferences());
+      unawaited(live.refreshOutcomes());
+      unawaited(live.refreshSchedule());
       unawaited(_notifyEgressSafe(true));
       if (live.nativeCalendarSync.enabled) {
         unawaited(live.nativeCalendarSync.syncNow(silent: true));

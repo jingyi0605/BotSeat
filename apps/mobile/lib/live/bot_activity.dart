@@ -17,6 +17,9 @@ List<ActiveTask> activeTasksFromRuns(List runs, {String? botId}) {
 
     final title = run['title']?.toString().trim() ?? '';
     final detail = run['detail']?.toString().trim() ?? '';
+    final channelId = (run['channelId'] ?? run['channel_id'])?.toString().trim();
+    final startedRaw = (run['startedAt'] ?? run['started_at'] ?? run['createdAt'] ?? run['created_at'])?.toString();
+    final startedAt = startedRaw == null ? null : DateTime.tryParse(startedRaw)?.toLocal();
     final queued = status == 'queued';
     final label = queued ? const LocalizedText('排队中', 'Queued') : const LocalizedText('运行中', 'Running');
     tasks[id] = ActiveTask(
@@ -26,6 +29,9 @@ List<ActiveTask> activeTasksFromRuns(List runs, {String? botId}) {
       collaboration: origin == 'a2a',
       title: title.isEmpty || title == origin ? _activeTaskOriginLabel(origin) : LocalizedText.same(title),
       detail: detail.isEmpty ? label : LocalizedText('${label.zh} · $detail', '${label.en} · $detail'),
+      origin: origin?.toString(),
+      channelId: (channelId != null && channelId.isNotEmpty) ? channelId : null,
+      startedAt: startedAt,
     );
   }
   return tasks.values.toList();
