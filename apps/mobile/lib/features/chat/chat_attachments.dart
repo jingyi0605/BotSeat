@@ -571,7 +571,7 @@ class DesktopFileAttachmentCard extends StatelessWidget {
         onTap: onTap,
         onLongPress: onLongPress,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 354),
+          constraints: BoxConstraints(maxWidth: ResponsiveScope.of(context).attachmentMaxWidth),
           child: Container(
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -796,10 +796,11 @@ class _MessageAttachmentsBlockState extends State<MessageAttachmentsBlock> {
           );
         }
 
+        final maxAttachWidth = ResponsiveScope.of(context).attachmentMaxWidth;
         final fileStack = fileCards.isEmpty
             ? null
             : ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: math.min(maxColumn * (isUser ? 0.84 : 1.0), 354.0)),
+                constraints: BoxConstraints(maxWidth: math.min(maxColumn * (isUser ? 0.84 : 1.0), maxAttachWidth)),
                 child: Column(
                   crossAxisAlignment: isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,

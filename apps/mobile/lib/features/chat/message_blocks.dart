@@ -52,7 +52,7 @@ class MessageReplyPreviewHeader extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(8, 0, 8, 3),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 320),
+          constraints: BoxConstraints(maxWidth: ResponsiveScope.of(context).richCardMaxWidth),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[

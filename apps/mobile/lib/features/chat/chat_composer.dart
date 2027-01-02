@@ -87,7 +87,7 @@ class _ChatComposerState extends State<ChatComposer> {
   static const int _kMaxVoiceMs = 5 * 60 * 1000;
 
   late final TextEditingController _textController;
-  final FocusNode _focusNode = FocusNode();
+  late final FocusNode _focusNode = FocusNode(onKeyEvent: _handleHardwareKeyEvent);
   final GlobalKey _attachBtnKey = GlobalKey();
   final List<ComposerAttachment> _attachments = <ComposerAttachment>[];
   bool _focused = false;
@@ -271,6 +271,42 @@ class _ChatComposerState extends State<ChatComposer> {
     if (mounted && _focused != _focusNode.hasFocus) {
       setState(() => _focused = _focusNode.hasFocus);
     }
+  }
+
+  KeyEventResult _handleHardwareKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.enter && key != LogicalKeyboardKey.numpadEnter) {
+      return KeyEventResult.ignored;
+    }
+    if (!mounted || !ResponsiveScope.of(context).isTablet) {
+      return KeyEventResult.ignored;
+    }
+    // Never intercept Enter while an IME (Chinese Pinyin, Japanese, etc.) is composing text.
+    final value = _textController.value;
+    if (value.composing.isValid && !value.composing.isCollapsed) {
+      return KeyEventResult.ignored;
+    }
+    final hw = HardwareKeyboard.instance;
+    if (hw.isShiftPressed || hw.isAltPressed) {
+      final sel = value.selection;
+      final start = sel.isValid ? sel.start : value.text.length;
+      final end = sel.isValid ? sel.end : value.text.length;
+      final nextText = value.text.replaceRange(start, end, '\n');
+      _textController.value = TextEditingValue(
+        text: nextText,
+        selection: TextSelection.collapsed(offset: start + 1),
+      );
+      return KeyEventResult.handled;
+    }
+    if (hw.isMetaPressed || hw.isControlPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (!widget.disabled && !widget.streaming && (_hasText || _attachments.isNotEmpty)) {
+      _submit();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _handleTextChanged() {

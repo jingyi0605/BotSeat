@@ -48,7 +48,12 @@ class ConversationProfileScreen extends StatelessWidget {
                     subtitle: bot.description.resolve(s.locale),
                     leading: BotAvatar(spec: bot.avatar, size: 36),
                     showChevron: true,
-                    onTap: () => Navigator.of(context).pushNamed(AppRoutes.botDetailsPath(bot.id)),
+                    onTap: () {
+                      final route = AppRoutes.botDetailsPath(bot.id);
+                      final host = EmbeddedPaneHost.maybeOf(context);
+                      if (host?.onNavigate != null && host!.onNavigate!(route, null)) return;
+                      Navigator.of(context).pushNamed(route);
+                    },
                   ),
               ],
             ),

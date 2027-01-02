@@ -867,28 +867,49 @@ class _BotSettingsScreenState extends State<BotSettingsScreen> {
         ),
     };
 
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     return ShellPage(
       extraTopPadding: 10,
-      titleWidget: GlassTitlePill(
-        key: const ValueKey<String>('bot-settings-title-pill'),
-        title: s.tr('机器人设置', 'Bot Settings'),
-        centerSubtitle: true,
-        subtitle: autoSaveSubtitle,
-      ),
-      trailing: <Widget>[
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('bot-settings-info-btn'),
-          icon: BotSeatIcons.info,
-          semanticLabel: s.tr('机器人信息', 'Bot Info'),
-          onPressed: () {
-            if (Navigator.of(context).canPop()) {
-              Navigator.of(context).pop();
-            } else {
-              Navigator.of(context).pushReplacementNamed(AppRoutes.botDetailsPath(bot.id));
-            }
-          },
-        ),
-      ],
+      title: embedded ? s.tr('机器人设置', 'Bot Settings') : null,
+      titleWidget: embedded
+          ? Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  s.tr('机器人设置', 'Bot Settings'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.typography.rowTitle.copyWith(fontSize: 15),
+                ),
+                DefaultTextStyle.merge(
+                  style: theme.typography.caption.copyWith(fontSize: 11, color: p.muted),
+                  child: autoSaveSubtitle,
+                ),
+              ],
+            )
+          : GlassTitlePill(
+              key: const ValueKey<String>('bot-settings-title-pill'),
+              title: s.tr('机器人设置', 'Bot Settings'),
+              centerSubtitle: true,
+              subtitle: autoSaveSubtitle,
+            ),
+      trailing: embedded
+          ? const <Widget>[]
+          : <Widget>[
+              GlassIconCapsuleButton(
+                key: const ValueKey<String>('bot-settings-info-btn'),
+                icon: BotSeatIcons.info,
+                semanticLabel: s.tr('机器人信息', 'Bot Info'),
+                onPressed: () {
+                  if (Navigator.of(context).canPop()) {
+                    Navigator.of(context).pop();
+                  } else {
+                    Navigator.of(context).pushReplacementNamed(AppRoutes.botDetailsPath(bot.id));
+                  }
+                },
+              ),
+            ],
       children: <Widget>[
         if (_statusNotice != null)
           ShellNotice(

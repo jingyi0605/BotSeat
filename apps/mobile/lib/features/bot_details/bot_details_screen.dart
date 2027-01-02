@@ -82,6 +82,7 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
   void didUpdateWidget(BotDetailsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.botId != widget.botId) {
+      _tab = widget.initialTab == 'library' ? _BotInfoTab.library : _BotInfoTab.activity;
       _runLogOpen = widget.initialRunLogOpen;
       _resetActivityTimers();
       _watchActivity();
@@ -94,6 +95,15 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
           if (!controller.sideChatsUnsupported) unawaited(live.fetchBotSideChats(widget.botId));
         }
       });
+    } else {
+      if (oldWidget.initialTab != widget.initialTab && widget.initialTab != null) {
+        _tab = widget.initialTab == 'library' ? _BotInfoTab.library : _BotInfoTab.activity;
+      }
+      if (oldWidget.initialRunLogOpen != widget.initialRunLogOpen && widget.initialRunLogOpen) {
+        _runLogOpen = true;
+        final live = LiveBackendService.maybeOf(AppScope.read(context));
+        if (live != null) unawaited(live.refreshBotActivity(widget.botId));
+      }
     }
   }
 
@@ -157,7 +167,13 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
     super.dispose();
   }
 
-  void _push(String route, {Object? arguments}) => Navigator.of(context).pushNamed(route, arguments: arguments);
+  void _push(String route, {Object? arguments}) {
+    final host = EmbeddedPaneHost.maybeOf(context);
+    if (host?.onNavigate != null && host!.onNavigate!(route, arguments)) {
+      return;
+    }
+    Navigator.of(context).pushNamed(route, arguments: arguments);
+  }
 
   void _toggleRunLog() {
     playHaptic(HapticEffect.selection);
@@ -260,30 +276,45 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
       anyLive: runs.any((r) => r.isLive),
     );
 
+    final embedded = EmbeddedPaneHost.maybeOf(context)?.embedded ?? false;
     return ShellPage(
       background: ShellBackground.plain,
       title: s.tr('机器人信息', 'Bot Info'),
       extraTopPadding: 8,
       trailing: <Widget>[
-        GlassCapsuleGroup(
-          key: const ValueKey<String>('bot-details-top-actions'),
-          children: <Widget>[
-            GlassIconCapsuleButton(
-              key: const ValueKey<String>('bot-details-memory-btn'),
-              icon: BotSeatIcons.brain,
-              embedded: true,
-              semanticLabel: s.tr('记忆', 'Memory'),
-              onPressed: bot == null ? null : () => _push(AppRoutes.botMemoryPath(bot.id)),
-            ),
-            GlassIconCapsuleButton(
-              key: const ValueKey<String>('bot-details-settings-btn'),
-              icon: BotSeatIcons.gear,
-              embedded: true,
-              semanticLabel: s.tr('设置', 'Settings'),
-              onPressed: bot == null ? null : () => _push(AppRoutes.botSettingsPath(bot.id)),
-            ),
-          ],
-        ),
+        if (embedded) ...<Widget>[
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('bot-details-memory-btn'),
+            icon: BotSeatIcons.brain,
+            semanticLabel: s.tr('记忆', 'Memory'),
+            onPressed: bot == null ? null : () => _push(AppRoutes.botMemoryPath(bot.id)),
+          ),
+          PaneHeaderIconButton(
+            key: const ValueKey<String>('bot-details-settings-btn'),
+            icon: BotSeatIcons.gear,
+            semanticLabel: s.tr('设置', 'Settings'),
+            onPressed: bot == null ? null : () => _push(AppRoutes.botSettingsPath(bot.id)),
+          ),
+        ] else
+          GlassCapsuleGroup(
+            key: const ValueKey<String>('bot-details-top-actions'),
+            children: <Widget>[
+              GlassIconCapsuleButton(
+                key: const ValueKey<String>('bot-details-memory-btn'),
+                icon: BotSeatIcons.brain,
+                embedded: true,
+                semanticLabel: s.tr('记忆', 'Memory'),
+                onPressed: bot == null ? null : () => _push(AppRoutes.botMemoryPath(bot.id)),
+              ),
+              GlassIconCapsuleButton(
+                key: const ValueKey<String>('bot-details-settings-btn'),
+                icon: BotSeatIcons.gear,
+                embedded: true,
+                semanticLabel: s.tr('设置', 'Settings'),
+                onPressed: bot == null ? null : () => _push(AppRoutes.botSettingsPath(bot.id)),
+              ),
+            ],
+          ),
       ],
       children: bot == null ? <Widget>[const _LoadingPlaceholder()] : _sections(context, controller, bot),
     );
