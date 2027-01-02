@@ -1836,7 +1836,10 @@ class LiveBackendService extends ChangeNotifier {
       }
       unawaited(_prefetchMessageImages(messages));
     } catch (err) {
-      debugPrint('[LiveBackendService] loadChannelHistory($channelId) failed: $err');
+      final detail = err is ffi_err.MobileError
+          ? 'code=${err.code} status=${err.httpStatus} msg=${err.userMessageEn} ctx=${err.diagnosticContext}'
+          : err.toString();
+      debugPrint('[LiveBackendService] loadChannelHistory($channelId) failed: $detail');
     }
   }
 
@@ -3228,17 +3231,27 @@ class LiveBackendService extends ChangeNotifier {
       if (kind == 'agent_dm' || kind == 'bot_side_chat') continue;
       final name = (c['name'] ?? '').toString();
       final channelAvatarUrl = c['hasAvatar'] == true ? c['avatarUrl']?.toString() : null;
+      final isGroupChannel = kind == 'group';
       final memberBotIds = <String>[];
       if (dmToBot.containsKey(id)) {
         memberBotIds.add(dmToBot[id]!);
       } else if (c['botIds'] is List) {
-        memberBotIds.addAll((c['botIds'] as List).map((e) => e.toString()));
-      } else if (bots.isNotEmpty) {
-        memberBotIds.add(bots.first.id);
+        memberBotIds.addAll((c['botIds'] as List).map((e) => e.toString()).where((e) => e.isNotEmpty));
+      } else if (!isGroupChannel && bots.isNotEmpty) {
+        // Only fall back to a bot that has no authoritative dmChannelId yet;
+        // never hijack the primary bot with an orphan/foreign `bot_dm` channel.
+        final unbound = bots.where((b) => b.dmChannelId == null || b.dmChannelId!.isEmpty).toList();
+        if (unbound.isNotEmpty) {
+          final byName = unbound.where((b) => b.name.zh.trim() == name.trim()).firstOrNull;
+          memberBotIds.add((byName ?? unbound.first).id);
+        }
       }
-      final isGroupChannel = kind == 'group';
+      if (!isGroupChannel && memberBotIds.isEmpty) continue;
       final botObj = !isGroupChannel && memberBotIds.isNotEmpty ? controller.botById(memberBotIds.first) : null;
-      final displayTitle = name.isNotEmpty ? name : (botObj?.name.zh ?? id);
+      final botName = botObj?.name.zh.trim() ?? '';
+      final displayTitle = isGroupChannel
+          ? (name.isNotEmpty ? name : id)
+          : (botName.isNotEmpty ? botName : (name.isNotEmpty ? name : id));
       final latest = latestByChannel[id];
       final latestContent = latest?.content?.trim() ?? '';
       final preview = latestContent.isNotEmpty ? latestContent : (c['description']?.toString() ?? '');

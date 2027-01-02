@@ -884,9 +884,15 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     if (widget.offlineMode) {
+      final dmBot = (conv != null && !conv.isGroup && conv.botIds.isNotEmpty)
+          ? controller.botById(conv.botIds.first)
+          : null;
+      final resolvedChannelTitle = (conv != null && !conv.isGroup && dmBot != null && dmBot.name.resolve(s.locale).isNotEmpty)
+          ? dmBot.name.resolve(s.locale)
+          : (conv?.title.resolve(s.locale) ?? _activeChannelId);
       (widget.outboxStore ?? OutboxStore.instance).enqueue(
         channelId: _activeChannelId,
-        channelTitle: conv?.title.resolve(s.locale) ?? _activeChannelId,
+        channelTitle: resolvedChannelTitle,
         text: submission.text,
         attachments: submission.attachments.map((a) => a.name).toList(),
       );
@@ -1959,12 +1965,14 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
     ];
     final reversedItems = threadItems.reversed.toList(growable: false);
-    final botDisplayName = bot?.name.resolve(s.locale);
+    final botDisplayName = bot?.name.resolve(s.locale).trim();
     final title = activeSideChat != null
         ? (activeSideChat.name.isEmpty ? s.temporarySession : activeSideChat.name)
-        : (conv?.title.resolve(s.locale) ?? botDisplayName ?? s.tr('对话', 'Chat'));
+        : (!isGroupChat && botDisplayName != null && botDisplayName.isNotEmpty
+            ? botDisplayName
+            : (conv?.title.resolve(s.locale) ?? botDisplayName ?? s.tr('对话', 'Chat')));
     final placeholderTarget = activeSideChat != null
-        ? (botDisplayName ?? title)
+        ? ((botDisplayName != null && botDisplayName.isNotEmpty) ? botDisplayName : title)
         : title;
 
     final currentChannelRunning = _streaming || effectiveRuns.isNotEmpty;
