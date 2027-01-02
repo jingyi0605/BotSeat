@@ -59,9 +59,14 @@ class _FakeSpec023Backend extends LiveBackendService {
     String? resultSummary,
     String? lastError,
     String? pendingApprovalId,
+    DateTime? createdAt,
+    DateTime? updatedAt,
+    DateTime? completedAt,
     List<Map<String, dynamic>> messages = const <Map<String, dynamic>>[],
   }) {
-    final now = '2026-12-30T10:00:00Z';
+    final nowDt = (debugParallelTaskNowOverride?.call() ?? DateTime.now()).toUtc();
+    final createdIso = (createdAt ?? nowDt).toUtc().toIso8601String();
+    final updatedIso = (updatedAt ?? createdAt ?? nowDt).toUtc().toIso8601String();
     tasksById[id] = <String, dynamic>{
       'id': id,
       'botId': botId,
@@ -81,8 +86,9 @@ class _FakeSpec023Backend extends LiveBackendService {
       if (resultSummary != null) 'resultSummary': resultSummary,
       if (lastError != null) 'lastError': lastError,
       if (pendingApprovalId != null) 'pendingApprovalId': pendingApprovalId,
-      'createdAt': now,
-      'updatedAt': now,
+      'createdAt': createdIso,
+      'updatedAt': updatedIso,
+      if (completedAt != null) 'completedAt': completedAt.toUtc().toIso8601String(),
     };
     taskMessagesById[id] = List<Map<String, dynamic>>.of(messages);
   }
@@ -772,6 +778,101 @@ void main() {
 
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
+    });
+
+    testWidgets(
+        'filters parallel tasks to 8-hour window on ChatScreen and BotDetailsScreen and auto-hides expired finished tasks',
+        (tester) async {
+      var fakeNow = DateTime.utc(2027, 1, 2, 12, 0, 0);
+      debugParallelTaskNowOverride = () => fakeNow;
+      addTearDown(() => debugParallelTaskNowOverride = null);
+
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController()..setConnectionMode(ConnectionMode.liveBackend);
+      final backend = _FakeSpec023Backend(controller: controller);
+      backend.seedTask(
+        id: 't-old-done',
+        title: '9小时前已完成',
+        status: 'completed',
+        hasUnreadResult: true,
+        createdAt: fakeNow.subtract(const Duration(hours: 10)),
+        updatedAt: fakeNow.subtract(const Duration(hours: 9)),
+        completedAt: fakeNow.subtract(const Duration(hours: 9)),
+      );
+      backend.seedTask(
+        id: 't-old-boundary',
+        title: '满8小时已失败',
+        status: 'failed',
+        createdAt: fakeNow.subtract(const Duration(hours: 9)),
+        updatedAt: fakeNow.subtract(const Duration(hours: 8)),
+        completedAt: fakeNow.subtract(const Duration(hours: 8)),
+      );
+      backend.seedTask(
+        id: 't-recent-expiring',
+        title: '即将满8小时',
+        status: 'completed',
+        createdAt: fakeNow.subtract(const Duration(hours: 8)),
+        updatedAt: fakeNow.subtract(const Duration(hours: 7, minutes: 59, seconds: 55)),
+        completedAt: fakeNow.subtract(const Duration(hours: 7, minutes: 59, seconds: 55)),
+      );
+      backend.seedTask(
+        id: 't-old-waiting',
+        title: '超时仍待审批',
+        status: 'waiting_approval',
+        createdAt: fakeNow.subtract(const Duration(hours: 12)),
+        updatedAt: fakeNow.subtract(const Duration(hours: 11)),
+      );
+      LiveBackendService.attach(controller, backend);
+      addTearDown(backend.dispose);
+
+      // Verify BotDetailsScreen only renders tasks within 8h + active tasks.
+      await pumpRoute(tester, controller, AppRoutes.botDetailsPath(_botId));
+      expect(byKey('bot-details-parallel-task-t-recent-expiring'), findsOneWidget);
+      expect(byKey('bot-details-parallel-task-t-old-waiting'), findsOneWidget);
+      expect(byKey('bot-details-parallel-task-t-old-done'), findsNothing);
+      expect(byKey('bot-details-parallel-task-t-old-boundary'), findsNothing);
+      await disposeApp(tester, controller);
+
+      // Verify ChatScreen activity capsule hides expired finished tasks and auto-hides once 8h elapses.
+      final c2 = makeController()..setConnectionMode(ConnectionMode.liveBackend);
+      final b2 = _FakeSpec023Backend(controller: c2);
+      b2.seedTask(
+        id: 't-old-only',
+        title: '10小时前已完成',
+        status: 'completed',
+        hasUnreadResult: true,
+        createdAt: fakeNow.subtract(const Duration(hours: 11)),
+        updatedAt: fakeNow.subtract(const Duration(hours: 10)),
+        completedAt: fakeNow.subtract(const Duration(hours: 10)),
+      );
+      b2.seedTask(
+        id: 't-soon',
+        title: '5秒后满8小时',
+        status: 'completed',
+        createdAt: fakeNow.subtract(const Duration(hours: 8)),
+        updatedAt: fakeNow.subtract(const Duration(hours: 7, minutes: 59, seconds: 55)),
+        completedAt: fakeNow.subtract(const Duration(hours: 7, minutes: 59, seconds: 55)),
+      );
+      LiveBackendService.attach(c2, b2);
+      addTearDown(b2.dispose);
+
+      await pumpScreen(tester, c2, const ChatScreen(conversationId: _dmChannelId));
+      expect(byKey('composer-activity-pill'), findsOneWidget);
+      expect(find.descendant(of: byKey('composer-activity-task-count'), matching: find.text('1')), findsOneWidget);
+
+      await tapAndPump(tester, byKey('composer-activity-pill'));
+      expect(byKey('composer-task-chip-t-soon'), findsOneWidget);
+      expect(byKey('composer-task-chip-t-old-only'), findsNothing);
+
+      // Advance clock past 8 hours -> timer fires and automatically hides the task & capsule.
+      fakeNow = fakeNow.add(const Duration(seconds: 6));
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pump();
+      expect(byKey('composer-activity-popover'), findsNothing);
+      expect(byKey('composer-activity-pill'), findsNothing);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, c2);
     });
   });
 }

@@ -1624,6 +1624,48 @@ class AppSettingsValues {
 // Parallel Tasks & Temporary Sessions (`Spec 023`)
 // -----------------------------------------------------------------------------
 
+/// Duration window during which finished parallel tasks remain visible in lists
+/// before auto-hiding. Active (`queued` / `running` / `waiting_approval`) tasks
+/// always remain visible.
+const Duration kParallelTaskVisibleWindow = Duration(hours: 8);
+
+/// Optional clock override for deterministic unit/widget tests of the 8-hour
+/// parallel task visibility window. Leave `null` in production.
+DateTime Function()? debugParallelTaskNowOverride;
+
+DateTime _currentParallelTaskTime() => (debugParallelTaskNowOverride?.call() ?? DateTime.now()).toUtc();
+
+/// Returns parallel tasks that should currently be displayed in task lists:
+/// active tasks always stay visible, while finished tasks stay visible only
+/// within [kParallelTaskVisibleWindow] (8 hours) of their completion/update time.
+List<BotTaskSummary> filterVisibleParallelTasks(
+  Iterable<BotTaskSummary> tasks, {
+  DateTime? now,
+}) {
+  final current = (now ?? _currentParallelTaskTime()).toUtc();
+  return tasks
+      .where((task) => task.isVisibleInTaskList(now: current))
+      .toList(growable: false);
+}
+
+/// Returns the earliest UTC instant at which a currently visible finished task
+/// crosses the 8-hour cutoff and should auto-hide, or `null` if none applies.
+DateTime? nextParallelTaskExpiry(
+  Iterable<BotTaskSummary> tasks, {
+  DateTime? now,
+}) {
+  final current = (now ?? _currentParallelTaskTime()).toUtc();
+  DateTime? earliest;
+  for (final task in tasks) {
+    final expiresAt = task.listExpiresAt;
+    if (expiresAt == null || !expiresAt.isAfter(current)) continue;
+    if (earliest == null || expiresAt.isBefore(earliest)) {
+      earliest = expiresAt;
+    }
+  }
+  return earliest;
+}
+
 /// User-facing persistent parallel task (`GET /api/v0/bots/{botId}/tasks`).
 @immutable
 class BotTaskSummary {
@@ -1695,6 +1737,14 @@ class BotTaskSummary {
   bool get isCancelled => status == 'cancelled';
   bool get isActive => isQueued || isRunning || isWaitingApproval;
   bool get isVisibleAboveComposer => isActive || hasUnreadResult;
+  DateTime get listAnchorTime => (completedAt ?? updatedAt).toUtc();
+  DateTime? get listExpiresAt => isActive ? null : listAnchorTime.add(kParallelTaskVisibleWindow);
+
+  bool isVisibleInTaskList({DateTime? now}) {
+    if (isActive) return true;
+    final current = (now ?? _currentParallelTaskTime()).toUtc();
+    return current.difference(listAnchorTime) < kParallelTaskVisibleWindow;
+  }
 
   BotTaskSummary copyWith({
     String? originChannelName,

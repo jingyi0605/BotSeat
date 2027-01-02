@@ -57,6 +57,8 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
   VoidCallback? _stopActivity;
   Timer? _pollTimer;
   Timer? _clockTimer;
+  Timer? _taskExpiryTimer;
+  DateTime? _scheduledTaskExpiry;
   bool? _lastTimerIsLive;
   bool? _lastTimerRunLogOpen;
   bool? _lastTimerAnyLive;
@@ -117,9 +119,28 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
     _pollTimer = null;
     _clockTimer?.cancel();
     _clockTimer = null;
+    _taskExpiryTimer?.cancel();
+    _taskExpiryTimer = null;
+    _scheduledTaskExpiry = null;
     _lastTimerIsLive = null;
     _lastTimerRunLogOpen = null;
     _lastTimerAnyLive = null;
+  }
+
+  void _syncTaskExpiryTimer(List<BotTaskSummary> visibleTasks, DateTime now) {
+    final nextExpiry = nextParallelTaskExpiry(visibleTasks, now: now);
+    if (nextExpiry == _scheduledTaskExpiry) return;
+    _taskExpiryTimer?.cancel();
+    _taskExpiryTimer = null;
+    _scheduledTaskExpiry = nextExpiry;
+    if (nextExpiry == null) return;
+    final remaining = nextExpiry.difference(now) + const Duration(milliseconds: 250);
+    final delay = remaining.isNegative ? const Duration(milliseconds: 250) : remaining;
+    _taskExpiryTimer = Timer(delay, () {
+      _taskExpiryTimer = null;
+      _scheduledTaskExpiry = null;
+      if (mounted) setState(() => _now = DateTime.now());
+    });
   }
 
   /// Synchronizes polling (1.5s live / 6s idle when expanded / 15s collapsed) and the 1s elapsed
@@ -428,7 +449,9 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final routines = controller.routinesFor(bot.id);
-    final parallelTasks = controller.parallelTasksFor(bot.id);
+    final taskNow = (debugParallelTaskNowOverride?.call() ?? DateTime.now()).toUtc();
+    final parallelTasks = filterVisibleParallelTasks(controller.parallelTasksFor(bot.id), now: taskNow);
+    _syncTaskExpiryTimer(parallelTasks, taskNow);
     final sideChats = controller.sideChatsFor(bot.id);
     final activeParallelCount = parallelTasks.where((t) => t.isActive).length;
     final runs = controller.runLogsFor(bot.id);
