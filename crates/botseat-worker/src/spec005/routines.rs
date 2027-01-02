@@ -1110,6 +1110,11 @@ impl JobHandler for AutomationQueueHandler {
         let event_payload = job
             .payload
             .get("promptBlock")
+            .or_else(|| {
+                job.payload
+                    .get("eventPayload")
+                    .and_then(|v| v.get("promptBlock"))
+            })
             .or_else(|| job.payload.get("eventPayload"))
             .cloned();
         let exec_res = executor

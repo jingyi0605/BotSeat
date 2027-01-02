@@ -60,6 +60,10 @@ pub struct RoutineExecution {
     pub created_at: DateTime<Utc>,
 }
 
+fn default_webhook_status() -> String {
+    "connected".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AutomationWebhook {
     pub id: Uuid,
@@ -73,6 +77,12 @@ pub struct AutomationWebhook {
     pub secret_enc: Option<Vec<u8>>,
     pub callback_url: Option<String>,
     pub remote_webhook_id: Option<String>,
+    #[serde(default)]
+    pub configuration: Value,
+    #[serde(default = "default_webhook_status")]
+    pub status: String,
+    #[serde(default)]
+    pub status_message: Option<String>,
     pub enabled: bool,
     pub last_triggered_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

@@ -1364,3 +1364,318 @@ async fn stage4_p1_caldav_concurrent_put_412_pre_auth_rate_limit_and_cache_inval
         "Rate limit must block BEFORE verifying password"
     );
 }
+
+#[tokio::test]
+async fn stage4_event_triggers_webhook_rotate_and_bot_secret_approval_card() {
+    let app = personal_app_no_auth().await;
+    let bot_res = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Mail & Hook Bot" }),
+        ))
+        .await,
+    )
+    .await;
+    let bot_id = Uuid::parse_str(bot_res["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // 1. Create email event routine with @domain filter + verify invalid email rejected
+    let bad_email = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/bots/{bot_id}/routines"),
+            json!({
+                "name": "Bad Email Trigger",
+                "prompt": "Check mail",
+                "scheduleKind": "event",
+                "triggerConfig": { "type": "email", "inbox": "not-an-email" }
+            }),
+        ))
+        .await;
+    assert_eq!(bad_email.status(), StatusCode::BAD_REQUEST);
+
+    let email_rt = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/v0/bots/{bot_id}/routines"),
+            json!({
+                "name": "Email Alert",
+                "prompt": "Summarize incoming mail",
+                "scheduleKind": "event",
+                "triggerConfig": {
+                    "type": "email",
+                    "inbox": "Alerts@Example.com",
+                    "from": ["@alerts.vendor.io", "boss@corp.com"],
+                    "requireAuthPass": true
+                }
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let email_rt_id = Uuid::parse_str(email_rt["routine"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        email_rt["routine"]["trigger_config"]["inbox"],
+        "alerts@example.com"
+    );
+
+    // 2. Patch routine from email -> webhook -> auto-provisions webhook; rotate invalidates old key
+    let patched_wh = response_json(
+        app.send(json_req(
+            "PATCH",
+            &format!("/api/v0/routines/{email_rt_id}"),
+            json!({
+                "scheduleKind": "event",
+                "triggerConfig": { "type": "webhook" }
+            }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(patched_wh["routine"]["trigger_config"]["type"], "webhook");
+
+    let wh_info = response_json(
+        app.send(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v0/routines/{email_rt_id}/webhook"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let wh_id = wh_info["webhookId"].as_str().unwrap().to_owned();
+    let old_key = wh_info["bearerToken"].as_str().unwrap().to_owned();
+    assert!(
+        wh_info["callbackUrl"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/api/v0/automation-hooks/{wh_id}"))
+    );
+    assert_eq!(
+        wh_info["authorizationHeader"].as_str().unwrap(),
+        format!("Bearer {old_key}")
+    );
+
+    // Rotate secret -> old key fails 401, new key succeeds 202 (even with empty JSON body)
+    let rotated = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/v0/routines/{email_rt_id}/webhook/rotate"),
+            json!({}),
+        ))
+        .await,
+    )
+    .await;
+    let new_key = rotated["bearerToken"].as_str().unwrap().to_owned();
+    assert_ne!(old_key, new_key);
+
+    let old_call = app
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v0/automation-hooks/{wh_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {old_key}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(old_call.status(), StatusCode::UNAUTHORIZED);
+
+    let new_call = app
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v0/automation-hooks/{wh_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {new_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(new_call.status(), StatusCode::ACCEPTED);
+
+    // 3. GitHub platform webhook filtering + Slack url_verification + Teams validationToken
+    let gh_rt = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/v0/bots/{bot_id}/routines"),
+            json!({
+                "name": "GH PR Watch",
+                "prompt": "Review PR",
+                "scheduleKind": "event",
+                "triggerConfig": {
+                    "type": "github",
+                    "repo": "acme/web",
+                    "events": ["pr-opened"]
+                }
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let gh_rt_id = Uuid::parse_str(gh_rt["routine"]["id"].as_str().unwrap()).unwrap();
+    let gh_wh = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/server-settings/automation-webhooks",
+            json!({
+                "sourceKind": "github",
+                "name": "Acme Web GH",
+                "routineId": gh_rt_id,
+                "secret": "gh-secret-0123456789",
+                "configuration": { "repository": "acme/web" }
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let gh_wh_id = gh_wh["webhook"]["id"].as_str().unwrap();
+    let non_matching_body = br#"{"action":"closed","pull_request":{"number":9,"merged":false,"user":{"login":"alice"}},"repository":{"full_name":"acme/web"}}"#;
+    let gh_sig = format!(
+        "sha256={}",
+        hmac_sha256_hex(b"gh-secret-0123456789", non_matching_body)
+    );
+    let filtered_resp = response_json(
+        app.send(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v0/automation-hooks/{gh_wh_id}"))
+                .header("x-github-event", "pull_request")
+                .header("x-hub-signature-256", gh_sig)
+                .body(Body::from(non_matching_body.as_slice()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(filtered_resp["filtered"], true);
+
+    let teams_wh = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/server-settings/automation-webhooks",
+            json!({
+                "sourceKind": "microsoftTeams",
+                "name": "Teams Hook",
+                "routineId": email_rt_id,
+                "secret": "teams-secret-0123456789"
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let teams_wh_id = teams_wh["webhook"]["id"].as_str().unwrap();
+    let teams_val = app
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v0/automation-hooks/{teams_wh_id}?validationToken=hello-teams-token"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(teams_val.status(), StatusCode::OK);
+    let teams_text = String::from_utf8(
+        to_bytes(teams_val.into_body(), 4096)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(teams_text, "hello-teams-token");
+
+    // 4. Bot RequestRoutineWebhookSecret card flow (create -> approve -> single-use consume -> replay blocked)
+    let call_internal_tool = |arguments: Value| {
+        let control_tok = app
+            .state
+            .config
+            .control_token
+            .as_deref()
+            .unwrap_or("")
+            .to_owned();
+        let payload = json!({
+            "botId": bot_id,
+            "runOrigin": "user",
+            "toolName": "RequestRoutineWebhookSecret",
+            "arguments": arguments,
+        });
+        Request::builder()
+            .method("POST")
+            .uri("/api/internal/tools/call")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {control_tok}"))
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+
+    let req_card = response_json(
+        app.send(call_internal_tool(json!({
+            "routineId": email_rt_id,
+            "reason": "Configure local Thunderbird mail watcher script"
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        req_card["status"], "approval_pending",
+        "req_card={req_card}"
+    );
+    let approval_id = req_card["approvalId"].as_str().unwrap().to_owned();
+    let msg_id = Uuid::parse_str(req_card["messageId"].as_str().unwrap()).unwrap();
+
+    // Before approval: consuming MUST fail with 403
+    let premature = app
+        .send(call_internal_tool(json!({
+            "routineId": email_rt_id,
+            "approvalId": approval_id
+        })))
+        .await;
+    assert_eq!(premature.status(), StatusCode::FORBIDDEN);
+
+    // Owner approves the card
+    let approve_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/approvals/{approval_id}/approve"),
+            json!({ "grantMode": "once" }),
+        ))
+        .await;
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    // Bot consumes single-use approval and receives exact live URL & rotated secret
+    let consumed = response_json(
+        app.send(call_internal_tool(json!({
+            "routineId": email_rt_id,
+            "approvalId": approval_id
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(consumed["consumed"], true);
+    assert_eq!(consumed["bearerToken"].as_str().unwrap(), new_key);
+    assert_eq!(
+        consumed["authorizationHeader"].as_str().unwrap(),
+        format!("Bearer {new_key}")
+    );
+
+    // Verify card metadata transitioned to `consumed`
+    let card_state: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(msg_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(card_state, "consumed");
+
+    // Replaying the same approvalId MUST fail (403)
+    let replay = app
+        .send(call_internal_tool(json!({
+            "routineId": email_rt_id,
+            "approvalId": approval_id
+        })))
+        .await;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+}

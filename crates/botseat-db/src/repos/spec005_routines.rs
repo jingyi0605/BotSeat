@@ -1,11 +1,15 @@
 //! Spec 005 Routines, Revisions, Deduplicated Executions, Automation Webhooks,
 //! and `automation_results` repository (`FP-036`).
 
-use botseat_core::enums::{JobQueueName, RoutineExecutionKind, RoutineScheduleKind};
+use botseat_core::enums::{
+    ApprovalKind, ApprovalStatus, JobQueueName, RoutineExecutionKind, RoutineScheduleKind,
+};
 use botseat_core::error::CoreError;
 use botseat_core::event_topics;
 use botseat_core::ids::{new_uuid_v7, sha256_hex};
-use botseat_core::models::{AutomationWebhook, EnqueueJob, NewEvent, Routine, RoutineExecution};
+use botseat_core::models::{
+    ApprovalRequest, AutomationWebhook, EnqueueJob, NewEvent, Routine, RoutineExecution,
+};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -750,6 +754,37 @@ impl Spec005RoutineRepo {
         raw_bearer_or_secret: &str,
         callback_url: Option<&str>,
     ) -> Result<AutomationWebhook, DbError> {
+        self.create_webhook_with_config(
+            auth_secret,
+            owner_user_id,
+            source_kind,
+            name,
+            routine_id,
+            raw_bearer_or_secret,
+            callback_url,
+            &json!({}),
+            true,
+            "connected",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_webhook_with_config(
+        &self,
+        auth_secret: &[u8],
+        owner_user_id: &str,
+        source_kind: &str,
+        name: &str,
+        routine_id: Uuid,
+        raw_bearer_or_secret: &str,
+        callback_url: Option<&str>,
+        configuration: &Value,
+        enabled: bool,
+        status: &str,
+        status_message: Option<&str>,
+    ) -> Result<AutomationWebhook, DbError> {
         let id = new_uuid_v7();
         let token_hash = sha256_hex(raw_bearer_or_secret.as_bytes());
         let secret_enc = encrypt_secret(auth_secret, raw_bearer_or_secret.as_bytes())?;
@@ -758,11 +793,13 @@ impl Spec005RoutineRepo {
             r#"
             INSERT INTO automation_webhooks (
                 id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
-                callback_url, remote_webhook_id, enabled, last_triggered_at, created_at, updated_at
+                callback_url, remote_webhook_id, configuration, status, status_message,
+                enabled, last_triggered_at, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, true, NULL, now(), now())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, NULL, now(), now())
             RETURNING id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
-                      callback_url, remote_webhook_id, enabled, last_triggered_at, created_at, updated_at
+                      callback_url, remote_webhook_id, configuration, status, status_message,
+                      enabled, last_triggered_at, created_at, updated_at
             "#,
         )
         .bind(id)
@@ -773,6 +810,10 @@ impl Spec005RoutineRepo {
         .bind(&token_hash)
         .bind(&secret_enc)
         .bind(callback_url)
+        .bind(configuration)
+        .bind(status)
+        .bind(status_message)
+        .bind(enabled)
         .fetch_one(&self.pool)
         .await?;
         row_to_webhook(&row)
@@ -785,7 +826,8 @@ impl Spec005RoutineRepo {
         let rows = sqlx::query(
             r#"
             SELECT id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
-                   callback_url, remote_webhook_id, enabled, last_triggered_at, created_at, updated_at
+                   callback_url, remote_webhook_id, configuration, status, status_message,
+                   enabled, last_triggered_at, created_at, updated_at
             FROM automation_webhooks
             WHERE owner_user_id = $1
             ORDER BY created_at DESC
@@ -801,7 +843,8 @@ impl Spec005RoutineRepo {
         let row = sqlx::query(
             r#"
             SELECT id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
-                   callback_url, remote_webhook_id, enabled, last_triggered_at, created_at, updated_at
+                   callback_url, remote_webhook_id, configuration, status, status_message,
+                   enabled, last_triggered_at, created_at, updated_at
             FROM automation_webhooks
             WHERE id = $1
             "#,
@@ -819,10 +862,11 @@ impl Spec005RoutineRepo {
         let row = sqlx::query(
             r#"
             SELECT id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
-                   callback_url, remote_webhook_id, enabled, last_triggered_at, created_at, updated_at
+                   callback_url, remote_webhook_id, configuration, status, status_message,
+                   enabled, last_triggered_at, created_at, updated_at
             FROM automation_webhooks
             WHERE routine_id = $1
-            ORDER BY created_at ASC
+            ORDER BY CASE WHEN source_kind = 'generic' THEN 0 ELSE 1 END, created_at ASC
             LIMIT 1
             "#,
         )
@@ -830,6 +874,175 @@ impl Spec005RoutineRepo {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_webhook).transpose()
+    }
+
+    pub async fn rotate_webhook_secret(
+        &self,
+        auth_secret: &[u8],
+        webhook_id: Uuid,
+        new_raw_secret: &str,
+    ) -> Result<Option<AutomationWebhook>, DbError> {
+        let token_hash = sha256_hex(new_raw_secret.as_bytes());
+        let secret_enc = encrypt_secret(auth_secret, new_raw_secret.as_bytes())?;
+        let row = sqlx::query(
+            r#"
+            UPDATE automation_webhooks
+            SET token_hash = $2,
+                secret_enc = $3,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
+                      callback_url, remote_webhook_id, configuration, status, status_message,
+                      enabled, last_triggered_at, created_at, updated_at
+            "#,
+        )
+        .bind(webhook_id)
+        .bind(&token_hash)
+        .bind(&secret_enc)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_webhook).transpose()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_webhook(
+        &self,
+        auth_secret: &[u8],
+        webhook_id: Uuid,
+        owner_user_id: &str,
+        name: Option<&str>,
+        configuration: Option<&Value>,
+        enabled: Option<bool>,
+        status: Option<&str>,
+        status_message: Option<Option<&str>>,
+        new_raw_secret: Option<&str>,
+    ) -> Result<Option<AutomationWebhook>, DbError> {
+        let Some(existing) = self.get_webhook(webhook_id).await? else {
+            return Ok(None);
+        };
+        if existing.owner_user_id != owner_user_id {
+            return Ok(None);
+        }
+        let (token_hash, secret_enc) = if let Some(raw) = new_raw_secret {
+            (
+                sha256_hex(raw.as_bytes()),
+                Some(encrypt_secret(auth_secret, raw.as_bytes())?),
+            )
+        } else {
+            (existing.token_hash, existing.secret_enc)
+        };
+        let next_enabled = enabled.unwrap_or(existing.enabled);
+        let next_status = status.map(str::to_owned).unwrap_or_else(|| {
+            if next_enabled {
+                "connected".to_owned()
+            } else {
+                "paused".to_owned()
+            }
+        });
+        let next_status_message = match status_message {
+            Some(opt) => opt.map(str::to_owned),
+            None => existing.status_message,
+        };
+        let row = sqlx::query(
+            r#"
+            UPDATE automation_webhooks
+            SET name = $3,
+                configuration = $4,
+                enabled = $5,
+                status = $6,
+                status_message = $7,
+                token_hash = $8,
+                secret_enc = $9,
+                updated_at = now()
+            WHERE id = $1 AND owner_user_id = $2
+            RETURNING id, owner_user_id, source_kind, name, routine_id, token_hash, secret_enc,
+                      callback_url, remote_webhook_id, configuration, status, status_message,
+                      enabled, last_triggered_at, created_at, updated_at
+            "#,
+        )
+        .bind(webhook_id)
+        .bind(owner_user_id)
+        .bind(name.unwrap_or(&existing.name))
+        .bind(configuration.unwrap_or(&existing.configuration))
+        .bind(next_enabled)
+        .bind(&next_status)
+        .bind(&next_status_message)
+        .bind(&token_hash)
+        .bind(&secret_enc)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_webhook).transpose()
+    }
+
+    pub async fn set_routine_generic_webhook_enabled(
+        &self,
+        routine_id: Uuid,
+        enabled: bool,
+    ) -> Result<u64, DbError> {
+        let status = if enabled { "connected" } else { "paused" };
+        let res = sqlx::query(
+            r#"
+            UPDATE automation_webhooks
+            SET enabled = $2,
+                status = $3,
+                updated_at = now()
+            WHERE routine_id = $1 AND source_kind = 'generic'
+            "#,
+        )
+        .bind(routine_id)
+        .bind(enabled)
+        .bind(status)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn delete_routine_generic_webhooks(&self, routine_id: Uuid) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            "DELETE FROM automation_webhooks WHERE routine_id = $1 AND source_kind = 'generic'",
+        )
+        .bind(routine_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Atomically consume a single-use approved `routine_webhook_secret` approval request.
+    /// Transitions `approved` -> `consumed` in a single statement so replay is impossible.
+    pub async fn consume_routine_webhook_secret_approval(
+        &self,
+        approval_id: Uuid,
+        owner_user_id: &str,
+        bot_id: Uuid,
+        routine_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'consumed',
+                consumed_at = now(),
+                updated_at = now()
+            WHERE id = $1
+              AND kind = $2
+              AND status = 'approved'
+              AND owner_user_id = $3
+              AND bot_id = $4
+              AND (expires_at IS NULL OR expires_at > now())
+              AND request_payload->>'routineId' = $5
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                      source_call_id, status, policy_version, read_lease_digest,
+                      request_payload, decision_payload, expires_at, decided_at,
+                      consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(approval_id)
+        .bind(ApprovalKind::RoutineWebhookSecret.as_str())
+        .bind(owner_user_id)
+        .bind(bot_id)
+        .bind(routine_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval_request).transpose()
     }
 
     pub fn decrypt_webhook_secret(
@@ -951,8 +1164,38 @@ fn row_to_webhook(r: &sqlx::postgres::PgRow) -> Result<AutomationWebhook, DbErro
         secret_enc: r.try_get("secret_enc")?,
         callback_url: r.try_get("callback_url")?,
         remote_webhook_id: r.try_get("remote_webhook_id")?,
+        configuration: r.try_get("configuration").unwrap_or_else(|_| json!({})),
+        status: r
+            .try_get("status")
+            .unwrap_or_else(|_| "connected".to_owned()),
+        status_message: r.try_get("status_message").unwrap_or(None),
         enabled: r.try_get("enabled")?,
         last_triggered_at: r.try_get("last_triggered_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_approval_request(r: &sqlx::postgres::PgRow) -> Result<ApprovalRequest, DbError> {
+    let kind: ApprovalKind = r.try_get::<String, _>("kind")?.parse()?;
+    let status: ApprovalStatus = r.try_get::<String, _>("status")?.parse()?;
+    Ok(ApprovalRequest {
+        id: r.try_get("id")?,
+        kind,
+        owner_user_id: r.try_get("owner_user_id")?,
+        bot_id: r.try_get("bot_id")?,
+        run_id: r.try_get("run_id")?,
+        channel_id: r.try_get("channel_id")?,
+        message_id: r.try_get("message_id")?,
+        source_call_id: r.try_get("source_call_id")?,
+        status,
+        policy_version: r.try_get("policy_version")?,
+        read_lease_digest: r.try_get("read_lease_digest")?,
+        request_payload: r.try_get("request_payload")?,
+        decision_payload: r.try_get("decision_payload")?,
+        expires_at: r.try_get("expires_at")?,
+        decided_at: r.try_get("decided_at")?,
+        consumed_at: r.try_get("consumed_at")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })

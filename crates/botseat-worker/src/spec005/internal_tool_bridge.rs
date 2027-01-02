@@ -539,6 +539,7 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
         push_builtin("ListCredentials");
         push_builtin("RequestCredentialReadApproval");
         push_builtin("ReadCredential");
+        push_builtin("RequestRoutineWebhookSecret");
     }
 
     // Plugin & MCP management (unified under `builtin` namespace)

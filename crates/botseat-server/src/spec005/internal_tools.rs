@@ -2994,10 +2994,77 @@ pub async fn post_internal_tool_call(
                                 }
                             }
                         } else {
-                            let trig = trigger_opt.unwrap().clone();
-                            botseat_core::plugin_triggers::validate_routine_trigger_value(&trig)?;
-                            (RoutineScheduleKind::Event, None, None, trig, None)
+                            let trig = botseat_core::routine::parse_and_validate_automation_trigger(
+                                trigger_opt.unwrap(),
+                            )?;
+                            let embedded_crons =
+                                botseat_core::routine::extract_trigger_cron_schedules(&trig);
+                            if !embedded_crons.is_empty() {
+                                let mut normalized_exprs = Vec::with_capacity(embedded_crons.len());
+                                for raw_c in &embedded_crons {
+                                    let parsed_c =
+                                        crate::spec005::routines::parse_routine_schedule_str(raw_c)?;
+                                    if let Some(tz) = parsed_c.pinned_timezone {
+                                        if !cal_repo.validate_iana_timezone(&tz).await? {
+                                            return Err(ApiError::bad_request(
+                                                "invalid_time_zone",
+                                                format!("Unrecognized IANA timezone '{tz}'"),
+                                            ));
+                                        }
+                                        effective_tz = tz;
+                                        timezone_mode = "fixed".to_owned();
+                                    }
+                                    let Some(expr) = parsed_c.cron_expression else {
+                                        return Err(ApiError::bad_request(
+                                            "invalid_automation_trigger",
+                                            "Cron listener inside 'trigger' must use a 5-field cron expression or calendar shorthand (not @every); use top-level 'schedule' for interval routines",
+                                        ));
+                                    };
+                                    normalized_exprs.push(expr);
+                                }
+                                if !normalized_exprs.is_empty() {
+                                    let now_local = cal_repo
+                                        .utc_to_local_naive(Utc::now(), &effective_tz)
+                                        .await?;
+                                    let parsed =
+                                        validate_cron_schedules(&normalized_exprs, now_local)?;
+                                    let next_local = compute_next_cron_naive(&parsed, now_local);
+                                    let next_utc = match next_local {
+                                        Some(nl) => Some(
+                                            cal_repo.local_naive_to_utc(nl, &effective_tz).await?,
+                                        ),
+                                        None => None,
+                                    };
+                                    let mut hybrid_cfg = trig;
+                                    if let Some(obj) = hybrid_cfg.as_object_mut() {
+                                        obj.insert(
+                                            "schedules".to_owned(),
+                                            json!(normalized_exprs),
+                                        );
+                                    }
+                                    (
+                                        RoutineScheduleKind::Cron,
+                                        Some(normalized_exprs[0].clone()),
+                                        None,
+                                        hybrid_cfg,
+                                        next_utc,
+                                    )
+                                } else {
+                                    (RoutineScheduleKind::Event, None, None, trig, None)
+                                }
+                            } else {
+                                (RoutineScheduleKind::Event, None, None, trig, None)
+                            }
                         };
+
+                    if crate::spec005::routines::trigger_contains_webhook(&trigger_config) {
+                        state.enterprise_policy.check_automation(
+                            state.config.is_enterprise(),
+                            botseat_core::enterprise::AutomationOp::InboundWebhook {
+                                source: "generic",
+                            },
+                        )?;
+                    }
 
                     let base_slug =
                         crate::spec005::routines::normalize_routine_slug(name, new_uuid_v7());
@@ -3029,9 +3096,7 @@ pub async fn post_internal_tool_call(
 
                     let mut webhook_configured = false;
                     let mut webhook_id = None;
-                    if schedule_kind == RoutineScheduleKind::Event
-                        && crate::spec005::routines::trigger_contains_webhook(&trigger_config)
-                    {
+                    if crate::spec005::routines::trigger_contains_webhook(&trigger_config) {
                         let raw_key = req
                             .arguments
                             .get("webhook")
@@ -3039,7 +3104,14 @@ pub async fn post_internal_tool_call(
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| {
-                                format!("whk_{}{}", new_uuid_v7().simple(), new_uuid_v7().simple())
+                                crate::spec005::routines::generate_random_secret_token()
+                                    .unwrap_or_else(|_| {
+                                        format!(
+                                            "whk_{}{}",
+                                            new_uuid_v7().simple(),
+                                            new_uuid_v7().simple()
+                                        )
+                                    })
                             });
                         let wh = r_repo
                             .create_webhook(
@@ -3219,12 +3291,75 @@ pub async fn post_internal_tool_call(
                             }
                         }
                     } else if let Some(trig) = trigger_opt {
-                        botseat_core::plugin_triggers::validate_routine_trigger_value(trig)?;
-                        patch.schedule_kind = Some(RoutineScheduleKind::Event);
-                        patch.cron_expression = Some(None);
-                        patch.interval_seconds = Some(None);
-                        patch.trigger_config = Some(trig.clone());
-                        patch.next_run_at = Some(None);
+                        let normalized_trig =
+                            botseat_core::routine::parse_and_validate_automation_trigger(trig)?;
+                        let embedded_crons =
+                            botseat_core::routine::extract_trigger_cron_schedules(&normalized_trig);
+                        if !embedded_crons.is_empty() {
+                            let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+                            let mut effective_tz = match existing
+                                .timezone
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(t) => t.to_owned(),
+                                None => {
+                                    cal_repo
+                                        .effective_owner_time_zone(&bot.owner_user_id)
+                                        .await?
+                                }
+                            };
+                            let mut normalized_exprs = Vec::with_capacity(embedded_crons.len());
+                            for raw_c in &embedded_crons {
+                                let parsed_c =
+                                    crate::spec005::routines::parse_routine_schedule_str(raw_c)?;
+                                if let Some(tz) = parsed_c.pinned_timezone {
+                                    if !cal_repo.validate_iana_timezone(&tz).await? {
+                                        return Err(ApiError::bad_request(
+                                            "invalid_time_zone",
+                                            format!("Unrecognized IANA timezone '{tz}'"),
+                                        ));
+                                    }
+                                    patch.timezone_mode = Some("fixed".to_owned());
+                                    patch.timezone = Some(Some(tz.clone()));
+                                    effective_tz = tz;
+                                }
+                                let Some(expr) = parsed_c.cron_expression else {
+                                    return Err(ApiError::bad_request(
+                                        "invalid_automation_trigger",
+                                        "Cron listener inside 'trigger' must use a 5-field cron expression or calendar shorthand (not @every); use top-level 'schedule' for interval routines",
+                                    ));
+                                };
+                                normalized_exprs.push(expr);
+                            }
+                            let now_local = cal_repo
+                                .utc_to_local_naive(Utc::now(), &effective_tz)
+                                .await?;
+                            let parsed = validate_cron_schedules(&normalized_exprs, now_local)?;
+                            let next_local = compute_next_cron_naive(&parsed, now_local);
+                            let next_utc = match next_local {
+                                Some(nl) => {
+                                    Some(cal_repo.local_naive_to_utc(nl, &effective_tz).await?)
+                                }
+                                None => None,
+                            };
+                            let mut hybrid_cfg = normalized_trig;
+                            if let Some(obj) = hybrid_cfg.as_object_mut() {
+                                obj.insert("schedules".to_owned(), json!(normalized_exprs));
+                            }
+                            patch.schedule_kind = Some(RoutineScheduleKind::Cron);
+                            patch.cron_expression = Some(Some(normalized_exprs[0].clone()));
+                            patch.interval_seconds = Some(None);
+                            patch.trigger_config = Some(hybrid_cfg);
+                            patch.next_run_at = Some(next_utc);
+                        } else {
+                            patch.schedule_kind = Some(RoutineScheduleKind::Event);
+                            patch.cron_expression = Some(None);
+                            patch.interval_seconds = Some(None);
+                            patch.trigger_config = Some(normalized_trig);
+                            patch.next_run_at = Some(None);
+                        }
                     }
 
                     let mut updated = r_repo
@@ -3246,35 +3381,23 @@ pub async fn post_internal_tool_call(
                         hub_synced = Some(synced);
                     }
                     let mut webhook_info = Value::Null;
-                    if updated.schedule_kind == RoutineScheduleKind::Event
-                        && crate::spec005::routines::trigger_contains_webhook(
-                            &updated.trigger_config,
+                    if crate::spec005::routines::trigger_contains_webhook(&updated.trigger_config) {
+                        let hook = crate::spec005::routines::ensure_routine_generic_webhook(
+                            &state,
+                            &bot.owner_user_id,
+                            &updated,
                         )
-                    {
-                        let existing_hooks = r_repo.list_webhooks(&bot.owner_user_id).await?;
-                        if !existing_hooks.iter().any(|h| h.routine_id == updated.id) {
-                            let raw_secret = format!(
-                                "whsec_{}{}",
-                                new_uuid_v7().simple(),
-                                new_uuid_v7().simple()
-                            );
-                            let hook = r_repo
-                                .create_webhook(
-                                    &state.config.auth_secret,
-                                    &bot.owner_user_id,
-                                    "generic",
-                                    &format!("{} webhook", updated.name),
-                                    updated.id,
-                                    &raw_secret,
-                                    None,
-                                )
-                                .await?;
-                            webhook_info = json!({
-                                "webhookId": hook.id,
-                                "path": format!("/api/automation-hooks/{}", hook.id),
-                                "note": "Webhook created; view its secret in BotSeat routine settings.",
-                            });
-                        }
+                        .await?;
+                        let _ = r_repo
+                            .set_routine_generic_webhook_enabled(updated.id, updated.enabled)
+                            .await;
+                        webhook_info = json!({
+                            "webhookId": hook.id,
+                            "path": format!("/api/v0/automation-hooks/{}", hook.id),
+                            "note": "Webhook active; view its secret in BotSeat routine settings or call RequestRoutineWebhookSecret to request owner approval via card.",
+                        });
+                    } else if trigger_opt.is_some() || schedule_opt.is_some() {
+                        let _ = r_repo.delete_routine_generic_webhooks(updated.id).await;
                     }
                     state.wakeup.notify();
                     Ok(Json(json!({
@@ -3317,6 +3440,9 @@ pub async fn post_internal_tool_call(
                         .ok_or_else(|| {
                             ApiError::not_found("routine_not_found", "Routine not found")
                         })?;
+                    let _ = r_repo
+                        .set_routine_generic_webhook_enabled(existing.id, false)
+                        .await;
                     let mut hub_synced: Option<bool> = None;
                     if let Some(ref meta) = project_meta {
                         let synced =
@@ -3373,6 +3499,9 @@ pub async fn post_internal_tool_call(
                         .ok_or_else(|| {
                             ApiError::not_found("routine_not_found", "Routine not found")
                         })?;
+                    let _ = r_repo
+                        .set_routine_generic_webhook_enabled(existing.id, true)
+                        .await;
                     let mut hub_synced: Option<bool> = None;
                     if let Some(ref meta) = project_meta {
                         let synced =
@@ -8597,6 +8726,302 @@ pub async fn post_internal_tool_call(
             Ok(Json(out))
         }
 
+        "RequestRoutineWebhookSecret" => boxed_arm(async {
+            if effective_is_subagent {
+                return Err(ApiError::forbidden(
+                    "webhook_secret_tool_forbidden",
+                    "RequestRoutineWebhookSecret is only available to the user-facing bot, not subagents",
+                ));
+            }
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "webhook_secret_tool_forbidden",
+                    "Background automation runs cannot request interactive webhook secret approvals",
+                ));
+            }
+            let target_raw = req
+                .arguments
+                .get("routineId")
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_routine_id",
+                        "RequestRoutineWebhookSecret requires 'routineId'",
+                    )
+                })?;
+
+            let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+            let routine = if let Ok(uid) = Uuid::parse_str(target_raw) {
+                let Some(r) = r_repo.get_routine(uid).await? else {
+                    return Err(ApiError::not_found(
+                        "routine_not_found",
+                        format!("Routine '{uid}' not found"),
+                    ));
+                };
+                if r.bot_id != Some(bot.id) && r.executor_bot_id != Some(bot.id) {
+                    return Err(ApiError::forbidden(
+                        "routine_forbidden",
+                        "Routine does not belong to this bot",
+                    ));
+                }
+                r
+            } else {
+                let matches = r_repo.find_bot_routines_by_slug(bot.id, target_raw).await?;
+                match matches.len() {
+                    0 => {
+                        return Err(ApiError::not_found(
+                            "routine_not_found",
+                            format!("Routine '{target_raw}' not found for this bot"),
+                        ));
+                    }
+                    1 => matches.into_iter().next().unwrap(),
+                    _ => {
+                        return Err(ApiError::conflict(
+                            "slug_ambiguous",
+                            format!(
+                                "Multiple routines share slug '{target_raw}'; specify the exact routine UUID"
+                            ),
+                        ));
+                    }
+                }
+            };
+
+            let wh = match r_repo.get_webhook_for_routine(routine.id).await? {
+                Some(w) => w,
+                None if crate::spec005::routines::trigger_contains_webhook(&routine.trigger_config) => {
+                    crate::spec005::routines::ensure_routine_generic_webhook(
+                        &state,
+                        &bot.owner_user_id,
+                        &routine,
+                    )
+                    .await?
+                }
+                None => {
+                    return Err(ApiError::conflict(
+                        "routine_webhook_not_found",
+                        "This routine does not have a webhook trigger configured yet. Add a webhook trigger first via UpdateRoutine.",
+                    ));
+                }
+            };
+
+            let base_url =
+                crate::settings::webhooks::resolve_public_webhook_base_url(&state).await?;
+            let callback_url = format!("{base_url}/api/v0/automation-hooks/{}", wh.id);
+
+            // Mode 2: Consume an approved single-use request and return the secret
+            if let Some(approval_id_str) = req
+                .arguments
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let approval_id = Uuid::parse_str(approval_id_str).map_err(|_| {
+                    ApiError::bad_request("invalid_approval_id", "Invalid approvalId UUID")
+                })?;
+                let consumed = r_repo
+                    .consume_routine_webhook_secret_approval(
+                        approval_id,
+                        &bot.owner_user_id,
+                        bot.id,
+                        routine.id,
+                    )
+                    .await?;
+                let Some(approval) = consumed else {
+                    return Err(ApiError::forbidden(
+                        "webhook_secret_approval_required",
+                        "Approval request is missing, denied, expired, not yet approved, or already consumed. Ask the owner via a new approval card only if requested.",
+                    ));
+                };
+
+                let now = Utc::now();
+                if let Some(msg_id) = approval.message_id {
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE channel_messages
+                        SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
+                            updated_at = now()
+                        WHERE id = $1
+                        "#,
+                    )
+                    .bind(msg_id)
+                    .bind(json!({
+                        "cardState": "consumed",
+                        "consumedAt": now.to_rfc3339(),
+                    }))
+                    .execute(&state.pool)
+                    .await;
+                    if let Some(ch_id) = approval.channel_id {
+                        crate::plugins::drafts_and_bitwarden::emit_card_state_event(
+                            &state.pool,
+                            ch_id,
+                            msg_id,
+                            "consumed",
+                        )
+                        .await;
+                    }
+                }
+
+                let bearer_token = Spec005RoutineRepo::decrypt_webhook_secret(
+                    &state.config.auth_secret,
+                    &wh,
+                )?
+                .ok_or_else(|| {
+                    ApiError::conflict(
+                        "webhook_secret_unavailable",
+                        "Webhook secret is unavailable; rotate the webhook secret in routine settings and retry.",
+                    )
+                })?;
+
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "consumed": true,
+                    "approvalId": approval.id,
+                    "routineId": routine.id,
+                    "routineName": routine.name,
+                    "webhookId": wh.id,
+                    "sourceKind": wh.source_kind,
+                    "callbackUrl": callback_url,
+                    "legacyCallbackUrl": format!("{base_url}/api/automation-hooks/{}", wh.id),
+                    "bearerToken": bearer_token,
+                    "authorizationHeader": format!("Bearer {bearer_token}"),
+                    "note": "Single-use webhook secret retrieved for configuration. Never echo the raw bearer token in ordinary chat replies.",
+                })));
+            }
+
+            // Mode 1: Create single-use approval request + post interactive card to owner channel
+            let reason = req
+                .arguments
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_reason",
+                        "RequestRoutineWebhookSecret requires a non-empty 'reason' when requesting approval",
+                    )
+                })?
+                .chars()
+                .take(500)
+                .collect::<String>();
+
+            let target_channel_id =
+                crate::plugins::drafts_and_bitwarden::resolve_owner_bot_dm_channel(
+                    &state,
+                    bot.id,
+                    effective_channel_id,
+                )
+                .await?;
+            let now = Utc::now();
+            let expires_at = now + chrono::Duration::minutes(15);
+            let approval_id = new_uuid_v7();
+            let msg_id = new_uuid_v7();
+            let card_meta = json!({
+                "type": "routine-webhook-secret",
+                "cardType": "routine-webhook-secret",
+                "cardState": "pending",
+                "approvalId": approval_id,
+                "ownerUserId": bot.owner_user_id,
+                "botId": bot.id,
+                "routineId": routine.id,
+                "routineName": routine.name,
+                "webhookId": wh.id,
+                "sourceKind": wh.source_kind,
+                "callbackUrl": callback_url,
+                "reason": reason,
+                "grantMode": "once",
+                "expiresAt": expires_at.to_rfc3339(),
+            });
+            let content = format!(
+                "Approval requested to access webhook secret for routine '{}' ({})",
+                routine.name, reason
+            );
+            sqlx::query(
+                r#"
+                INSERT INTO channel_messages (
+                    id, channel_id, sender_kind, sender_bot_id, conversation_source,
+                    content, message_status, metadata, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, 'channel', $5, $6, $7, $8, $8)
+                "#,
+            )
+            .bind(msg_id)
+            .bind(target_channel_id)
+            .bind(botseat_core::enums::MessageSenderKind::Agent.as_str())
+            .bind(bot.id)
+            .bind(&content)
+            .bind(botseat_core::enums::MessageStatus::Completed.as_str())
+            .bind(&card_meta)
+            .bind(now)
+            .execute(&state.pool)
+            .await?;
+
+            let _ = botseat_db::EventLogRepo::new(state.pool.clone())
+                .append(&botseat_core::models::NewEvent {
+                    topic: botseat_core::event_topics::MESSAGE_ACCEPTED.to_owned(),
+                    entity_id: Some(target_channel_id.to_string()),
+                    payload: json!({
+                        "channelId": target_channel_id,
+                        "messageId": msg_id,
+                        "senderKind": botseat_core::enums::MessageSenderKind::Agent.as_str(),
+                        "senderBotId": bot.id,
+                        "cardType": "routine-webhook-secret",
+                        "approvalId": approval_id,
+                    }),
+                })
+                .await;
+
+            let p_repo = Spec010PluginRepo::new(state.pool.clone());
+            let approval = botseat_core::models::ApprovalRequest {
+                id: approval_id,
+                kind: botseat_core::enums::ApprovalKind::RoutineWebhookSecret,
+                owner_user_id: bot.owner_user_id.clone(),
+                bot_id: Some(bot.id),
+                run_id: req.run_id,
+                channel_id: Some(target_channel_id),
+                message_id: Some(msg_id),
+                source_call_id: None,
+                status: botseat_core::enums::ApprovalStatus::ApprovalPending,
+                policy_version: Some(1),
+                read_lease_digest: None,
+                request_payload: json!({
+                    "routineId": routine.id.to_string(),
+                    "routineName": routine.name,
+                    "webhookId": wh.id.to_string(),
+                    "callbackUrl": callback_url,
+                    "reason": reason,
+                    "originChannelId": target_channel_id.to_string(),
+                }),
+                decision_payload: None,
+                expires_at: Some(expires_at),
+                decided_at: None,
+                consumed_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            p_repo.insert_approval(&approval).await?;
+            state.wakeup.notify();
+
+            Ok(Json(json!({
+                "ok": true,
+                "status": "approval_pending",
+                "approvalId": approval.id,
+                "messageId": msg_id,
+                "channelId": target_channel_id,
+                "routineId": routine.id,
+                "routineName": routine.name,
+                "webhookId": wh.id,
+                "callbackUrl": callback_url,
+                "expiresAt": expires_at,
+                "note": "An interactive approval card has been sent to the owner. Wait for the user to approve before calling RequestRoutineWebhookSecret again with approvalId.",
+            })))
+        })
+        .await,
         "RequestCredentialReadApproval" => {
             if effective_is_subagent
                 && normalize_subagent_type(effective_subagent_type.as_deref())
