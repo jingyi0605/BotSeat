@@ -1,9 +1,13 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { ComposerSessionBar } from "../features/workspace/ComposerSessionBar";
 import { InspectorActivity } from "../features/workspace/InspectorActivity";
 import { TaskConversationPane } from "../features/workspace/TaskConversationPane";
+import {
+  filterVisibleParallelTasks,
+  PARALLEL_TASK_VISIBLE_WINDOW_MS,
+} from "../features/workspace/TaskDetailDialog";
 import {
   readChatDraft,
   resetChatDraftMemoryForTests,
@@ -27,6 +31,10 @@ const BOT: BotSummary = {
   updatedAt: "2026-12-30T00:00:00Z",
 };
 
+const RECENT_NOW_MS = Date.now();
+const isoMinutesAgo = (minutes: number, baseMs = RECENT_NOW_MS) =>
+  new Date(baseMs - minutes * 60_000).toISOString();
+
 const SAMPLE_TASKS: BotTaskView[] = [
   {
     id: "task-research",
@@ -45,8 +53,8 @@ const SAMPLE_TASKS: BotTaskView[] = [
     title: "竞品调研",
     status: "running",
     workspaceSubdir: "/workspace/tasks/task-research",
-    createdAt: "2026-12-30T10:00:00Z",
-    updatedAt: "2026-12-30T10:01:00Z",
+    createdAt: isoMinutesAgo(10),
+    updatedAt: isoMinutesAgo(5),
   },
   {
     id: "task-email",
@@ -66,9 +74,9 @@ const SAMPLE_TASKS: BotTaskView[] = [
     status: "completed",
     workspaceSubdir: "/workspace/tasks/task-email",
     resultSummary: "已整理 12 封邮件要点",
-    createdAt: "2026-12-30T09:50:00Z",
-    updatedAt: "2026-12-30T09:55:00Z",
-    completedAt: "2026-12-30T09:55:00Z",
+    createdAt: isoMinutesAgo(20),
+    updatedAt: isoMinutesAgo(15),
+    completedAt: isoMinutesAgo(15),
   },
 ];
 
@@ -407,5 +415,102 @@ describe("Spec 023 Desktop/Web UI — Right-Aligned Composer Activity Pill, Clea
     await waitFor(() => expect(steerSpy).toHaveBeenCalled());
     expect(readChatDraft(authScope, `task:${taskDetail.id}`)).toBeNull();
     expect(readChatDraft(authScope, "bot:bot-dodo")?.text).toBe("给供应商的延期邮件草稿");
+  });
+
+  it("only displays finished parallel tasks within 8 hours, keeps active tasks visible, and auto-hides tasks once they pass 8 hours", () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2027-01-02T12:00:00Z");
+    vi.setSystemTime(baseMs);
+    try {
+      const makeTask = (overrides: Partial<BotTaskView> & { id: string }): BotTaskView => ({
+        ...SAMPLE_TASKS[1],
+        hasUnreadResult: false,
+        ...overrides,
+      });
+
+      const oldCompletedUnread = makeTask({
+        id: "task-old-completed",
+        title: "9小时前已完成",
+        status: "completed",
+        hasUnreadResult: true,
+        createdAt: new Date(baseMs - 10 * 60 * 60 * 1000).toISOString(),
+        updatedAt: new Date(baseMs - 9 * 60 * 60 * 1000).toISOString(),
+        completedAt: new Date(baseMs - 9 * 60 * 60 * 1000).toISOString(),
+      });
+      const oldFailed = makeTask({
+        id: "task-old-failed",
+        title: "8小时刚好过期",
+        status: "failed",
+        createdAt: new Date(baseMs - PARALLEL_TASK_VISIBLE_WINDOW_MS - 60_000).toISOString(),
+        updatedAt: new Date(baseMs - PARALLEL_TASK_VISIBLE_WINDOW_MS).toISOString(),
+        completedAt: new Date(baseMs - PARALLEL_TASK_VISIBLE_WINDOW_MS).toISOString(),
+      });
+      const recentExpiringSoon = makeTask({
+        id: "task-recent-soon",
+        title: "即将满8小时",
+        status: "completed",
+        createdAt: new Date(baseMs - 8 * 60 * 60 * 1000).toISOString(),
+        updatedAt: new Date(baseMs - (PARALLEL_TASK_VISIBLE_WINDOW_MS - 5_000)).toISOString(),
+        completedAt: new Date(baseMs - (PARALLEL_TASK_VISIBLE_WINDOW_MS - 5_000)).toISOString(),
+      });
+      const oldRunning = makeTask({
+        id: "task-old-running",
+        title: "超过8小时但仍待审批",
+        status: "waiting_approval",
+        createdAt: new Date(baseMs - 12 * 60 * 60 * 1000).toISOString(),
+        updatedAt: new Date(baseMs - 11 * 60 * 60 * 1000).toISOString(),
+        completedAt: null,
+      });
+
+      expect(
+        filterVisibleParallelTasks(
+          [oldCompletedUnread, oldFailed, recentExpiringSoon, oldRunning],
+          baseMs,
+        ).map((t) => t.id),
+      ).toEqual(["task-recent-soon", "task-old-running"]);
+
+      // Only expired finished tasks -> capsule hides completely.
+      const { rerender } = render(
+        <ComposerSessionBar
+          botId={BOT.id}
+          activeChannelId="dm-dodo"
+          primaryDmChannelId="dm-dodo"
+          sideChats={[]}
+          tasks={[oldCompletedUnread, oldFailed]}
+          locale="zh-CN"
+          onSelectPrimaryDm={vi.fn()}
+          onSelectSideChat={vi.fn()}
+          onSelectTask={vi.fn()}
+        />,
+      );
+      expect(screen.queryByTestId("composer-session-bar")).toBeNull();
+
+      // Recent finished task shows initially, then automatically hides once 8 hours elapse.
+      rerender(
+        <ComposerSessionBar
+          botId={BOT.id}
+          activeChannelId="dm-dodo"
+          primaryDmChannelId="dm-dodo"
+          sideChats={[]}
+          tasks={[oldCompletedUnread, recentExpiringSoon]}
+          locale="zh-CN"
+          onSelectPrimaryDm={vi.fn()}
+          onSelectSideChat={vi.fn()}
+          onSelectTask={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("composer-activity-task-count")).toHaveTextContent("并行任务1");
+      fireEvent.click(screen.getByTestId("composer-activity-pill"));
+      expect(screen.getByTestId("composer-task-chip-task-recent-soon")).toBeInTheDocument();
+      expect(screen.queryByTestId("composer-task-chip-task-old-completed")).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(6_000);
+      });
+      expect(screen.queryByTestId("composer-session-bar")).toBeNull();
+      expect(screen.queryByTestId("composer-activity-popover")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

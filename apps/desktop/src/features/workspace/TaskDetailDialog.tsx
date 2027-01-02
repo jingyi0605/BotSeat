@@ -27,7 +27,7 @@ import {
   writeChatDraft,
 } from "../../lib/chat-drafts";
 import type { Locale } from "../../lib/theme";
-import type { BotTaskDetailView, BotTaskStatus } from "../../lib/types";
+import type { BotTaskDetailView, BotTaskStatus, BotTaskView } from "../../lib/types";
 
 export function taskStatusLabel(status: BotTaskStatus, locale: Locale): string {
   const map: Record<BotTaskStatus, AppMessageKey> = {
@@ -61,6 +61,60 @@ export function taskStatusTone(
 
 export function isActiveTaskStatus(status: BotTaskStatus): boolean {
   return status === "queued" || status === "running" || status === "waiting_approval";
+}
+
+export const PARALLEL_TASK_VISIBLE_WINDOW_MS = 8 * 60 * 60 * 1000;
+
+type ParallelTaskVisibilityFields = Pick<
+  BotTaskView,
+  "status" | "completedAt" | "updatedAt" | "createdAt"
+>;
+
+export function getParallelTaskAnchorMs(task: ParallelTaskVisibilityFields): number | null {
+  const raw = task.completedAt ?? task.updatedAt ?? task.createdAt;
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * Parallel task list visibility rule:
+ * - Active tasks (`queued`, `running`, `waiting_approval`) always remain visible.
+ * - Finished tasks (`completed`, `failed`, `cancelled`) stay visible only within 8 hours
+ *   of their completion/last-update timestamp and auto-hide afterward.
+ */
+export function isParallelTaskVisibleInList(
+  task: ParallelTaskVisibilityFields,
+  nowMs: number = Date.now(),
+): boolean {
+  if (isActiveTaskStatus(task.status)) return true;
+  const anchorMs = getParallelTaskAnchorMs(task);
+  if (anchorMs === null) return true;
+  return nowMs - anchorMs < PARALLEL_TASK_VISIBLE_WINDOW_MS;
+}
+
+export function filterVisibleParallelTasks<T extends ParallelTaskVisibilityFields>(
+  tasks: readonly T[],
+  nowMs: number = Date.now(),
+): T[] {
+  return tasks.filter((task) => isParallelTaskVisibleInList(task, nowMs));
+}
+
+export function getNextParallelTaskExpiryMs(
+  tasks: readonly ParallelTaskVisibilityFields[],
+  nowMs: number = Date.now(),
+): number | null {
+  let earliest: number | null = null;
+  for (const task of tasks) {
+    if (isActiveTaskStatus(task.status)) continue;
+    const anchorMs = getParallelTaskAnchorMs(task);
+    if (anchorMs === null) continue;
+    const expiresAt = anchorMs + PARALLEL_TASK_VISIBLE_WINDOW_MS;
+    if (expiresAt > nowMs && (earliest === null || expiresAt < earliest)) {
+      earliest = expiresAt;
+    }
+  }
+  return earliest;
 }
 
 export interface TaskDetailDialogProps {

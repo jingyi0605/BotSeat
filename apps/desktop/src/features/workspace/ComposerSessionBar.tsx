@@ -33,7 +33,12 @@ import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
 import type { BotTaskView, SideChatView } from "../../lib/types";
-import { isActiveTaskStatus, taskStatusLabel } from "./TaskDetailDialog";
+import {
+  filterVisibleParallelTasks,
+  getNextParallelTaskExpiryMs,
+  isActiveTaskStatus,
+  taskStatusLabel,
+} from "./TaskDetailDialog";
 
 export interface ComposerSessionBarProps {
   botId: string;
@@ -81,6 +86,7 @@ export function ComposerSessionBar({
   // Strictly local UI state: collapsed by default, NEVER synced to server `isOpen`.
   const [expanded, setExpanded] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [, setExpiryTick] = useState(0);
   const [renameTarget, setRenameTarget] = useState<SideChatView | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SideChatView | null>(null);
@@ -120,8 +126,30 @@ export function ComposerSessionBar({
     };
   }, [expanded, renameTarget, deleteTarget]);
 
-  const visibleTasks = parallelTasksUnsupported ? [] : tasks;
+  const nowMs = Date.now();
+  const visibleTasks = parallelTasksUnsupported ? [] : filterVisibleParallelTasks(tasks, nowMs);
   const visibleSideChats = sideChatsUnsupported ? [] : sideChats;
+  const nextTaskExpiryMs = getNextParallelTaskExpiryMs(visibleTasks, nowMs);
+
+  const showTasksSegment = visibleTasks.length > 0;
+  const showSideChatsSegment = visibleSideChats.length > 0;
+  const hasVisibleActivity = showTasksSegment || showSideChatsSegment;
+
+  // Automatically re-evaluate and hide finished tasks as soon as the earliest one crosses 8 hours.
+  useEffect(() => {
+    if (nextTaskExpiryMs === null) return;
+    const delayMs = Math.max(250, nextTaskExpiryMs - Date.now() + 250);
+    const timer = window.setTimeout(() => {
+      setExpiryTick((tick) => tick + 1);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [nextTaskExpiryMs]);
+
+  useEffect(() => {
+    if (!hasVisibleActivity && expanded) {
+      setExpanded(false);
+    }
+  }, [hasVisibleActivity, expanded]);
 
   const activeTasks = visibleTasks.filter((item) => isActiveTaskStatus(item.status));
   const finishedTasks = visibleTasks.filter((item) => !isActiveTaskStatus(item.status));
@@ -136,10 +164,7 @@ export function ComposerSessionBar({
       ? finishedTasks.filter((item) => !item.hasUnreadResult)
       : [];
 
-  const showTasksSegment = visibleTasks.length > 0;
-  const showSideChatsSegment = visibleSideChats.length > 0;
-
-  if (!showTasksSegment && !showSideChatsSegment) {
+  if (!hasVisibleActivity) {
     return null;
   }
 
