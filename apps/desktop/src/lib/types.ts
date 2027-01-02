@@ -3517,6 +3517,13 @@ export interface LogsStorageSummary {
   totalBytes: number;
 }
 
+export interface SandboxStorageSummary {
+  runtimeBytes: number;
+  runtimeFileCount: number;
+  artifactBytes: number;
+  artifactFileCount: number;
+}
+
 export interface StorageSummaryView {
   generatedAt: string;
   totalBytes: number;
@@ -3525,6 +3532,18 @@ export interface StorageSummaryView {
   bots: BotStorageItem[];
   attachmentsSummary: AttachmentsStorageSummary;
   logsSummary: LogsStorageSummary;
+  sandboxSummary?: SandboxStorageSummary;
+}
+
+export interface CleanupStorageSandboxRequest {
+  olderThanDays?: number | null;
+}
+
+export interface CleanupStorageSandboxResponse {
+  ok: boolean;
+  olderThanDays: number | null;
+  deletedFiles: number;
+  freedBytes: number;
 }
 
 export interface CleanupStorageBotsRequest {

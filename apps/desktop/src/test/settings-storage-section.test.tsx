@@ -68,8 +68,11 @@ const MOCK_SERVER_SUMMARY: StorageSummaryView = {
       id: "sandbox_workspace",
       bytes: 1_000_000,
       itemCount: 15,
-      cleanable: false,
-      breakdown: [{ key: "os_sandbox", bytes: 1_000_000, itemCount: 15 }],
+      cleanable: true,
+      breakdown: [
+        { key: "os_sandbox_runtime", bytes: 400_000, itemCount: 5 },
+        { key: "os_sandbox_artifacts", bytes: 600_000, itemCount: 10 },
+      ],
     },
   ],
   bots: [
@@ -101,6 +104,12 @@ const MOCK_SERVER_SUMMARY: StorageSummaryView = {
     pluginLogCount: 60,
     routineExecutionCount: 40,
     totalBytes: 2_000_000,
+  },
+  sandboxSummary: {
+    runtimeBytes: 400_000,
+    runtimeFileCount: 5,
+    artifactBytes: 600_000,
+    artifactFileCount: 10,
   },
 };
 
@@ -152,6 +161,12 @@ function makeMockApi() {
     deletedCollabEvents: 0,
     totalDeletedRows: 410,
   }));
+  const cleanupStorageSandbox = vi.fn(async () => ({
+    ok: true,
+    olderThanDays: null,
+    deletedFiles: 10,
+    freedBytes: 600_000,
+  }));
 
   const api = {
     getSettingsWorkspace: vi.fn(async () => null),
@@ -160,6 +175,7 @@ function makeMockApi() {
     cleanupStorageBots,
     cleanupStorageAttachments,
     cleanupStorageLogs,
+    cleanupStorageSandbox,
   } as unknown as WorkspaceApi;
 
   return {
@@ -168,6 +184,7 @@ function makeMockApi() {
     cleanupStorageBots,
     cleanupStorageAttachments,
     cleanupStorageLogs,
+    cleanupStorageSandbox,
   };
 }
 
@@ -441,5 +458,44 @@ describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
     expect(cleanupStorageBots).not.toHaveBeenCalled();
     expect(cleanupStorageAttachments).not.toHaveBeenCalled();
     expect(cleanupStorageLogs).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("storage-clean-sandbox-artifacts-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("storage-sandbox-runtime-size")).toBeInTheDocument();
+    expect(screen.getByTestId("storage-sandbox-artifacts-size")).toBeInTheDocument();
+  });
+
+  it("splits OS sandbox into non-cleanable runtime and cleanable artifacts and cleans artifacts", async () => {
+    const { api, cleanupStorageSandbox, getStorageSummary } = makeMockApi();
+    const { bridge } = makeMockBridge(true);
+
+    render(
+      <TooltipProvider>
+        <StorageSection
+          api={api}
+          bridge={bridge}
+          locale="zh-CN"
+          isEnterprise={false}
+          isHostedWeb={false}
+          serverUrl="http://127.0.0.1:8787"
+        />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("storage-sandbox-runtime-size")).toBeInTheDocument();
+      expect(screen.getByTestId("storage-sandbox-artifacts-size")).toBeInTheDocument();
+      expect(screen.getByTestId("storage-clean-sandbox-artifacts-btn")).toBeInTheDocument();
+    });
+
+    expect(screen.getByTestId("storage-sandbox-runtime-size").textContent).toMatch(/391\s*KB/);
+    expect(screen.getByTestId("storage-sandbox-artifacts-size").textContent).toMatch(/586\s*KB/);
+
+    fireEvent.click(screen.getByTestId("storage-clean-sandbox-artifacts-btn"));
+    fireEvent.click(screen.getByTestId("storage-confirm-cleanup-btn"));
+
+    await waitFor(() => {
+      expect(cleanupStorageSandbox).toHaveBeenCalledWith({ olderThanDays: null });
+      expect(getStorageSummary).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("storage-feedback-banner")).toBeInTheDocument();
+    });
   });
 });

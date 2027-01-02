@@ -1468,6 +1468,9 @@ export interface WorkspaceApi {
   cleanupStorageLogs?(
     input: import("./types").CleanupStorageLogsRequest,
   ): Promise<import("./types").CleanupStorageLogsResponse>;
+  cleanupStorageSandbox?(
+    input: import("./types").CleanupStorageSandboxRequest,
+  ): Promise<import("./types").CleanupStorageSandboxResponse>;
   updateWebProvider(providerId: string, enabled: boolean): Promise<SettingsWorkspaceSnapshot>;
   updateNotificationPrefs(
     patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
@@ -4609,6 +4612,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   ): Promise<import("./types").CleanupStorageLogsResponse> {
     return this.request<import("./types").CleanupStorageLogsResponse>(
       "/api/v0/storage/cleanup/logs",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async cleanupStorageSandbox(
+    input: import("./types").CleanupStorageSandboxRequest,
+  ): Promise<import("./types").CleanupStorageSandboxResponse> {
+    return this.request<import("./types").CleanupStorageSandboxResponse>(
+      "/api/v0/storage/cleanup/sandbox",
       {
         method: "POST",
         body: JSON.stringify(input),

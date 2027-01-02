@@ -2,6 +2,7 @@
 //! - `POST /api/storage/cleanup/bots`
 //! - `POST /api/storage/cleanup/attachments`
 //! - `POST /api/storage/cleanup/logs`
+//! - `POST /api/storage/cleanup/sandbox`
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::time::{Duration as StdDuration, SystemTime};
 use axum::extract::State;
 use axum::{Extension, Json};
 use botseat_db::repos::{Spec005BotRepo, Spec005ChatRepo, Spec005MemoryRepo};
+use botseat_os_sandbox::cleanup_os_sandbox_artifacts_sync;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -92,6 +94,22 @@ pub struct CleanupLogsResponse {
     pub deleted_routine_executions: u64,
     pub deleted_collab_events: u64,
     pub total_deleted_rows: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupSandboxRequest {
+    /// Optional age threshold in days (`None` or `Some(0)` clears all cleanable workspace artifacts).
+    pub older_than_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupSandboxResponse {
+    pub ok: bool,
+    pub older_than_days: Option<u32>,
+    pub deleted_files: u64,
+    pub freed_bytes: u64,
 }
 
 /// `POST /api/storage/cleanup/bots`
@@ -805,6 +823,45 @@ pub async fn cleanup_logs(
         deleted_routine_executions,
         deleted_collab_events,
         total_deleted_rows,
+    }))
+}
+
+/// `POST /api/storage/cleanup/sandbox`
+/// Cleans ONLY generated workspace artifacts under `workspace_root` while strictly preserving
+/// non-cleanable OS sandbox runtime/component directories and per-bot directory skeletons.
+pub async fn cleanup_sandbox(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+    Json(req): Json<CleanupSandboxRequest>,
+) -> ApiResult<Json<CleanupSandboxResponse>> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_storage_readonly",
+            "Server sandbox workspace cleanup is disabled in enterprise spaces",
+        ));
+    }
+
+    let older_than_days = req.older_than_days.filter(|&d| d > 0);
+    let workspace_root = state.config.workspace_root.clone();
+    let excludes = vec![
+        state.config.asset_root.clone(),
+        state.config.plugin_media_root.clone(),
+        state.config.plugin_state_root.clone(),
+        state.config.voice_models_dir.clone(),
+        state.config.voice_runtime_dir.clone(),
+    ];
+
+    let report = tokio::task::spawn_blocking(move || {
+        cleanup_os_sandbox_artifacts_sync(&workspace_root, &excludes, older_than_days)
+    })
+    .await
+    .unwrap_or_default();
+
+    Ok(Json(CleanupSandboxResponse {
+        ok: true,
+        older_than_days,
+        deleted_files: report.deleted_files,
+        freed_bytes: report.freed_bytes,
     }))
 }
 

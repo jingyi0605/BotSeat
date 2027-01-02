@@ -27,6 +27,10 @@ pub fn mount_storage_routes(router: Router<AppState>) -> Router<AppState> {
             post(cleanup::cleanup_attachments),
         )
         .route("/api/storage/cleanup/logs", post(cleanup::cleanup_logs))
+        .route(
+            "/api/storage/cleanup/sandbox",
+            post(cleanup::cleanup_sandbox),
+        )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +88,15 @@ pub struct LogsStorageSummary {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxStorageSummary {
+    pub runtime_bytes: u64,
+    pub runtime_file_count: u64,
+    pub artifact_bytes: u64,
+    pub artifact_file_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageSummaryView {
@@ -94,6 +107,8 @@ pub struct StorageSummaryView {
     pub bots: Vec<BotStorageItem>,
     pub attachments_summary: AttachmentsStorageSummary,
     pub logs_summary: LogsStorageSummary,
+    #[serde(default)]
+    pub sandbox_summary: SandboxStorageSummary,
 }
 
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
