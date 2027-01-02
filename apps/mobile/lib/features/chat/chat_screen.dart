@@ -118,6 +118,8 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _activityTimer;
   Timer? _activityFollowupTimer;
   Timer? _awaitingReplyTimer;
+  Timer? _taskExpiryTimer;
+  DateTime? _scheduledTaskExpiry;
   bool _awaitingReply = false;
   int _activityRequestId = 0;
   int _previousActiveRuns = 0;
@@ -324,6 +326,9 @@ class _ChatScreenState extends State<ChatScreen> {
     unawaited(_drafts.flushChannel(_activeDraftKey));
     _drafts.removeListener(_handleDraftStoreChanged);
     _stopActivityPolling();
+    _taskExpiryTimer?.cancel();
+    _taskExpiryTimer = null;
+    _scheduledTaskExpiry = null;
     _liveRef?.clearActiveChannel(_activeChannelId);
     _shellRef?.setStopGenerationHandler(null);
     _simStream?.stop();
@@ -508,7 +513,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _drafts.clear('task:$taskId');
     }
     if (!mounted) return;
-    final remainingTasks = controller.parallelTasksFor(bot.id);
+    final remainingTasks = filterVisibleParallelTasks(controller.parallelTasksFor(bot.id));
     final remainingSideChats = controller.sideChatsFor(bot.id);
     if (remainingTasks.isEmpty && remainingSideChats.isEmpty) {
       _collapseActivityPopover();
@@ -532,11 +537,43 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     }
     if (!mounted) return;
-    final remainingTasks = controller.parallelTasksFor(bot.id);
+    final remainingTasks = filterVisibleParallelTasks(controller.parallelTasksFor(bot.id));
     final remainingSideChats = controller.sideChatsFor(bot.id);
     if (remainingTasks.isEmpty && remainingSideChats.isEmpty) {
       _collapseActivityPopover();
     }
+  }
+
+  void _syncTaskExpiryTimer(List<BotTaskSummary> visibleTasks, DateTime now) {
+    final nextExpiry = nextParallelTaskExpiry(visibleTasks, now: now);
+    if (nextExpiry == _scheduledTaskExpiry) return;
+    _taskExpiryTimer?.cancel();
+    _taskExpiryTimer = null;
+    _scheduledTaskExpiry = nextExpiry;
+    if (nextExpiry == null) return;
+    final remaining = nextExpiry.difference(now) + const Duration(milliseconds: 250);
+    final delay = remaining.isNegative ? const Duration(milliseconds: 250) : remaining;
+    _taskExpiryTimer = Timer(delay, () {
+      _taskExpiryTimer = null;
+      _scheduledTaskExpiry = null;
+      if (!mounted) return;
+      setState(() {
+        final controller = AppScope.read(context);
+        final ctx = _resolveSessionContext(controller);
+        final bot = ctx.bot;
+        final hasTasks = bot != null &&
+            !ctx.isGroupChat &&
+            !controller.tasksUnsupported &&
+            filterVisibleParallelTasks(controller.parallelTasksFor(bot.id)).isNotEmpty;
+        final hasSideChats = bot != null &&
+            !ctx.isGroupChat &&
+            !controller.sideChatsUnsupported &&
+            controller.sideChatsFor(bot.id).isNotEmpty;
+        if (!hasTasks && !hasSideChats) {
+          _activityPopoverExpanded = false;
+        }
+      });
+    });
   }
 
   void _stopActivityPolling() {
@@ -1051,7 +1088,7 @@ class _ChatScreenState extends State<ChatScreen> {
           final theme = BotSeatTheme.of(ctx);
           final p = theme.palette;
           final sideChats = controller.sideChatsFor(bot.id);
-          final tasks = controller.parallelTasksFor(bot.id);
+          final tasks = filterVisibleParallelTasks(controller.parallelTasksFor(bot.id));
           return ShellSheetBody(
             title: bot.name.resolve(s.locale),
             subtitle: activeSideChat != null ? s.temporarySession : s.primaryChat,
@@ -1858,9 +1895,11 @@ class _ChatScreenState extends State<ChatScreen> {
     final visibleSideChats = (isRobotDmOrSideChat && !controller.sideChatsUnsupported)
         ? controller.sideChatsFor(bot.id)
         : const <SideChatSummary>[];
+    final taskNow = (debugParallelTaskNowOverride?.call() ?? DateTime.now()).toUtc();
     final visibleBotTasks = (isRobotDmOrSideChat && !controller.tasksUnsupported)
-        ? controller.parallelTasksFor(bot.id)
+        ? filterVisibleParallelTasks(controller.parallelTasksFor(bot.id), now: taskNow)
         : const <BotTaskSummary>[];
+    _syncTaskExpiryTimer(visibleBotTasks, taskNow);
     final showActivityCapsule = isRobotDmOrSideChat && (visibleBotTasks.isNotEmpty || visibleSideChats.isNotEmpty);
     final activityExpanded = showActivityCapsule && _activityPopoverExpanded;
     final showHeaderSessionBar = showSpec023Ui && activeSideChat != null;
