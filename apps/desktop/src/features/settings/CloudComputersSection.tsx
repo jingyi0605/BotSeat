@@ -43,7 +43,7 @@ import {
   MessagesPermissionsDialog,
   listMissingMessagesGrants,
 } from "./MessagesPermissionsDialog";
-import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
+import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow, StatusLabel } from "./SettingsUi";
 
 const TELEMETRY_INTERVAL_MS = 5000;
 
@@ -789,8 +789,14 @@ export function CloudComputersSection({
   const localControl = useContext(LocalControl);
   const [savingControl, setSavingControl] = useState(false);
   const [savingScreen, setSavingScreen] = useState(false);
-  // Only macOS gates screen capture and input behind user-grantable privacy permissions.
-  const isMacHost = !isHostedWeb && detectShortcutPlatform() === "macos";
+  const [savingBridge, setSavingBridge] = useState(false);
+  const [bridgeEnabledOverride, setBridgeEnabledOverride] = useState<boolean | null>(null);
+  const [bridgeError, setBridgeError] = useState("");
+  // Strictly partition local computer settings by the active OS client so each OS only sees its own controls.
+  const hostPlatform = !isHostedWeb ? detectShortcutPlatform() : null;
+  const isMacHost = hostPlatform === "macos";
+  const isWindowsHost = hostPlatform === "windows";
+  const isLinuxHost = hostPlatform === "linux";
   const [controlError, setControlError] = useState("");
   const [hostStatus, setHostStatus] = useState<DesktopHostBridgeStatusView | null>(null);
   const showMessages = isMacHost && !isEnterprise && hostStatus?.messagesSupported === true;
@@ -848,6 +854,27 @@ export function CloudComputersSection({
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [isHostedWeb, isMacHost, isEnterprise]);
+
+  useEffect(() => {
+    if (isHostedWeb || isEnterprise || !hostStatus?.machineId || !api?.listMachines) {
+      setBridgeEnabledOverride(null);
+      return;
+    }
+    let active = true;
+    void api
+      .listMachines()
+      .then((machines) => {
+        if (!active) return;
+        const match = machines.find((m) => m.machineId === hostStatus.machineId);
+        if (match) {
+          setBridgeEnabledOverride(match.enabled);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [api, isHostedWeb, isEnterprise, hostStatus?.machineId]);
 
   useEffect(() => {
     if (!showMessages) return;
@@ -1127,10 +1154,39 @@ export function CloudComputersSection({
 
   const inspectedEnv = envList.find((item) => item.id === inspectedEnvId) ?? null;
 
+  const bridgeDisabled =
+    bridgeEnabledOverride === false || Boolean(hostStatus?.error?.includes("machine_disabled"));
+  const bridgeEnabled =
+    bridgeEnabledOverride !== null
+      ? bridgeEnabledOverride
+      : !bridgeDisabled && Boolean(hostStatus?.connected || hostStatus?.configured);
+  const bridgeOnline = Boolean(hostStatus?.connected) && !bridgeDisabled;
+  const hostPlatformLabel = isMacHost
+    ? "macOS"
+    : isWindowsHost
+      ? "Windows"
+      : isLinuxHost
+        ? hostStatus?.screenSupported === false
+          ? "Linux"
+          : "Linux · X11"
+        : null;
+  const screenDescForPlatform = isWindowsHost
+    ? t("settingsYourComputerScreenDescWindows")
+    : isLinuxHost
+      ? t("settingsYourComputerScreenDescLinux")
+      : t("settingsYourComputerScreenDesc");
+  const screenUnsupportedCopy = isLinuxHost
+    ? t("settingsYourComputerScreenUnsupportedLinux")
+    : t("settingsYourComputerScreenUnsupported");
+
   return (
     <div data-testid="settings-computer-panel">
       <SettingsIntro>
-        {isEnterprise ? t("settingsCloudIntroEnterprise") : t("settingsCloudIntro")}
+        {isEnterprise
+          ? t("settingsCloudIntroEnterprise")
+          : isHostedWeb
+            ? t("settingsCloudIntro")
+            : t("settingsCloudIntroDesktop")}
       </SettingsIntro>
 
       {bannerError ? (
@@ -1272,15 +1328,81 @@ export function CloudComputersSection({
 
       {!isHostedWeb ? (
         <>
-          <SectionLabel>{t("settingsYourComputerSection")}</SectionLabel>
-          <SettingsGroup>
+          <SectionLabel>{t("settingsYourComputerBridgeSection")}</SectionLabel>
+          <SettingsGroup testId="local-computer-bridge-section">
+            {!isEnterprise ? (
+              <SettingsRow
+                title={
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <span>{t("settingsYourComputerBridgeToggle")}</span>
+                    <StatusLabel
+                      tone={bridgeOnline ? "success" : bridgeDisabled ? "warning" : "neutral"}
+                    >
+                      {bridgeDisabled
+                        ? t("settingsYourComputerBridgeDisabledBadge")
+                        : bridgeOnline
+                          ? t("settingsCloudOnline")
+                          : t("settingsCloudOffline")}
+                    </StatusLabel>
+                    {hostPlatformLabel ? (
+                      <span
+                        data-testid="local-computer-platform-badge"
+                        className="rounded-full bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[11px] font-normal text-[var(--text-secondary)]"
+                      >
+                        {hostPlatformLabel}
+                      </span>
+                    ) : null}
+                  </span>
+                }
+                description={
+                  bridgeError
+                    ? bridgeError
+                    : bridgeDisabled
+                      ? t("settingsYourComputerBridgeDisabledDesc")
+                      : bridgeOnline
+                        ? t("settingsYourComputerBridgeOnlineDesc")
+                        : t("settingsYourComputerBridgeOfflineDesc")
+                }
+                locale={locale}
+                control={
+                  <Switch
+                    checked={bridgeEnabled}
+                    disabled={
+                      !hostStatus?.machineId || !api?.patchMachine || savingBridge
+                    }
+                    ariaLabel={t("settingsYourComputerBridgeToggle")}
+                    onCheckedChange={async (nextEnabled) => {
+                      if (!hostStatus?.machineId || !api?.patchMachine) return;
+                      setSavingBridge(true);
+                      setBridgeError("");
+                      try {
+                        const updated = await api.patchMachine(hostStatus.machineId, nextEnabled);
+                        setBridgeEnabledOverride(updated.enabled);
+                        const nextStatus = await hostBridge.getHostBridgeStatus?.().catch(() => null);
+                        if (nextStatus) setHostStatus(nextStatus);
+                      } catch (err) {
+                        setBridgeError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setSavingBridge(false);
+                      }
+                    }}
+                  />
+                }
+              />
+            ) : null}
             <SettingsRow
               stackControl
               anchor="computers"
               title={t("settingsYourComputerCurrentTitle")}
               description={
                 hostStatus
-                  ? `${hostStatus.connected ? t("settingsCloudOnline") : t("settingsCloudOffline")} · ${hostStatus.machineId}`
+                  ? `${
+                      bridgeDisabled
+                        ? t("settingsYourComputerBridgeDisabledBadge")
+                        : bridgeOnline
+                          ? t("settingsCloudOnline")
+                          : t("settingsCloudOffline")
+                    } · ${hostStatus.machineId}`
                   : t("settingsYourComputerCurrentDesc")
               }
               locale={locale}
@@ -1299,283 +1421,36 @@ export function CloudComputersSection({
             />
           </SettingsGroup>
 
-          {/* macOS Messages & Contacts Integration (`Spec 013.2`, FP-093 / FP-094 — personal spaces only) */}
-          {showMessages ? (
-            <>
-              <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
-              <SettingsGroup>
-                <SettingsRow
-                  title={t("settingsYourComputerMessagesToggle")}
-                  description={
-                    messagesError
-                      ? messagesError
-                      : t("settingsYourComputerMessagesDesc")
-                  }
-                  locale={locale}
-                  control={
-                    <Switch
-                      checked={Boolean(hostStatus?.messagesEnabled)}
-                      disabled={!hostBridge.isDesktop || messagesSaving !== null}
-                      ariaLabel={t("settingsYourComputerMessagesToggle")}
-                      onCheckedChange={async (enabled) => {
-                        setMessagesSaving("enabled");
-                        setMessagesError(null);
-                        try {
-                          const updated = await hostBridge.setHostMessagesEnabled?.(enabled);
-                          if (updated) {
-                            setHostStatus(updated);
-                            if (updated.messagesPermissions) {
-                              setMessagesPerms(updated.messagesPermissions);
-                            }
-                          }
-                          setMessagesSettings((cur) =>
-                            cur
-                              ? {
-                                  ...cur,
-                                  messagesEnabled: enabled,
-                                  sendWithoutAsking: false,
-                                  allowedRecipients: [],
-                                }
-                              : cur,
-                          );
-                          if (enabled) {
-                            const currentPerms = await hostBridge
-                              .getHostMessagesPermissions?.()
-                              .catch(() => null);
-                            if (currentPerms) {
-                              setMessagesPerms(currentPerms);
-                              if (listMissingMessagesGrants(currentPerms, locale).length > 0) {
-                                setMessagesDialogOpen(true);
-                              }
-                            }
-                          }
-                        } catch (err) {
-                          setMessagesError((err as Error)?.message || String(err));
-                        } finally {
-                          setMessagesSaving(null);
-                        }
-                      }}
-                    />
-                  }
-                />
-                {hostStatus?.messagesEnabled ? (
-                  <>
-                    <SettingsRow
-                      title={t("settingsYourComputerMessagesPerms")}
-                      description={(() => {
-                        if (!messagesPerms) {
-                          return locale === "zh-CN" ? "正在检查权限…" : "Checking permissions…";
-                        }
-                        const missing = listMissingMessagesGrants(messagesPerms, locale);
-                        if (missing.length > 0) {
-                          return locale === "zh-CN"
-                            ? `尚需授权：${missing.join("、")}`
-                            : `Needs ${missing.join(", ")}`;
-                        }
-                        return locale === "zh-CN"
-                          ? "完全磁盘访问、自动化和通讯录权限均已开启"
-                          : "Full Disk Access, Automation, and Contacts are allowed";
-                      })()}
-                      locale={locale}
-                      control={
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          disabled={!hostBridge.isDesktop}
-                          onClick={() => setMessagesDialogOpen(true)}
-                          data-testid="messages-perms-manage-btn"
-                        >
-                          {listMissingMessagesGrants(messagesPerms, locale).length > 0
-                            ? locale === "zh-CN"
-                              ? "立即配置"
-                              : "Set up"
-                            : t("settingsManageBtn")}
-                        </Button>
-                      }
-                    />
-                    <SettingsRow
-                      title={t("settingsYourComputerMessagesAutoSend")}
-                      description={
-                        !messagesSettings
-                          ? messagesSettingsFailed
-                            ? locale === "zh-CN"
-                              ? "无法加载自动发送设置"
-                              : "Couldn't load send settings"
-                            : locale === "zh-CN"
-                              ? "加载中…"
-                              : "Loading…"
-                          : locale === "zh-CN"
-                            ? "开启后将跳过所有短信/iMessage 发送审批卡片"
-                            : "Bypass confirmation cards for all outbound texts sent through this Mac"
-                      }
-                      locale={locale}
-                      control={
-                        messagesSettingsFailed ? (
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => loadMessagesSettings(hostStatus?.machineId)}
-                          >
-                            {locale === "zh-CN" ? "重试" : "Retry"}
-                          </Button>
-                        ) : (
-                          <Switch
-                            checked={Boolean(messagesSettings?.sendWithoutAsking)}
-                            disabled={
-                              !messagesSettings ||
-                              !hostStatus?.machineId ||
-                              messagesSaving !== null ||
-                              !api?.updateMachineMessagesSettings
-                            }
-                            ariaLabel={t("settingsYourComputerMessagesAutoSend")}
-                            onCheckedChange={async (sendWithoutAsking) => {
-                              if (!hostStatus?.machineId || !api?.updateMachineMessagesSettings) {
-                                return;
-                              }
-                              setMessagesSaving("standing");
-                              setMessagesError(null);
-                              try {
-                                const next = await api.updateMachineMessagesSettings(
-                                  hostStatus.machineId,
-                                  { sendWithoutAsking },
-                                );
-                                setMessagesSettings(next);
-                              } catch (err) {
-                                setMessagesError((err as Error)?.message || String(err));
-                              } finally {
-                                setMessagesSaving(null);
-                              }
-                            }}
-                          />
-                        )
-                      }
-                    />
-                    {messagesSettings &&
-                    !messagesSettings.sendWithoutAsking &&
-                    messagesSettings.allowedRecipients.length > 0 ? (
-                      <>
-                        <SettingsRow
-                          title={locale === "zh-CN" ? "免确认联系人" : "Allowed recipients"}
-                          description={
-                            locale === "zh-CN"
-                              ? "机器人给以下联系人发消息时无需再次确认"
-                              : "Deliver messages to these saved recipients immediately without confirmation"
-                          }
-                          locale={locale}
-                          control={
-                            <Button
-                              variant="secondary"
-                              size="xs"
-                              onClick={() => setRecipientsOpen((open) => !open)}
-                              data-testid="messages-allowed-recipients-toggle"
-                            >
-                              <span>
-                                {locale === "zh-CN"
-                                  ? `${messagesSettings.allowedRecipients.length} 位联系人`
-                                  : messagesSettings.allowedRecipients.length === 1
-                                    ? "1 person"
-                                    : `${messagesSettings.allowedRecipients.length} people`}
-                              </span>
-                              <ChevronDown
-                                className={`size-3.5 ml-1 transition-transform ${
-                                  recipientsOpen ? "rotate-180" : ""
-                                }`}
-                                strokeWidth={2}
-                              />
-                            </Button>
-                          }
-                        />
-                        {recipientsOpen ? (
-                          <ul className="px-4 pb-2 space-y-1.5" data-testid="messages-allowed-recipients-list">
-                            {messagesSettings.allowedRecipients.map((item) => (
-                              <li
-                                key={item.recipient}
-                                className="flex items-center justify-between gap-2 py-1 border-t border-[var(--border-hairline)] first:border-t-0"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  {item.recipientName ? (
-                                    <div className="truncate text-body-sm font-medium text-[var(--text-primary)]">
-                                      {item.recipientName}
-                                    </div>
-                                  ) : null}
-                                  <div
-                                    className="truncate text-caption text-[var(--text-secondary)]"
-                                    dir="ltr"
-                                  >
-                                    {item.recipient}
-                                  </div>
-                                </div>
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  disabled={messagesSaving !== null}
-                                  aria-label={
-                                    locale === "zh-CN"
-                                      ? `移除 ${item.recipientName ?? item.recipient}`
-                                      : `Remove ${item.recipientName ?? item.recipient}`
-                                  }
-                                  onClick={async () => {
-                                    if (
-                                      !hostStatus?.machineId ||
-                                      !api?.updateMachineMessagesSettings
-                                    ) {
-                                      return;
-                                    }
-                                    setMessagesSaving(item.recipient);
-                                    try {
-                                      const next = await api.updateMachineMessagesSettings(
-                                        hostStatus.machineId,
-                                        { removeRecipient: item.recipient },
-                                      );
-                                      setMessagesSettings(next);
-                                    } catch (err) {
-                                      setMessagesError((err as Error)?.message || String(err));
-                                    } finally {
-                                      setMessagesSaving(null);
-                                    }
-                                  }}
-                                >
-                                  <Trash2 className="size-3.5" strokeWidth={1.75} />
-                                </Button>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
-                      </>
-                    ) : null}
-                  </>
-                ) : null}
-              </SettingsGroup>
-              <MessagesPermissionsDialog
-                open={messagesDialogOpen}
-                onOpenChange={setMessagesDialogOpen}
-                locale={locale}
-                initialPermissions={messagesPerms}
-                onPermissionsChange={setMessagesPerms}
-              />
-            </>
-          ) : null}
-
           {!isEnterprise ? (
             <>
               <SectionLabel>{t("settingsYourComputerScreenSection")}</SectionLabel>
-              <SettingsGroup>
+              <SettingsGroup testId="local-computer-screen-section">
                 <SettingsRow
                   title={t("settingsYourComputerScreenToggle")}
                   description={
-                    hostStatus && !hostStatus.connected
-                      ? `${t("settingsYourComputerScreenDesc")} ${
-                          hostStatus.error?.includes("machine_disabled")
-                            ? t("settingsYourComputerScreenDisabled")
-                            : t("settingsYourComputerScreenOffline")
-                        }`
-                      : t("settingsYourComputerScreenDesc")
+                    hostStatus?.screenSupported === false
+                      ? screenUnsupportedCopy
+                      : bridgeDisabled
+                        ? `${screenDescForPlatform} ${t("settingsYourComputerScreenDisabled")}`
+                        : hostStatus && !hostStatus.connected
+                          ? `${screenDescForPlatform} ${t("settingsYourComputerScreenOffline")}`
+                          : screenDescForPlatform
                   }
                   locale={locale}
                   control={
                     <Switch
-                      checked={Boolean(hostStatus?.screenEnabled)}
-                      disabled={!hostStatus || !hostBridge.setHostScreenEnabled || savingScreen}
+                      checked={
+                        hostStatus?.screenSupported !== false &&
+                        !bridgeDisabled &&
+                        Boolean(hostStatus?.screenEnabled)
+                      }
+                      disabled={
+                        !hostStatus ||
+                        hostStatus.screenSupported === false ||
+                        bridgeDisabled ||
+                        !hostBridge.setHostScreenEnabled ||
+                        savingScreen
+                      }
                       ariaLabel={t("settingsYourComputerScreenToggle")}
                       onCheckedChange={async (value) => {
                         setSavingScreen(true);
@@ -1653,6 +1528,11 @@ export function CloudComputersSection({
                     }
                   />
                 ) : null}
+                {controlError && <p role="alert">{controlError}</p>}
+              </SettingsGroup>
+
+              <SectionLabel>{t("settingsYourComputerCapabilitiesSection")}</SectionLabel>
+              <SettingsGroup testId="local-computer-capabilities-section">
                 <SettingsRow
                   title={t("settingsYourComputerFilesToggle")}
                   description={t("settingsYourComputerFilesDesc")}
@@ -1676,8 +1556,266 @@ export function CloudComputersSection({
                     />
                   }
                 />
-                {controlError && <p role="alert">{controlError}</p>}
+
+                {/* macOS-only Messages & Contacts integration (`Spec 013.2`) */}
+                {showMessages ? (
+                  <>
+                    <SettingsRow
+                      title={t("settingsYourComputerMessagesToggle")}
+                      description={
+                        messagesError
+                          ? messagesError
+                          : t("settingsYourComputerMessagesDesc")
+                      }
+                      locale={locale}
+                      control={
+                        <Switch
+                          checked={Boolean(hostStatus?.messagesEnabled)}
+                          disabled={!hostBridge.isDesktop || messagesSaving !== null}
+                          ariaLabel={t("settingsYourComputerMessagesToggle")}
+                          onCheckedChange={async (enabled) => {
+                            setMessagesSaving("enabled");
+                            setMessagesError(null);
+                            try {
+                              const updated = await hostBridge.setHostMessagesEnabled?.(enabled);
+                              if (updated) {
+                                setHostStatus(updated);
+                                if (updated.messagesPermissions) {
+                                  setMessagesPerms(updated.messagesPermissions);
+                                }
+                              }
+                              setMessagesSettings((cur) =>
+                                cur
+                                  ? {
+                                      ...cur,
+                                      messagesEnabled: enabled,
+                                      sendWithoutAsking: false,
+                                      allowedRecipients: [],
+                                    }
+                                  : cur,
+                              );
+                              if (enabled) {
+                                const currentPerms = await hostBridge
+                                  .getHostMessagesPermissions?.()
+                                  .catch(() => null);
+                                if (currentPerms) {
+                                  setMessagesPerms(currentPerms);
+                                  if (listMissingMessagesGrants(currentPerms, locale).length > 0) {
+                                    setMessagesDialogOpen(true);
+                                  }
+                                }
+                              }
+                            } catch (err) {
+                              setMessagesError((err as Error)?.message || String(err));
+                            } finally {
+                              setMessagesSaving(null);
+                            }
+                          }}
+                        />
+                      }
+                    />
+                    {hostStatus?.messagesEnabled ? (
+                      <>
+                        <SettingsRow
+                          title={t("settingsYourComputerMessagesPerms")}
+                          description={(() => {
+                            if (!messagesPerms) {
+                              return locale === "zh-CN" ? "正在检查权限…" : "Checking permissions…";
+                            }
+                            const missing = listMissingMessagesGrants(messagesPerms, locale);
+                            if (missing.length > 0) {
+                              return locale === "zh-CN"
+                                ? `尚需授权：${missing.join("、")}`
+                                : `Needs ${missing.join(", ")}`;
+                            }
+                            return locale === "zh-CN"
+                              ? "完全磁盘访问、自动化和通讯录权限均已开启"
+                              : "Full Disk Access, Automation, and Contacts are allowed";
+                          })()}
+                          locale={locale}
+                          control={
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              disabled={!hostBridge.isDesktop}
+                              onClick={() => setMessagesDialogOpen(true)}
+                              data-testid="messages-perms-manage-btn"
+                            >
+                              {listMissingMessagesGrants(messagesPerms, locale).length > 0
+                                ? locale === "zh-CN"
+                                  ? "立即配置"
+                                  : "Set up"
+                                : t("settingsManageBtn")}
+                            </Button>
+                          }
+                        />
+                        <SettingsRow
+                          title={t("settingsYourComputerMessagesAutoSend")}
+                          description={
+                            !messagesSettings
+                              ? messagesSettingsFailed
+                                ? locale === "zh-CN"
+                                  ? "无法加载自动发送设置"
+                                  : "Couldn't load send settings"
+                                : locale === "zh-CN"
+                                  ? "加载中…"
+                                  : "Loading…"
+                              : locale === "zh-CN"
+                                ? "开启后将跳过所有短信/iMessage 发送审批卡片"
+                                : "Bypass confirmation cards for all outbound texts sent through this Mac"
+                          }
+                          locale={locale}
+                          control={
+                            messagesSettingsFailed ? (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => loadMessagesSettings(hostStatus?.machineId)}
+                              >
+                                {locale === "zh-CN" ? "重试" : "Retry"}
+                              </Button>
+                            ) : (
+                              <Switch
+                                checked={Boolean(messagesSettings?.sendWithoutAsking)}
+                                disabled={
+                                  !messagesSettings ||
+                                  !hostStatus?.machineId ||
+                                  messagesSaving !== null ||
+                                  !api?.updateMachineMessagesSettings
+                                }
+                                ariaLabel={t("settingsYourComputerMessagesAutoSend")}
+                                onCheckedChange={async (sendWithoutAsking) => {
+                                  if (!hostStatus?.machineId || !api?.updateMachineMessagesSettings) {
+                                    return;
+                                  }
+                                  setMessagesSaving("standing");
+                                  setMessagesError(null);
+                                  try {
+                                    const next = await api.updateMachineMessagesSettings(
+                                      hostStatus.machineId,
+                                      { sendWithoutAsking },
+                                    );
+                                    setMessagesSettings(next);
+                                  } catch (err) {
+                                    setMessagesError((err as Error)?.message || String(err));
+                                  } finally {
+                                    setMessagesSaving(null);
+                                  }
+                                }}
+                              />
+                            )
+                          }
+                        />
+                        {messagesSettings &&
+                        !messagesSettings.sendWithoutAsking &&
+                        messagesSettings.allowedRecipients.length > 0 ? (
+                          <>
+                            <SettingsRow
+                              title={locale === "zh-CN" ? "免确认联系人" : "Allowed recipients"}
+                              description={
+                                locale === "zh-CN"
+                                  ? "机器人给以下联系人发消息时无需再次确认"
+                                  : "Deliver messages to these saved recipients immediately without confirmation"
+                              }
+                              locale={locale}
+                              control={
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
+                                  onClick={() => setRecipientsOpen((open) => !open)}
+                                  data-testid="messages-allowed-recipients-toggle"
+                                >
+                                  <span>
+                                    {locale === "zh-CN"
+                                      ? `${messagesSettings.allowedRecipients.length} 位联系人`
+                                      : messagesSettings.allowedRecipients.length === 1
+                                        ? "1 person"
+                                        : `${messagesSettings.allowedRecipients.length} people`}
+                                  </span>
+                                  <ChevronDown
+                                    className={`size-3.5 ml-1 transition-transform ${
+                                      recipientsOpen ? "rotate-180" : ""
+                                    }`}
+                                    strokeWidth={2}
+                                  />
+                                </Button>
+                              }
+                            />
+                            {recipientsOpen ? (
+                              <ul
+                                className="px-4 pb-2 space-y-1.5"
+                                data-testid="messages-allowed-recipients-list"
+                              >
+                                {messagesSettings.allowedRecipients.map((item) => (
+                                  <li
+                                    key={item.recipient}
+                                    className="flex items-center justify-between gap-2 py-1 border-t border-[var(--border-hairline)] first:border-t-0"
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      {item.recipientName ? (
+                                        <div className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+                                          {item.recipientName}
+                                        </div>
+                                      ) : null}
+                                      <div
+                                        className="truncate text-caption text-[var(--text-secondary)]"
+                                        dir="ltr"
+                                      >
+                                        {item.recipient}
+                                      </div>
+                                    </div>
+                                    <Button
+                                      variant="ghost"
+                                      size="xs"
+                                      disabled={messagesSaving !== null}
+                                      aria-label={
+                                        locale === "zh-CN"
+                                          ? `移除 ${item.recipientName ?? item.recipient}`
+                                          : `Remove ${item.recipientName ?? item.recipient}`
+                                      }
+                                      onClick={async () => {
+                                        if (
+                                          !hostStatus?.machineId ||
+                                          !api?.updateMachineMessagesSettings
+                                        ) {
+                                          return;
+                                        }
+                                        setMessagesSaving(item.recipient);
+                                        try {
+                                          const next = await api.updateMachineMessagesSettings(
+                                            hostStatus.machineId,
+                                            { removeRecipient: item.recipient },
+                                          );
+                                          setMessagesSettings(next);
+                                        } catch (err) {
+                                          setMessagesError((err as Error)?.message || String(err));
+                                        } finally {
+                                          setMessagesSaving(null);
+                                        }
+                                      }}
+                                    >
+                                      <Trash2 className="size-3.5" strokeWidth={1.75} />
+                                    </Button>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : null}
+                          </>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </>
+                ) : null}
               </SettingsGroup>
+              {showMessages ? (
+                <MessagesPermissionsDialog
+                  open={messagesDialogOpen}
+                  onOpenChange={setMessagesDialogOpen}
+                  locale={locale}
+                  initialPermissions={messagesPerms}
+                  onPermissionsChange={setMessagesPerms}
+                />
+              ) : null}
             </>
           ) : null}
         </>
