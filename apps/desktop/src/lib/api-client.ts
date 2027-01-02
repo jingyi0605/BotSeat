@@ -697,6 +697,13 @@ export function mapMetadataToInteractiveCard(
       storageSummary: summaryText,
       argumentsPreview: argsPreview,
       cardState,
+      approvedAlways: rawState === "approved_always" || meta.alwaysAllow === true,
+      approvedAlwaysScope:
+        meta.alwaysAllowScope === "plugin"
+          ? "plugin"
+          : rawState === "approved_always" || meta.alwaysAllow === true
+            ? "tool"
+            : undefined,
       isStorageWrite:
         meta.isStorageWrite === true ||
         meta.approvalType === "storage_bot_write" ||
@@ -878,6 +885,9 @@ export interface EnterpriseEffectivePolicySnapshot {
   };
   tools?: {
     allowLocalSkillImport?: boolean;
+  };
+  messaging?: {
+    allowPersistentAlwaysAllow?: boolean;
   };
 }
 
@@ -1428,6 +1438,7 @@ export interface WorkspaceApi {
     approvalId: string,
     options?: {
       alwaysAllowTool?: boolean;
+      alwaysAllowPlugin?: boolean;
       allowInRoutines?: boolean;
       grantMode?: import("./types").CredentialGrantMode;
       grantDurationSeconds?: number;
@@ -5690,13 +5701,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     approvalId: string,
     options?: {
       alwaysAllowTool?: boolean;
+      alwaysAllowPlugin?: boolean;
       allowInRoutines?: boolean;
       grantMode?: import("./types").CredentialGrantMode;
       grantDurationSeconds?: number;
     },
   ): Promise<Record<string, unknown>> {
     const payload: Record<string, unknown> = {
-      alwaysAllowTool: options?.alwaysAllowTool === true,
+      alwaysAllowTool: options?.alwaysAllowTool === true || options?.alwaysAllowPlugin === true,
+      alwaysAllowPlugin: options?.alwaysAllowPlugin === true,
       allowInRoutines:
         options?.grantMode === "permanent" || options?.allowInRoutines === true,
     };

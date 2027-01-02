@@ -653,18 +653,25 @@ export function ChatView({
   }, [api, storageRefreshSeq, refreshSeq]);
 
   const handleActOnPluginWrite = useCallback(
-    async (action: "approve_once" | "approve_always" | "deny", approvalId: string) => {
+    async (
+      action: "approve_once" | "approve_always" | "approve_always_plugin" | "deny",
+      approvalId: string,
+    ) => {
       if (!api) return;
-      if (action === "deny") {
-        if (!api.denyApprovalRequest) return;
-        await api.denyApprovalRequest(approvalId);
-      } else {
-        if (!api.approveApprovalRequest) return;
-        await api.approveApprovalRequest(approvalId, {
-          alwaysAllowTool: action === "approve_always",
-        });
+      try {
+        if (action === "deny") {
+          if (!api.denyApprovalRequest) return;
+          await api.denyApprovalRequest(approvalId);
+        } else {
+          if (!api.approveApprovalRequest) return;
+          await api.approveApprovalRequest(approvalId, {
+            alwaysAllowTool: action === "approve_always" || action === "approve_always_plugin",
+            alwaysAllowPlugin: action === "approve_always_plugin",
+          });
+        }
+      } finally {
+        setLocalRefreshSeq((s) => s + 1);
       }
-      setLocalRefreshSeq((s) => s + 1);
     },
     [api],
   );

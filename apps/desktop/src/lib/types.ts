@@ -523,6 +523,8 @@ export type ChatInteractiveCard =
       storageSummary?: string | null;
       argumentsPreview?: string | null;
       cardState: "pending" | "approved" | "rejected" | "failed";
+      approvedAlways?: boolean;
+      approvedAlwaysScope?: "tool" | "plugin";
       isStorageWrite?: boolean;
     }
   | {

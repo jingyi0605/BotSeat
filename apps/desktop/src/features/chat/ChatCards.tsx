@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   FormInput,
   HelpCircle,
@@ -16,7 +18,21 @@ import {
   ShieldAlert,
   Target,
 } from "lucide-react";
-import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  Input,
+  Modal,
+  PasswordInput,
+  Select,
+  Textarea,
+} from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { useEnterprisePolicy } from "../../stores/enterprise-policy";
 import { translateRich, type RichMessageKey } from "../../i18n/rich";
@@ -57,7 +73,7 @@ export interface ChatCardRendererProps {
   ) => Promise<void>;
   onActOnComputerHandoff?: (action: "takeover" | "complete" | "skip") => Promise<void>;
   onActOnPluginWrite?: (
-    action: "approve_once" | "approve_always" | "deny",
+    action: "approve_once" | "approve_always" | "approve_always_plugin" | "deny",
     approvalId: string,
   ) => Promise<void>;
   onActOnCredentialApproval?: (
@@ -122,12 +138,14 @@ export function ChatCardRenderer({
   const enterprisePolicy = useEnterprisePolicy();
   const [credGrantMode, setCredGrantMode] = useState<CredentialGrantMode>("once");
   const [credTempDuration, setCredTempDuration] = useState<string>("3600");
+  const [confirmAllowPluginOpen, setConfirmAllowPluginOpen] = useState(false);
   const [error, setError] = useState<{ key: RichMessageKey; detail?: string } | null>(null);
   const errorText = error && [tr(error.key), error.detail].filter(Boolean).join(" ");
 
   useEffect(() => {
     setCredGrantMode("once");
     setCredTempDuration("3600");
+    setConfirmAllowPluginOpen(false);
   }, [card.cardId]);
 
   // Question state (single, multi, or free-text)
@@ -1280,16 +1298,27 @@ export function ChatCardRenderer({
           : "warning";
     const statusLabel =
       card.cardState === "approved"
-        ? t("cardPluginWriteApproved")
+        ? card.isStorageWrite
+          ? t("cardPluginWriteApproved")
+          : card.approvedAlwaysScope === "plugin"
+            ? t("cardPluginWriteApprovedAlwaysPlugin")
+            : card.approvedAlways
+              ? t("cardPluginWriteApprovedAlways")
+              : t("cardPluginWriteApprovedGeneric")
         : card.cardState === "rejected"
           ? t("cardPluginWriteRejected")
           : card.cardState === "failed"
             ? t("cardPluginWriteFailed")
             : t("cardPluginWritePending");
+    const allowPersistentAlwaysAllow =
+      enterprisePolicy?.messaging?.allowPersistentAlwaysAllow !== false;
+    const pluginLabel = card.pluginKey?.trim() || "";
 
     const summary = pluginSummary(locale, card);
 
-    const handleWriteDecision = async (action: "approve_once" | "approve_always" | "deny") => {
+    const handleWriteDecision = async (
+      action: "approve_once" | "approve_always" | "approve_always_plugin" | "deny",
+    ) => {
       if (!card.approvalId || !onActOnPluginWrite) return;
       await runGuarded(async () => {
         await onActOnPluginWrite(action, card.approvalId!);
@@ -1348,18 +1377,59 @@ export function ChatCardRenderer({
             >
               {t("cardPluginWriteApproveOnce")}
             </Button>
-            {card.isStorageWrite && (
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={busy}
-                disabled={disabled || !onActOnPluginWrite}
-                className="max-w-full whitespace-normal h-auto py-1"
-                onClick={() => void handleWriteDecision("approve_always")}
-              >
-                {t("cardPluginWriteApproveAlwaysStorage")}
-              </Button>
-            )}
+            {allowPersistentAlwaysAllow &&
+              (card.isStorageWrite ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={busy}
+                  disabled={disabled || !onActOnPluginWrite}
+                  className="max-w-full whitespace-normal h-auto py-1"
+                  onClick={() => void handleWriteDecision("approve_always")}
+                >
+                  {t("cardPluginWriteApproveAlwaysStorage")}
+                </Button>
+              ) : pluginLabel ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={busy}
+                      disabled={disabled || !onActOnPluginWrite}
+                      rightIcon={<ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} />}
+                    >
+                      {t("cardPluginWriteApproveAlwaysMenu")}
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="min-w-[200px]">
+                    <DropdownMenuItem
+                      icon={<Check strokeWidth={1.75} />}
+                      onSelect={() => void handleWriteDecision("approve_always")}
+                    >
+                      {t("cardPluginWriteApproveAlwaysThisTool")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      danger
+                      icon={<AlertTriangle strokeWidth={1.75} />}
+                      onSelect={() => setConfirmAllowPluginOpen(true)}
+                    >
+                      {t("cardPluginWriteApproveAlwaysAllPluginTools")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={busy}
+                  disabled={disabled || !onActOnPluginWrite}
+                  onClick={() => void handleWriteDecision("approve_always")}
+                >
+                  {t("cardPluginWriteApproveAlwaysTool")}
+                </Button>
+              ))}
             <Button
               variant="ghost"
               size="sm"
@@ -1370,6 +1440,53 @@ export function ChatCardRenderer({
               {t("cardPluginWriteDeny")}
             </Button>
           </div>
+        )}
+
+        {!card.isStorageWrite && pluginLabel && (
+          <Modal
+            open={confirmAllowPluginOpen}
+            onOpenChange={(open) => {
+              if (!busy) setConfirmAllowPluginOpen(open);
+            }}
+            size="sm"
+            closeLabel={t("close")}
+            icon={<AlertTriangle strokeWidth={1.75} className="text-[var(--status-danger-fg)]" />}
+            title={tv("cardPluginWriteAllowAllWarnTitle", { plugin: pluginLabel })}
+            description={tv("cardPluginWriteAllowAllWarnDesc", { plugin: pluginLabel })}
+            footer={
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setConfirmAllowPluginOpen(false)}
+                >
+                  {t("cancel")}
+                </Button>
+                <Button
+                  variant="danger-solid"
+                  size="sm"
+                  loading={busy}
+                  onClick={() => {
+                    void (async () => {
+                      await handleWriteDecision("approve_always_plugin");
+                      setConfirmAllowPluginOpen(false);
+                    })();
+                  }}
+                >
+                  {t("cardPluginWriteAllowAllWarnConfirm")}
+                </Button>
+              </div>
+            }
+          >
+            <div
+              role="alert"
+              className="rounded-[var(--radius-sm)] border border-[var(--status-danger-ring)] bg-[var(--status-danger-bg)] px-3 py-2.5 text-caption text-[var(--status-danger-fg)] space-y-1.5"
+            >
+              <p>{tv("cardPluginWriteAllowAllWarnPoint1", { plugin: pluginLabel })}</p>
+              <p>{t("cardPluginWriteAllowAllWarnPoint2")}</p>
+            </div>
+          </Modal>
         )}
       </Card>
     );
