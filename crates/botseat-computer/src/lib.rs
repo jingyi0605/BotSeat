@@ -10,7 +10,6 @@
 pub mod box_clock;
 pub mod browser;
 pub mod browser_tunnel;
-pub mod dingtalk;
 pub mod display_settings;
 pub mod infer_stream;
 pub mod init;
