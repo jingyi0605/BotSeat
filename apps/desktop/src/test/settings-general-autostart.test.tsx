@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { GeneralSection } from "../features/settings/GeneralSection";
@@ -111,6 +111,29 @@ describe("Settings → General platform controls", () => {
   it("retains the Accessibility grant on Mac desktops", async () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     renderGeneral({ accessibilityStatus: vi.fn().mockResolvedValue({ required: true, trusted: true }) });
+    expect(await screen.findByTestId("botdock-accessibility")).toHaveTextContent("已授权");
+  });
+
+  it("updates Mac Accessibility badge immediately from live host bridge status events", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    type StatusListener = (status: {
+      screenPermissions: { screenRecording: boolean; accessibility: boolean };
+    }) => void;
+    const subscriber: { current: StatusListener | null } = { current: null };
+    renderGeneral({
+      accessibilityStatus: vi.fn().mockResolvedValue({ required: true, trusted: false }),
+      subscribeHostBridgeStatus: vi.fn((cb) => {
+        subscriber.current = cb as StatusListener;
+        return () => {
+          subscriber.current = null;
+        };
+      }),
+    });
+    expect(await screen.findByTestId("botdock-accessibility")).toHaveTextContent("未授权");
+
+    act(() => {
+      subscriber.current?.({ screenPermissions: { screenRecording: false, accessibility: true } });
+    });
     expect(await screen.findByTestId("botdock-accessibility")).toHaveTextContent("已授权");
   });
 });

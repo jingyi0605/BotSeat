@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { BotActivityLog } from "../features/activity/BotActivityLog";
@@ -167,6 +167,97 @@ describe("Spec 013.2 macOS Messages & Contacts frontend", () => {
       Object.defineProperty(bridge, "isDesktop", { value: origIsDesktop, configurable: true });
       bridge.getHostBridgeStatus = origStatus;
       bridge.getHostMessagesPermissions = origPerms;
+      bridge.subscribeHostBridgeStatus = origSub;
+    }
+  });
+
+  it("CloudComputersSection refreshes macOS screen permissions on live events and window focus", async () => {
+    const baseStatus = {
+      machineId: "01944444-4444-7444-8444-444444444444",
+      label: "Studio Mac",
+      configured: true,
+      connected: true,
+      spaceKind: "personal",
+      screenEnabled: true,
+      screenSessionState: "idle" as const,
+      screenPermissions: { screenRecording: false, accessibility: false },
+      messagesSupported: false,
+      messagesEnabled: false,
+      messagesPermissions: {
+        fullDiskAccess: false,
+        automation: "unknown" as const,
+        contacts: "unknown" as const,
+      },
+      browserNetwork: {
+        supported: true,
+        connected: false,
+        sharingAllowed: false,
+        providing: false,
+        activeStreams: 0,
+      },
+    };
+    const subscriber: { current: ((status: typeof baseStatus) => void) | null } = { current: null };
+    const bridge = hostBridgeModule.hostBridge as unknown as Record<string, unknown>;
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const origIsDesktop = bridge.isDesktop;
+    const origStatus = bridge.getHostBridgeStatus;
+    const origSub = bridge.subscribeHostBridgeStatus;
+
+    const getStatusMock = vi
+      .fn()
+      .mockResolvedValueOnce(baseStatus)
+      .mockResolvedValueOnce({
+        ...baseStatus,
+        screenPermissions: { screenRecording: true, accessibility: true },
+      });
+
+    Object.defineProperty(bridge, "isDesktop", { value: true, configurable: true });
+    bridge.getHostBridgeStatus = getStatusMock;
+    bridge.subscribeHostBridgeStatus = vi.fn((cb: (status: typeof baseStatus) => void) => {
+      subscriber.current = cb;
+      return () => {
+        subscriber.current = null;
+      };
+    });
+
+    try {
+      const api = {
+        listExecutionEnvironments: vi.fn().mockResolvedValue({ computers: [] }),
+        getExecutionEnvironmentsTelemetry: vi.fn().mockResolvedValue({ items: [] }),
+      } as unknown as WorkspaceApi;
+
+      render(
+        <TooltipProvider>
+          <CloudComputersSection
+            api={api}
+            locale="zh-CN"
+            isEnterprise={false}
+            isHostedWeb={false}
+            settings={null}
+          />
+        </TooltipProvider>,
+      );
+
+      await waitFor(() => expect(screen.getAllByText("未授权")).toHaveLength(2));
+
+      // Live push from Rust macOS permission watcher updates immediately without clicking again.
+      act(() => {
+        subscriber.current?.({
+          ...baseStatus,
+          screenPermissions: { screenRecording: true, accessibility: false },
+        });
+      });
+      await waitFor(() => expect(screen.getAllByText("已授权")).toHaveLength(1));
+      expect(screen.getAllByText("未授权")).toHaveLength(1);
+
+      // Returning window focus also triggers an immediate status refresh.
+      fireEvent.focus(window);
+      await waitFor(() => expect(getStatusMock).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.getAllByText("已授权")).toHaveLength(2));
+    } finally {
+      platform.mockRestore();
+      Object.defineProperty(bridge, "isDesktop", { value: origIsDesktop, configurable: true });
+      bridge.getHostBridgeStatus = origStatus;
       bridge.subscribeHostBridgeStatus = origSub;
     }
   });
