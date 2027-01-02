@@ -270,7 +270,7 @@ describe("Sandboxed desktop document processing", () => {
     stubHostBridge({ ...hostStatus, connected: false, error: "Enroll failed (403 Forbidden): machine_disabled" });
     const f = fixture();
     render(<Settings api={f.api} />);
-    await screen.findByText(/已在“服务器”设置中被停用/);
+    await screen.findByText(/本机桥接已停用，请先在上方「本机连接（电脑桥接）」中重新开启/);
   });
 
   it("does not start an automatic job when control is turned off during download", async () => {

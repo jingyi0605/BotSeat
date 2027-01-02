@@ -705,6 +705,7 @@ export interface DesktopHostBridgeStatusView {
   connected: boolean;
   spaceKind: SpaceKind | null;
   error: string | null;
+  screenSupported?: boolean;
   screenEnabled: boolean;
   screenSessionState: "idle" | "active" | "stopped";
   screenPermissions: {

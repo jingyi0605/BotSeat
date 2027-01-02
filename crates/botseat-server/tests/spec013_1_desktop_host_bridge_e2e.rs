@@ -298,6 +298,7 @@ async fn spec013_1_full_chat_host_capabilities_and_grant_revocation_pg17() {
         )
         .with_confined_root(host_work_dir.path().to_path_buf())
         .with_screen_capability(HostScreenCapability {
+            supported: None,
             enabled: true,
             permissions: HostScreenPermissions {
                 screen_recording: true,

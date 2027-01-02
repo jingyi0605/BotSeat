@@ -363,6 +363,10 @@ unsafe fn cf_dict_get_rect(dict: CFDictionaryRef, key: &str) -> Option<ScreenBou
     }
 }
 
+pub fn is_screen_supported() -> bool {
+    true
+}
+
 pub fn check_permissions() -> ScreenPermissionsSnapshot {
     unsafe {
         ScreenPermissionsSnapshot {

@@ -1,11 +1,15 @@
-//! Native Windows `HostScreenPlatform` backend (`FP-090`):
-//! - Display enumeration (`EnumDisplayMonitors` + `GetMonitorInfoW`)
+//! Native Windows `HostScreenPlatform` backend (`FP-090`, `Spec 013.3`):
+//! - Display enumeration (`EnumDisplayMonitors` + `GetMonitorInfoW` + `GetDpiForMonitor` HiDPI scale)
 //! - Native capture (Win32 GDI `BitBlt` / `GetDIBits`, honoring `WDA_EXCLUDEFROMCAPTURE`)
 //! - Visible window listing (`EnumWindows`) for pre-encode privacy masking
-//! - Drive input injection (`SendInput`) tagged with `BOTSEAT_INJECTION_TAG` + `release_all_inputs`
+//! - Drive input injection (`SendInput`) tagged with `BOTSEAT_INJECTION_TAG`, OEM + `VkKeyScanW`
+//!   shortcut resolution, and `release_all_inputs`
 //! - Low-level hooks (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`) filtering injected events for `Esc×2` / 24pt takeover
-//! - Background control inspection & focus (`WindowFromPoint`, `ES_PASSWORD` guard, `SetForegroundWindow`, `SendMessageW`).
+//! - Background UI Automation (`IUIAutomation` COM) supporting both coordinate and `HostScreenAxTarget`
+//!   selectors, `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`/`Value` patterns, and strict
+//!   password-field (`IsPassword` / `ES_PASSWORD`) redaction.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,28 +24,45 @@ use botseat_host_bridge::screen::{
     PrivacyWindowRect, RawRgbaFrame, ScreenPermissionsSnapshot, UserInputEvent,
 };
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
     HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
-    VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10,
+    VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_CLICK, CallNextHookEx, DispatchMessageW, ES_PASSWORD, EnumChildWindows, EnumWindows,
-    GWL_STYLE, GetClassNameW, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    CallNextHookEx, DispatchMessageW, ES_PASSWORD, EnumWindows, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK, IsWindowVisible,
     KBDLLHOOKSTRUCT, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendMessageW,
@@ -49,9 +70,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
     WM_SETTEXT, WindowFromPoint,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, BSTR, Interface};
 
 pub const BOTSEAT_INJECTION_TAG: usize = 0x4253_4853_4352_4E01;
+
+const UIA_MAX_DEPTH: usize = 8;
+const UIA_MAX_VISITED: usize = 600;
+
+pub fn is_screen_supported() -> bool {
+    true
+}
 
 pub fn check_permissions() -> ScreenPermissionsSnapshot {
     ScreenPermissionsSnapshot {
@@ -94,6 +122,17 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, CoreError> {
             } else {
                 name
             };
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let scale_factor =
+                if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                    .is_ok()
+                    && dpi_x > 0
+                {
+                    (dpi_x as f64 / 96.0).clamp(1.0, 4.0)
+                } else {
+                    1.0
+                };
             out.push(DisplayInfo {
                 id: id.clone(),
                 name: if primary {
@@ -108,7 +147,7 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, CoreError> {
                     width: (r.right - r.left).max(1) as f64,
                     height: (r.bottom - r.top).max(1) as f64,
                 },
-                scale_factor: 1.0,
+                scale_factor,
             });
         }
         BOOL(1)
@@ -350,20 +389,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_KEYDOWN {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if info.dwExtraInfo != BOTSEAT_INJECTION_TAG {
-            if let Ok(guard) = hook_state_cell().lock()
-                && let Some(ref st) = *guard
-            {
-                let ts_ms = st.started.elapsed().as_millis() as u64;
-                if info.vkCode == VK_ESCAPE.0 as u32 {
-                    let _ = st.tx.send(UserInputEvent::EscapeKey {
-                        timestamp_ms: ts_ms,
-                    });
-                } else {
-                    let _ = st.tx.send(UserInputEvent::KeyPress {
-                        timestamp_ms: ts_ms,
-                    });
-                }
+        if info.dwExtraInfo != BOTSEAT_INJECTION_TAG
+            && let Ok(guard) = hook_state_cell().lock()
+            && let Some(ref st) = *guard
+        {
+            let ts_ms = st.started.elapsed().as_millis() as u64;
+            if info.vkCode == VK_ESCAPE.0 as u32 {
+                let _ = st.tx.send(UserInputEvent::EscapeKey {
+                    timestamp_ms: ts_ms,
+                });
+            } else {
+                let _ = st.tx.send(UserInputEvent::KeyPress {
+                    timestamp_ms: ts_ms,
+                });
             }
         }
     }
@@ -377,35 +415,34 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if info.dwExtraInfo != BOTSEAT_INJECTION_TAG {
-            if let Ok(mut guard) = hook_state_cell().lock()
-                && let Some(ref mut st) = *guard
-            {
-                let ts_ms = st.started.elapsed().as_millis() as u64;
-                match wparam.0 as u32 {
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                        let _ = st.tx.send(UserInputEvent::MouseClick {
-                            timestamp_ms: ts_ms,
-                        });
-                    }
-                    WM_MOUSEMOVE => {
-                        let x = info.pt.x as f64;
-                        let y = info.pt.y as f64;
-                        if let Some((lx, ly)) = st.last_mouse {
-                            let dx = x - lx;
-                            let dy = y - ly;
-                            if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                                let _ = st.tx.send(UserInputEvent::MouseMoveDelta {
-                                    dx,
-                                    dy,
-                                    timestamp_ms: ts_ms,
-                                });
-                            }
-                        }
-                        st.last_mouse = Some((x, y));
-                    }
-                    _ => {}
+        if info.dwExtraInfo != BOTSEAT_INJECTION_TAG
+            && let Ok(mut guard) = hook_state_cell().lock()
+            && let Some(ref mut st) = *guard
+        {
+            let ts_ms = st.started.elapsed().as_millis() as u64;
+            match wparam.0 as u32 {
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                    let _ = st.tx.send(UserInputEvent::MouseClick {
+                        timestamp_ms: ts_ms,
+                    });
                 }
+                WM_MOUSEMOVE => {
+                    let x = info.pt.x as f64;
+                    let y = info.pt.y as f64;
+                    if let Some((lx, ly)) = st.last_mouse {
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                            let _ = st.tx.send(UserInputEvent::MouseMoveDelta {
+                                dx,
+                                dy,
+                                timestamp_ms: ts_ms,
+                            });
+                        }
+                    }
+                    st.last_mouse = Some((x, y));
+                }
+                _ => {}
             }
         }
     }
@@ -552,12 +589,17 @@ fn send_vk(vk: VIRTUAL_KEY, down: bool) {
 fn modifier_vks(modifiers: &[String]) -> Vec<VIRTUAL_KEY> {
     let mut out = Vec::new();
     for m in modifiers {
-        match m.trim().to_ascii_lowercase().as_str() {
-            "shift" => out.push(VK_SHIFT),
-            "ctrl" | "control" => out.push(VK_CONTROL),
-            "alt" | "option" | "opt" => out.push(VK_MENU),
-            "cmd" | "command" | "meta" | "super" | "win" => out.push(VK_LWIN),
-            _ => {}
+        let vk = match m.trim().to_ascii_lowercase().as_str() {
+            "shift" => Some(VK_SHIFT),
+            "ctrl" | "control" => Some(VK_CONTROL),
+            "alt" | "option" | "opt" => Some(VK_MENU),
+            "cmd" | "command" | "meta" | "super" | "win" => Some(VK_LWIN),
+            _ => None,
+        };
+        if let Some(k) = vk
+            && !out.contains(&k)
+        {
+            out.push(k);
         }
     }
     out
@@ -697,14 +739,14 @@ pub fn drive_type(text: &str) -> Result<(), CoreError> {
 }
 
 fn map_windows_vk(key: &str) -> Option<VIRTUAL_KEY> {
-    let lower = key.trim().to_ascii_lowercase();
-    if lower.len() == 1 {
-        let b = lower.as_bytes()[0];
+    let trimmed = key.trim();
+    if trimmed.len() == 1 {
+        let b = trimmed.as_bytes()[0];
         if b.is_ascii_alphanumeric() {
             return Some(VIRTUAL_KEY(b.to_ascii_uppercase() as u16));
         }
     }
-    match lower.as_str() {
+    match trimmed.to_ascii_lowercase().as_str() {
         "return" | "enter" => Some(VK_RETURN),
         "escape" | "esc" => Some(VK_ESCAPE),
         "tab" => Some(VK_TAB),
@@ -731,13 +773,62 @@ fn map_windows_vk(key: &str) -> Option<VIRTUAL_KEY> {
         "f10" => Some(VK_F10),
         "f11" => Some(VK_F11),
         "f12" => Some(VK_F12),
+        "-" | "minus" => Some(VK_OEM_MINUS),
+        "=" | "equal" | "equals" => Some(VK_OEM_PLUS),
+        "[" => Some(VK_OEM_4),
+        "]" => Some(VK_OEM_6),
+        ";" => Some(VK_OEM_1),
+        "'" => Some(VK_OEM_7),
+        "," => Some(VK_OEM_COMMA),
+        "." => Some(VK_OEM_PERIOD),
+        "/" => Some(VK_OEM_2),
+        "`" => Some(VK_OEM_3),
+        "\\" => Some(VK_OEM_5),
         _ => None,
     }
 }
 
-pub fn drive_key(key: &str, modifiers: &[String]) -> Result<(), CoreError> {
-    let mods = modifier_vks(modifiers);
+/// Resolve a key name or single character into `(VIRTUAL_KEY, extra_modifiers)` using explicit
+/// virtual-key mapping first and Win32 `VkKeyScanW` as a layout-aware fallback so modifier
+/// combinations (such as `Ctrl+-`, `Ctrl+/`, `Ctrl+[`, `Ctrl+Shift+P`) never lose modifiers.
+fn resolve_windows_key(key: &str) -> Option<(VIRTUAL_KEY, Vec<VIRTUAL_KEY>)> {
     if let Some(vk) = map_windows_vk(key) {
+        return Some((vk, Vec::new()));
+    }
+    let mut chars = key.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        let mut utf16 = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut utf16);
+        if encoded.len() == 1 {
+            let scan = unsafe { VkKeyScanW(encoded[0]) };
+            let low = (scan & 0xFF) as u8;
+            let high = ((scan >> 8) & 0xFF) as u8;
+            if scan != -1 && low != 0xFF && high != 0xFF {
+                let mut extra = Vec::new();
+                if (high & 1) != 0 {
+                    extra.push(VK_SHIFT);
+                }
+                if (high & 2) != 0 {
+                    extra.push(VK_CONTROL);
+                }
+                if (high & 4) != 0 {
+                    extra.push(VK_MENU);
+                }
+                return Some((VIRTUAL_KEY(u16::from(low)), extra));
+            }
+        }
+    }
+    None
+}
+
+pub fn drive_key(key: &str, modifiers: &[String]) -> Result<(), CoreError> {
+    let mut mods = modifier_vks(modifiers);
+    if let Some((vk, extra_mods)) = resolve_windows_key(key) {
+        for em in extra_mods {
+            if !mods.contains(&em) {
+                mods.push(em);
+            }
+        }
         for &m in &mods {
             send_vk(m, true);
         }
@@ -749,7 +840,7 @@ pub fn drive_key(key: &str, modifiers: &[String]) -> Result<(), CoreError> {
         }
         return Ok(());
     }
-    if key.chars().count() == 1 {
+    if mods.is_empty() && key.chars().count() == 1 {
         return drive_type(key);
     }
     Err(CoreError::validation(
@@ -787,8 +878,70 @@ pub fn release_all_inputs() {
 }
 
 // ---------------------------------------------------------------------------
-// Background control inspection & Win32 accessibility helpers
+// Background UI Automation (`IUIAutomation` COM) & window helpers
 // ---------------------------------------------------------------------------
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, CoreError> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized with another apartment model (e.g. STA): safe to use COM
+            // without calling CoUninitialize on drop.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(CoreError::unavailable(
+                "uia_init_failed",
+                format!("Windows CoInitializeEx failed: {hr:?}"),
+            ))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct UiaSession {
+    automation: IUIAutomation,
+    _com: ComGuard,
+}
+
+impl UiaSession {
+    fn new() -> Result<Self, CoreError> {
+        let com = ComGuard::init()?;
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| {
+                    CoreError::unavailable(
+                        "uia_init_failed",
+                        format!("CUIAutomation create failed: {e}"),
+                    )
+                },
+            )?;
+        // Struct fields drop in declaration order, so `automation` is always released
+        // before `_com` calls `CoUninitialize`.
+        Ok(Self {
+            automation,
+            _com: com,
+        })
+    }
+}
 
 fn hwnd_class_name(hwnd: HWND) -> Option<String> {
     let mut buf = [0u16; 128];
@@ -800,15 +953,439 @@ fn hwnd_class_name(hwnd: HWND) -> Option<String> {
     })
 }
 
+fn is_win32_edit_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("edit") || class_name.to_ascii_lowercase().contains("richedit")
+}
+
 fn hwnd_is_password(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // `ES_PASSWORD` (0x0020) collides with styles of other Win32 control classes
+    // (e.g. `BS_LEFTTEXT`, `TVS_SHOWSELALWAYS`, `LVS_SORTDESCENDING`), so only check
+    // it on actual Edit/RichEdit controls.
+    let Some(class_name) = hwnd_class_name(hwnd) else {
+        return false;
+    };
+    if !is_win32_edit_class(&class_name) {
+        return false;
+    }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     (style & ES_PASSWORD as u32) != 0
 }
 
+#[allow(non_upper_case_globals)]
+fn uia_control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
+    match ct {
+        UIA_ButtonControlTypeId => "Button",
+        UIA_EditControlTypeId => "Edit",
+        UIA_DocumentControlTypeId => "Document",
+        UIA_HyperlinkControlTypeId => "Hyperlink",
+        UIA_MenuItemControlTypeId => "MenuItem",
+        UIA_CheckBoxControlTypeId => "CheckBox",
+        UIA_RadioButtonControlTypeId => "RadioButton",
+        UIA_ComboBoxControlTypeId => "ComboBox",
+        UIA_TabItemControlTypeId => "TabItem",
+        UIA_SplitButtonControlTypeId => "SplitButton",
+        UIA_ListItemControlTypeId => "ListItem",
+        UIA_TreeItemControlTypeId => "TreeItem",
+        UIA_TextControlTypeId => "Text",
+        UIA_WindowControlTypeId => "Window",
+        _ => "Control",
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn is_interactive_uia_type(ct: UIA_CONTROLTYPE_ID) -> bool {
+    matches!(
+        ct,
+        UIA_ButtonControlTypeId
+            | UIA_EditControlTypeId
+            | UIA_DocumentControlTypeId
+            | UIA_HyperlinkControlTypeId
+            | UIA_MenuItemControlTypeId
+            | UIA_CheckBoxControlTypeId
+            | UIA_RadioButtonControlTypeId
+            | UIA_ComboBoxControlTypeId
+            | UIA_TabItemControlTypeId
+            | UIA_SplitButtonControlTypeId
+            | UIA_ListItemControlTypeId
+            | UIA_TreeItemControlTypeId
+    )
+}
+
+fn normalize_role_token(role: &str) -> String {
+    let lower = role.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("ax").unwrap_or(&lower);
+    match stripped {
+        "textfield" | "securetextfield" | "textbox" => "edit".to_owned(),
+        "textarea" => "document".to_owned(),
+        "link" => "hyperlink".to_owned(),
+        "tab" => "tabitem".to_owned(),
+        "popupbutton" | "menubutton" => "combobox".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn uia_is_password(el: &IUIAutomationElement) -> bool {
+    if unsafe { el.CurrentIsPassword() }.is_ok_and(|b| b.as_bool()) {
+        return true;
+    }
+    if let Ok(hwnd) = unsafe { el.CurrentNativeWindowHandle() }
+        && !hwnd.is_invalid()
+        && hwnd_is_password(hwnd)
+    {
+        return true;
+    }
+    false
+}
+
+fn uia_string_opt(res: windows::core::Result<BSTR>) -> Option<String> {
+    let s = res.ok()?.to_string();
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn uia_bounds(el: &IUIAutomationElement) -> ScreenBounds {
+    match unsafe { el.CurrentBoundingRectangle() } {
+        Ok(r) => ScreenBounds {
+            x: r.left as f64,
+            y: r.top as f64,
+            width: (r.right - r.left).max(0) as f64,
+            height: (r.bottom - r.top).max(0) as f64,
+        },
+        Err(_) => ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+    }
+}
+
+fn find_app_window(app: Option<&str>, pid: Option<u32>) -> Option<HWND> {
+    struct FindCtx {
+        want_pid: Option<u32>,
+        want_name: Option<String>,
+        exact_match: Option<HWND>,
+        pid_fallback: Option<HWND>,
+    }
+    unsafe extern "system" fn find_win(hwnd: HWND, data: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(data.0 as *mut FindCtx) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
+            || (rect.right - rect.left) <= 1
+            || (rect.bottom - rect.top) <= 1
+        {
+            return BOOL(1);
+        }
+        let mut p = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut p));
+        }
+        let name_matches = ctx.want_name.as_ref().is_some_and(|want| {
+            let pname = read_process_name(p)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let title = read_window_title(hwnd)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            pname.contains(want) || title.contains(want)
+        });
+
+        match (ctx.want_pid, ctx.want_name.is_some()) {
+            (Some(wp), true) => {
+                if p == wp {
+                    if name_matches {
+                        ctx.exact_match = Some(hwnd);
+                        return BOOL(0);
+                    }
+                    if ctx.pid_fallback.is_none() {
+                        ctx.pid_fallback = Some(hwnd);
+                    }
+                }
+            }
+            (Some(wp), false) => {
+                if p == wp {
+                    ctx.exact_match = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            (None, true) => {
+                if name_matches {
+                    ctx.exact_match = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            (None, false) => {}
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = FindCtx {
+        want_pid: pid,
+        want_name: app.map(|s| s.to_ascii_lowercase()),
+        exact_match: None,
+        pid_fallback: None,
+    };
+    let _ = unsafe { EnumWindows(Some(find_win), LPARAM(&mut ctx as *mut FindCtx as isize)) };
+    ctx.exact_match.or(ctx.pid_fallback)
+}
+
+fn collect_uia_interactive_elements(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    cap: usize,
+) -> Vec<(IUIAutomationElement, AxListItem)> {
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return Vec::new();
+    };
+    let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+    queue.push_back((root.clone(), 0));
+    let mut visited = 0usize;
+    let mut collected: Vec<(IUIAutomationElement, AxListItem)> = Vec::new();
+
+    while let Some((el, depth)) = queue.pop_front() {
+        if visited >= UIA_MAX_VISITED || collected.len() >= cap {
+            break;
+        }
+        visited += 1;
+
+        if let Ok(ct) = unsafe { el.CurrentControlType() }
+            && is_interactive_uia_type(ct)
+        {
+            let bounds = uia_bounds(&el);
+            if bounds.width > 0.0 && bounds.height > 0.0 {
+                let is_pwd = uia_is_password(&el);
+                let item = AxListItem {
+                    idx: collected.len(),
+                    role: uia_control_type_name(ct).to_owned(),
+                    title: if is_pwd {
+                        None
+                    } else {
+                        uia_string_opt(unsafe { el.CurrentName() })
+                    },
+                    identifier: if is_pwd {
+                        None
+                    } else {
+                        uia_string_opt(unsafe { el.CurrentAutomationId() })
+                    },
+                    secure: is_pwd,
+                    bounds,
+                };
+                collected.push((el.clone(), item));
+                if collected.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        if depth < UIA_MAX_DEPTH
+            && let Ok(mut child) = (unsafe { walker.GetFirstChildElement(&el) })
+        {
+            let mut siblings = 0usize;
+            loop {
+                queue.push_back((child.clone(), depth + 1));
+                siblings += 1;
+                if siblings >= 64 {
+                    break;
+                }
+                match unsafe { walker.GetNextSiblingElement(&child) } {
+                    Ok(next) => child = next,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // Match `ScreenController::handle_ax_list` top-to-bottom, left-to-right ordering so `idx` aligns.
+    collected.sort_by(|(_, a), (_, b)| {
+        a.bounds
+            .y
+            .total_cmp(&b.bounds.y)
+            .then_with(|| a.bounds.x.total_cmp(&b.bounds.x))
+    });
+    for (i, (_, item)) in collected.iter_mut().enumerate() {
+        item.idx = i;
+    }
+    collected
+}
+
+fn resolve_uia_element(
+    automation: &IUIAutomation,
+    global_pos: Option<(f64, f64)>,
+    target: Option<&HostScreenAxTarget>,
+) -> Result<IUIAutomationElement, CoreError> {
+    if let Some((x, y)) = global_pos
+        && let Ok(el) = unsafe {
+            automation.ElementFromPoint(POINT {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            })
+        }
+    {
+        return Ok(el);
+    }
+
+    if let Some(t) = target {
+        let hwnd = if t.app.is_some() || t.bundle_id.is_some() || t.pid.is_some() {
+            find_app_window(t.app.as_deref().or(t.bundle_id.as_deref()), t.pid).ok_or_else(
+                || {
+                    CoreError::not_found(
+                        "app_not_found",
+                        "Matching Windows application window not found for UI Automation target",
+                    )
+                },
+            )?
+        } else {
+            let fg = unsafe { GetForegroundWindow() };
+            if fg.is_invalid() {
+                return Err(CoreError::not_found(
+                    "ax_target_not_found",
+                    "No foreground Windows application available for UI Automation target",
+                ));
+            }
+            fg
+        };
+
+        let root = unsafe { automation.ElementFromHandle(hwnd) }.map_err(|e| {
+            CoreError::not_found(
+                "ax_target_not_found",
+                format!("UIA ElementFromHandle failed: {e}"),
+            )
+        })?;
+
+        let has_selector = t.role.is_some() || t.title.is_some() || t.identifier.is_some();
+        let want_role = t.role.as_deref().map(normalize_role_token);
+        let want_title = t.title.as_deref().map(|s| s.to_ascii_lowercase());
+        let want_id = t.identifier.as_deref().map(|s| s.to_ascii_lowercase());
+
+        let matches_selector = |el: &IUIAutomationElement| -> bool {
+            let is_pwd = uia_is_password(el);
+            let ct_name = unsafe { el.CurrentControlType() }
+                .ok()
+                .map(uia_control_type_name)
+                .unwrap_or("Control");
+            let role_ok = want_role
+                .as_deref()
+                .is_none_or(|r| normalize_role_token(ct_name) == r);
+            let title_ok = want_title.as_deref().is_none_or(|want| {
+                !is_pwd
+                    && uia_string_opt(unsafe { el.CurrentName() })
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(want))
+            });
+            let id_ok = want_id.as_deref().is_none_or(|want| {
+                !is_pwd
+                    && uia_string_opt(unsafe { el.CurrentAutomationId() })
+                        .is_some_and(|id| id.to_ascii_lowercase() == want)
+            });
+            role_ok && title_ok && id_ok
+        };
+
+        if let Some(want_idx) = t.idx {
+            let items = collect_uia_interactive_elements(automation, &root, 40);
+            if !has_selector {
+                if let Some((el, _)) = items.into_iter().nth(want_idx) {
+                    return Ok(el);
+                }
+                return Err(CoreError::not_found(
+                    "ax_target_not_found",
+                    format!("No UI Automation control at index {want_idx}"),
+                ));
+            }
+            if let Some((el, _)) = items.into_iter().nth(want_idx)
+                && matches_selector(&el)
+            {
+                return Ok(el);
+            }
+        }
+
+        let walker = unsafe { automation.ControlViewWalker() }.map_err(|e| {
+            CoreError::unavailable("uia_init_failed", format!("ControlViewWalker failed: {e}"))
+        })?;
+        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+        queue.push_back((root, 0));
+        let mut visited = 0usize;
+        let mut matched_count = 0usize;
+
+        while let Some((el, depth)) = queue.pop_front() {
+            if visited >= UIA_MAX_VISITED {
+                break;
+            }
+            visited += 1;
+
+            if has_selector && matches_selector(&el) {
+                if t.idx.is_none_or(|want| matched_count == want) {
+                    return Ok(el);
+                }
+                matched_count += 1;
+            }
+
+            if depth < UIA_MAX_DEPTH
+                && let Ok(mut child) = (unsafe { walker.GetFirstChildElement(&el) })
+            {
+                let mut siblings = 0usize;
+                loop {
+                    queue.push_back((child.clone(), depth + 1));
+                    siblings += 1;
+                    if siblings >= 64 {
+                        break;
+                    }
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    Err(CoreError::not_found(
+        "ax_target_not_found",
+        "Matching UI Automation control was not found (Background mode does not downgrade to Drive)",
+    ))
+}
+
 pub fn inspect_target(
     global_pos: Option<(f64, f64)>,
-    _ax_target: Option<&HostScreenAxTarget>,
+    ax_target: Option<&HostScreenAxTarget>,
 ) -> Result<Option<TargetInspection>, CoreError> {
+    if let Ok(session) = UiaSession::new()
+        && let Ok(el) = resolve_uia_element(&session.automation, global_pos, ax_target)
+    {
+        let is_pwd = uia_is_password(&el);
+        let role = unsafe { el.CurrentControlType() }
+            .ok()
+            .map(|ct| uia_control_type_name(ct).to_owned());
+        let title = if is_pwd {
+            None
+        } else {
+            uia_string_opt(unsafe { el.CurrentName() })
+        };
+        let identifier = if is_pwd {
+            None
+        } else {
+            uia_string_opt(unsafe { el.CurrentAutomationId() })
+        };
+        let pid = unsafe { el.CurrentProcessId() }
+            .ok()
+            .and_then(|p| u32::try_from(p).ok());
+        return Ok(Some(TargetInspection {
+            role,
+            subrole: None,
+            title,
+            description: None,
+            identifier,
+            app_name: pid.and_then(read_process_name),
+            bundle_id: None,
+            secure: is_pwd,
+        }));
+    }
+
+    // Minimal Win32 coordinate fallback if COM UIA is unavailable
     let Some((x, y)) = global_pos else {
         return Ok(None);
     };
@@ -844,153 +1421,148 @@ pub fn inspect_target(
 
 pub fn ax_press(
     global_pos: Option<(f64, f64)>,
-    _target: Option<&HostScreenAxTarget>,
+    target: Option<&HostScreenAxTarget>,
 ) -> Result<(), CoreError> {
-    let Some((x, y)) = global_pos else {
-        return Err(CoreError::not_found(
-            "ax_target_not_found",
-            "Windows background ax_press requires coordinates",
-        ));
-    };
-    let hwnd = unsafe {
-        WindowFromPoint(POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        })
-    };
-    if hwnd.is_invalid() {
-        return Err(CoreError::not_found(
-            "ax_target_not_found",
-            "No Win32 control at target position",
-        ));
+    let session = UiaSession::new()?;
+    let el = resolve_uia_element(&session.automation, global_pos, target)?;
+
+    if let Ok(unk) = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) }
+        && let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>()
+    {
+        unsafe { pat.Invoke() }.map_err(|e| {
+            CoreError::conflict("ax_action_failed", format!("UIA Invoke failed: {e}"))
+        })?;
+        return Ok(());
     }
-    unsafe {
-        let _ = SendMessageW(hwnd, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0)));
+    if let Ok(unk) = unsafe { el.GetCurrentPattern(UIA_TogglePatternId) }
+        && let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>()
+    {
+        unsafe { pat.Toggle() }.map_err(|e| {
+            CoreError::conflict("ax_action_failed", format!("UIA Toggle failed: {e}"))
+        })?;
+        return Ok(());
     }
-    Ok(())
+    if let Ok(unk) = unsafe { el.GetCurrentPattern(UIA_SelectionItemPatternId) }
+        && let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>()
+    {
+        unsafe { pat.Select() }.map_err(|e| {
+            CoreError::conflict("ax_action_failed", format!("UIA Select failed: {e}"))
+        })?;
+        return Ok(());
+    }
+    if let Ok(unk) = unsafe { el.GetCurrentPattern(UIA_ExpandCollapsePatternId) }
+        && let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>()
+    {
+        let state =
+            unsafe { pat.CurrentExpandCollapseState() }.unwrap_or(ExpandCollapseState_Collapsed);
+        let res = if state == ExpandCollapseState_Collapsed {
+            unsafe { pat.Expand() }
+        } else {
+            unsafe { pat.Collapse() }
+        };
+        res.map_err(|e| {
+            CoreError::conflict(
+                "ax_action_failed",
+                format!("UIA ExpandCollapse failed: {e}"),
+            )
+        })?;
+        return Ok(());
+    }
+
+    Err(CoreError::unavailable(
+        "ax_unsupported",
+        "Target Windows UI Automation control does not support Invoke/Toggle/SelectionItem/ExpandCollapse patterns (Background mode does not downgrade to Drive)",
+    ))
 }
 
 pub fn ax_focus(
     global_pos: Option<(f64, f64)>,
-    _target: Option<&HostScreenAxTarget>,
+    target: Option<&HostScreenAxTarget>,
 ) -> Result<(), CoreError> {
-    let Some((x, y)) = global_pos else {
-        return Err(CoreError::not_found(
-            "ax_target_not_found",
-            "Windows background ax_focus requires coordinates",
-        ));
-    };
-    let hwnd = unsafe {
-        WindowFromPoint(POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        })
-    };
-    if hwnd.is_invalid() {
-        return Err(CoreError::not_found(
-            "ax_target_not_found",
-            "No Win32 control at target position",
-        ));
-    }
-    unsafe {
-        let _ = SetFocus(Some(hwnd));
-    }
-    Ok(())
+    let session = UiaSession::new()?;
+    let el = resolve_uia_element(&session.automation, global_pos, target)?;
+    unsafe { el.SetFocus() }.map_err(|e| {
+        CoreError::unavailable(
+            "ax_unsupported",
+            format!("Target Windows UI Automation control could not be focused: {e}"),
+        )
+    })
 }
 
 pub fn ax_insert_text(
     global_pos: Option<(f64, f64)>,
-    _target: Option<&HostScreenAxTarget>,
+    target: Option<&HostScreenAxTarget>,
     text: &str,
     replace: bool,
 ) -> Result<(), CoreError> {
-    let Some((x, y)) = global_pos else {
-        return Err(CoreError::not_found(
-            "ax_target_not_found",
-            "Windows background ax_insert_text requires coordinates",
-        ));
-    };
-    let hwnd = unsafe {
-        WindowFromPoint(POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        })
-    };
-    if hwnd.is_invalid() {
-        return Err(CoreError::not_found(
-            "ax_target_not_found",
-            "No Win32 control at target position",
-        ));
-    }
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    const EM_REPLACESEL: u32 = 0x00C2;
-    unsafe {
-        if replace {
-            let _ = SendMessageW(
-                hwnd,
-                WM_SETTEXT,
-                Some(WPARAM(0)),
-                Some(LPARAM(wide.as_ptr() as isize)),
-            );
-        } else {
-            let _ = SendMessageW(
-                hwnd,
-                EM_REPLACESEL,
-                Some(WPARAM(1)),
-                Some(LPARAM(wide.as_ptr() as isize)),
-            );
+    let session = UiaSession::new()?;
+    let el = resolve_uia_element(&session.automation, global_pos, target)?;
+    let is_pwd = uia_is_password(&el);
+
+    if let Ok(unk) = unsafe { el.GetCurrentPattern(UIA_ValuePatternId) }
+        && let Ok(val_pat) = unk.cast::<IUIAutomationValuePattern>()
+    {
+        if unsafe { val_pat.CurrentIsReadOnly() }.is_ok_and(|b| b.as_bool()) {
+            return Err(CoreError::unavailable(
+                "ax_unsupported",
+                "Target UI Automation text control is read-only",
+            ));
         }
+        let next_text = if replace || is_pwd {
+            text.to_owned()
+        } else {
+            let existing = unsafe { val_pat.CurrentValue() }
+                .ok()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            format!("{existing}{text}")
+        };
+        let bstr = BSTR::from(next_text.as_str());
+        unsafe { val_pat.SetValue(&bstr) }.map_err(|e| {
+            CoreError::conflict("ax_action_failed", format!("UIA SetValue failed: {e}"))
+        })?;
+        return Ok(());
     }
-    Ok(())
+
+    // Fallback strictly limited to native Win32 Edit/RichEdit HWND controls (never downgrades to Drive).
+    if let Ok(hwnd) = unsafe { el.CurrentNativeWindowHandle() }
+        && !hwnd.is_invalid()
+        && hwnd_class_name(hwnd).is_some_and(|c| is_win32_edit_class(&c))
+    {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        const EM_REPLACESEL: u32 = 0x00C2;
+        unsafe {
+            if replace || is_pwd {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETTEXT,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+            } else {
+                let _ = SendMessageW(
+                    hwnd,
+                    EM_REPLACESEL,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    Err(CoreError::unavailable(
+        "ax_unsupported",
+        "Target Windows UI Automation control does not support ValuePattern text insertion (Background mode does not downgrade to Drive)",
+    ))
 }
 
 pub fn focus_app(
     app: Option<&str>,
-    _bundle_id: Option<&str>,
+    bundle_id: Option<&str>,
     pid: Option<u32>,
 ) -> Result<(), CoreError> {
-    struct FindCtx {
-        want_pid: Option<u32>,
-        want_name: Option<String>,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn find_win(hwnd: HWND, data: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(data.0 as *mut FindCtx) };
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return BOOL(1);
-        }
-        let mut p = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut p));
-        }
-        if let Some(wp) = ctx.want_pid
-            && p == wp
-        {
-            ctx.found = Some(hwnd);
-            return BOOL(0);
-        }
-        if let Some(ref want) = ctx.want_name {
-            let pname = read_process_name(p)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let title = read_window_title(hwnd)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if pname.contains(want) || title.contains(want) {
-                ctx.found = Some(hwnd);
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-
-    let mut ctx = FindCtx {
-        want_pid: pid,
-        want_name: app.map(|s| s.to_ascii_lowercase()),
-        found: None,
-    };
-    let _ = unsafe { EnumWindows(Some(find_win), LPARAM(&mut ctx as *mut FindCtx as isize)) };
-    let Some(hwnd) = ctx.found else {
+    let Some(hwnd) = find_app_window(app.or(bundle_id), pid) else {
         return Err(CoreError::not_found(
             "app_not_found",
             "Matching Windows application window not found",
@@ -1001,70 +1573,36 @@ pub fn focus_app(
 }
 
 pub fn list_ax_items(
-    _app: Option<&str>,
-    _bundle_id: Option<&str>,
-    _pid: Option<u32>,
+    app: Option<&str>,
+    bundle_id: Option<&str>,
+    pid: Option<u32>,
     max_items: usize,
 ) -> Result<Vec<AxListItem>, CoreError> {
     let cap = max_items.min(40);
-    struct ChildCtx {
-        cap: usize,
-        out: Vec<AxListItem>,
-    }
-    unsafe extern "system" fn enum_child(hwnd: HWND, data: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(data.0 as *mut ChildCtx) };
-        if ctx.out.len() >= ctx.cap {
-            return BOOL(0);
-        }
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return BOOL(1);
-        }
-        let is_pwd = hwnd_is_password(hwnd);
-        let mut r = RECT::default();
-        let bounds = unsafe { GetWindowRect(hwnd, &mut r) }
-            .ok()
-            .map(|_| ScreenBounds {
-                x: r.left as f64,
-                y: r.top as f64,
-                width: (r.right - r.left).max(0) as f64,
-                height: (r.bottom - r.top).max(0) as f64,
-            });
-        let idx = ctx.out.len();
-        ctx.out.push(AxListItem {
-            idx,
-            role: hwnd_class_name(hwnd).unwrap_or_else(|| "Control".to_owned()),
-            title: if is_pwd {
-                None
-            } else {
-                read_window_title(hwnd)
-            },
-            identifier: None,
-            secure: is_pwd,
-            bounds: bounds.unwrap_or(ScreenBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            }),
-        });
-        BOOL(1)
-    }
-
-    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    let mut ctx = ChildCtx {
-        cap,
-        out: Vec::new(),
-    };
-    if !fg.is_invalid() {
-        let _ = unsafe {
-            EnumChildWindows(
-                Some(fg),
-                Some(enum_child),
-                LPARAM(&mut ctx as *mut ChildCtx as isize),
+    let session = UiaSession::new()?;
+    let hwnd = if app.is_some() || bundle_id.is_some() || pid.is_some() {
+        find_app_window(app.or(bundle_id), pid).ok_or_else(|| {
+            CoreError::not_found(
+                "app_not_found",
+                "Matching Windows application window not found for ax-list",
             )
-        };
-    }
-    Ok(ctx.out)
+        })?
+    } else {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return Ok(Vec::new());
+        }
+        fg
+    };
+
+    let Ok(root) = (unsafe { session.automation.ElementFromHandle(hwnd) }) else {
+        return Ok(Vec::new());
+    };
+    let items = collect_uia_interactive_elements(&session.automation, &root, cap)
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect();
+    Ok(items)
 }
 
 pub fn list_running_apps() -> Result<Vec<(String, Option<String>, u32)>, CoreError> {
@@ -1106,7 +1644,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_native_displays_capture_windows_hooks_and_apps() {
+    fn windows_oem_punctuation_and_vk_resolution_cover_shortcuts() {
+        for (k, expected) in [
+            ("-", VK_OEM_MINUS),
+            ("=", VK_OEM_PLUS),
+            ("[", VK_OEM_4),
+            ("]", VK_OEM_6),
+            (";", VK_OEM_1),
+            ("'", VK_OEM_7),
+            (",", VK_OEM_COMMA),
+            (".", VK_OEM_PERIOD),
+            ("/", VK_OEM_2),
+            ("`", VK_OEM_3),
+            ("\\", VK_OEM_5),
+            ("Enter", VK_RETURN),
+            ("F12", VK_F12),
+        ] {
+            let (vk, _) = resolve_windows_key(k)
+                .unwrap_or_else(|| panic!("expected key '{k}' to resolve to a Windows VK"));
+            assert_eq!(vk, expected, "mismatch for key '{k}'");
+        }
+        assert_eq!(normalize_role_token("AXButton"), "button");
+        assert_eq!(normalize_role_token("AXTextField"), "edit");
+        assert_eq!(normalize_role_token("Button"), "button");
+    }
+
+    #[test]
+    fn windows_native_displays_capture_windows_hooks_uia_and_apps() {
+        assert!(is_screen_supported());
         let perms = check_permissions();
         assert!(perms.screen_recording && perms.accessibility);
 
@@ -1125,6 +1690,11 @@ mod tests {
             primary.scale_factor
         );
         assert!(primary.bounds.width > 0.0 && primary.bounds.height > 0.0);
+        assert!((1.0..=4.0).contains(&primary.scale_factor));
+
+        // Verify COM UI Automation initializes cleanly on Windows (even in Session 0)
+        let _uia = UiaSession::new().expect("COM CUIAutomation must initialize on Windows");
+        eprintln!("[Windows-live] COM IUIAutomation initialized PASS");
 
         if primary.id != "WinDisc" {
             let frame = capture_display_rgba(&primary.id)
@@ -1166,15 +1736,15 @@ mod tests {
         let apps = list_running_apps().expect("list_running_apps should succeed");
         eprintln!("[Windows-live] running apps: {}", apps.len());
 
-        let inspected = inspect_target(Some((100.0, 100.0)), None)
-            .expect("WindowFromPoint inspect_target should succeed");
+        let inspected =
+            inspect_target(Some((100.0, 100.0)), None).expect("UIA inspect_target should succeed");
         eprintln!("[Windows-live] inspect_target(100,100): {inspected:?}");
 
         let (nx, ny) = to_abs_virtual_coords(primary.bounds.x, primary.bounds.y);
         assert!((0..=65535).contains(&nx) && (0..=65535).contains(&ny));
 
         // Verify real low-level hook installation, SendInput injection + BOTSEAT_INJECTION_TAG
-        // filtering, and WDA_EXCLUDEFROMCAPTURE on a real Win32 window in interactive sessions.
+        // filtering, WDA_EXCLUDEFROMCAPTURE, and real UIA controls on a live Win32 window.
         let (tx, mut rx) = mpsc::unbounded_channel();
         let hook_handle =
             install_input_monitor(tx).expect("WH_KEYBOARD_LL + WH_MOUSE_LL hooks should install");
@@ -1227,7 +1797,6 @@ mod tests {
                 false_events, 0,
                 "Low-level hooks must ignore BOTSEAT_INJECTION_TAG injected SendInput events"
             );
-            // Restore cursor position gently
             let _ = drive_move(orig_pt.x as f64, orig_pt.y as f64);
 
             // 2. Verify WDA_EXCLUDEFROMCAPTURE on a real top-level Win32 window
@@ -1267,5 +1836,233 @@ mod tests {
         }
 
         uninstall_input_monitor(hook_handle);
+    }
+
+    #[test]
+    fn windows_uia_live_controls_redaction_press_and_insert() {
+        let running = list_running_apps().unwrap_or_default();
+        if running.is_empty() {
+            eprintln!(
+                "[Windows-live] No interactive desktop apps (Session 0); skipping UIA window test"
+            );
+            return;
+        }
+
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let (uia_tx, uia_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let uia_thread = std::thread::spawn(move || unsafe {
+            let parent = match CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("BotSeatUiaTestHost"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                60,
+                60,
+                360,
+                220,
+                None,
+                None,
+                None,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = uia_tx.send(Err(format!("CreateWindowExW host failed: {e}")));
+                    return;
+                }
+            };
+            let _btn = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("BotSeatUiaSubmit"),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                16,
+                140,
+                32,
+                Some(parent),
+                None,
+                None,
+                None,
+            );
+            // Regression test for P1-1: BS_LEFTTEXT (0x0020) shares the same bit as ES_PASSWORD,
+            // so a non-Edit button with 0x0020 must NOT be falsely redacted as a password field.
+            let _left_text_btn = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("BotSeatLeftTextBtn"),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0020),
+                172,
+                16,
+                150,
+                32,
+                Some(parent),
+                None,
+                None,
+                None,
+            );
+            let edit = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                60,
+                240,
+                28,
+                Some(parent),
+                None,
+                None,
+                None,
+            );
+            let _pwd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!("SuperSecret123"),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_PASSWORD as u32),
+                16,
+                100,
+                240,
+                28,
+                Some(parent),
+                None,
+                None,
+                None,
+            );
+
+            let stop_pump = Arc::new(AtomicBool::new(false));
+            let stop_pump_w = Arc::clone(&stop_pump);
+            let my_pid = std::process::id();
+            let edit_raw = edit.ok().map(|h| h.0 as usize);
+            let tester = std::thread::spawn(move || {
+                let res = (|| -> Result<(), String> {
+                    let items = list_ax_items(Some("BotSeatUiaTestHost"), None, Some(my_pid), 40)
+                        .map_err(|e| format!("list_ax_items failed: {}", e.message()))?;
+                    eprintln!("[Windows-live] UIA list_ax_items count={}", items.len());
+                    if !items.iter().any(|i| {
+                        i.role == "Button" && i.title.as_deref() == Some("BotSeatUiaSubmit")
+                    }) {
+                        return Err(format!(
+                            "UIA did not find BotSeatUiaSubmit button in {items:?}"
+                        ));
+                    }
+                    let left_btn = items
+                        .iter()
+                        .find(|i| {
+                            i.role == "Button" && i.title.as_deref() == Some("BotSeatLeftTextBtn")
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "UIA falsely redacted or missed BS_LEFTTEXT button in {items:?}"
+                            )
+                        })?;
+                    if left_btn.secure {
+                        return Err(format!(
+                            "BS_LEFTTEXT button must not be flagged secure: {left_btn:?}"
+                        ));
+                    }
+                    if !items.iter().any(|i| i.secure && i.title.is_none()) {
+                        return Err(format!(
+                            "UIA did not redact password EDIT field in {items:?}"
+                        ));
+                    }
+
+                    // Verify combined idx + selector lookup honors idx
+                    let combined_target = HostScreenAxTarget {
+                        app: Some("BotSeatUiaTestHost".to_owned()),
+                        pid: Some(my_pid),
+                        role: Some("Button".to_owned()),
+                        title: Some("BotSeatLeftTextBtn".to_owned()),
+                        idx: Some(left_btn.idx),
+                        ..Default::default()
+                    };
+                    let inspected_combined = inspect_target(None, Some(&combined_target))
+                        .map_err(|e| {
+                            format!("combined idx inspect_target failed: {}", e.message())
+                        })?
+                        .ok_or_else(|| "combined idx inspect_target returned None".to_owned())?;
+                    if inspected_combined.title.as_deref() != Some("BotSeatLeftTextBtn") {
+                        return Err(format!(
+                            "Unexpected combined idx inspection: {inspected_combined:?}"
+                        ));
+                    }
+                    eprintln!(
+                        "[Windows-live] BS_LEFTTEXT non-password + combined idx={} inspect PASS",
+                        left_btn.idx
+                    );
+
+                    let btn_target = HostScreenAxTarget {
+                        app: Some("BotSeatUiaTestHost".to_owned()),
+                        pid: Some(my_pid),
+                        role: Some("AXButton".to_owned()),
+                        title: Some("BotSeatUiaSubmit".to_owned()),
+                        ..Default::default()
+                    };
+                    let inspected_btn = inspect_target(None, Some(&btn_target))
+                        .map_err(|e| format!("inspect_target failed: {}", e.message()))?
+                        .ok_or_else(|| "inspect_target returned None".to_owned())?;
+                    if inspected_btn.role.as_deref() != Some("Button") {
+                        return Err(format!("Unexpected inspected role: {inspected_btn:?}"));
+                    }
+                    ax_press(None, Some(&btn_target))
+                        .map_err(|e| format!("ax_press failed: {}", e.message()))?;
+
+                    if let Some(eraw) = edit_raw {
+                        let edit_hwnd = HWND(eraw as *mut _);
+                        let mut er = RECT::default();
+                        let _ = GetWindowRect(edit_hwnd, &mut er);
+                        let cx = (er.left + er.right) as f64 / 2.0;
+                        let cy = (er.top + er.bottom) as f64 / 2.0;
+                        ax_insert_text(Some((cx, cy)), None, "HelloUIA", true)
+                            .map_err(|e| format!("ax_insert_text failed: {}", e.message()))?;
+                        let got = read_window_title(edit_hwnd).unwrap_or_default();
+                        if got != "HelloUIA" {
+                            return Err(format!("Expected EDIT text 'HelloUIA', got '{got}'"));
+                        }
+                    }
+                    Ok(())
+                })();
+                stop_pump_w.store(true, Ordering::SeqCst);
+                res
+            });
+
+            let mut msg = MSG::default();
+            let start = Instant::now();
+            while !stop_pump.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    None,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let test_res = tester
+                .join()
+                .unwrap_or_else(|_| Err("UIA tester thread panicked".to_owned()));
+            let _ = DestroyWindow(parent);
+            let _ = uia_tx.send(test_res);
+        });
+        let uia_res = uia_rx
+            .recv_timeout(Duration::from_secs(25))
+            .expect("UIA live test timed out");
+        let _ = uia_thread.join();
+        uia_res.expect("Real Windows UI Automation live test must pass");
+        eprintln!("[Windows-live] Real UI Automation list/inspect/redact/press/insert PASS");
     }
 }

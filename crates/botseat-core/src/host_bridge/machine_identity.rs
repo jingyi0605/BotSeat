@@ -134,6 +134,11 @@ pub struct HostScreenPermissions {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostScreenCapability {
+    /// Optional platform/session support marker (`None` defaults to `true` for backward
+    /// compatibility; explicit `Some(false)` marks local screen control unavailable, e.g. on
+    /// Linux Wayland or headless sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported: Option<bool>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -147,13 +152,21 @@ pub struct HostScreenCapability {
 }
 
 impl HostScreenCapability {
+    /// Returns `false` only when the host explicitly reports `supported: false`.
+    pub fn is_supported(&self) -> bool {
+        self.supported.unwrap_or(true)
+    }
+
     /// Returns `false` only when the host explicitly reports `routesReady: false`.
     pub fn are_routes_ready(&self) -> bool {
         self.routes_ready.unwrap_or(true)
     }
 
-    /// Compute canonical screen availability state (`ready` | `needs_permission` | `off`).
+    /// Compute canonical screen availability state (`unavailable` | `ready` | `needs_permission` | `off`).
     pub fn effective_status(&self) -> &'static str {
+        if !self.is_supported() {
+            return "unavailable";
+        }
         if !self.enabled {
             return "off";
         }
@@ -343,6 +356,19 @@ mod tests {
         assert!(parsed.extra.contains_key("futurePluginV2"));
         let round = serde_json::to_value(&parsed).unwrap();
         assert_eq!(round, raw);
+
+        // Explicit `supported: false` MUST map to `unavailable` regardless of enabled/permissions.
+        let unsupported = HostScreenCapability {
+            supported: Some(false),
+            enabled: true,
+            permissions: HostScreenPermissions {
+                screen_recording: false,
+                accessibility: false,
+            },
+            routes_ready: Some(false),
+        };
+        assert!(!unsupported.is_supported());
+        assert_eq!(unsupported.effective_status(), "unavailable");
     }
 
     #[test]

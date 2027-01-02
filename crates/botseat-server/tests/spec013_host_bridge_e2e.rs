@@ -882,6 +882,7 @@ async fn fp090_screen_enterprise_403_personal_routing_stream_and_cswsh_pg17() {
     c1.heartbeat(
         "Desktop A",
         Some(&botseat_core::host_bridge::HostScreenCapability {
+            supported: None,
             enabled: true,
             permissions: botseat_core::host_bridge::HostScreenPermissions {
                 screen_recording: true,
@@ -926,6 +927,7 @@ async fn fp090_screen_enterprise_403_personal_routing_stream_and_cswsh_pg17() {
     c2.heartbeat(
         "Desktop B",
         Some(&botseat_core::host_bridge::HostScreenCapability {
+            supported: None,
             enabled: true,
             permissions: botseat_core::host_bridge::HostScreenPermissions {
                 screen_recording: true,

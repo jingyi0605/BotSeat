@@ -33,8 +33,7 @@ use tauri::AppHandle;
 use tokio::sync::mpsc;
 
 use self::confirm::DesktopConfirmResponder;
-use self::overlay::ScreenControlOverlayManager;
-use crate::window::DisplayRect;
+use self::overlay::{OverlayDisplayBounds, ScreenControlOverlayManager};
 
 pub struct DesktopHostScreenPlatform {
     overlay: Arc<ScreenControlOverlayManager>,
@@ -67,6 +66,10 @@ impl DesktopHostScreenPlatform {
         &self.confirm
     }
 
+    pub fn is_screen_supported_sync() -> bool {
+        platform_impl::is_screen_supported()
+    }
+
     pub fn permissions_snapshot_sync() -> ScreenPermissionsSnapshot {
         platform_impl::check_permissions()
     }
@@ -76,17 +79,22 @@ impl DesktopHostScreenPlatform {
         platform_impl::check_permissions()
     }
 
-    fn resolve_display_rect(display_id: Option<&str>) -> Option<DisplayRect> {
+    fn resolve_display_bounds(display_id: Option<&str>) -> Option<OverlayDisplayBounds> {
         let displays = platform_impl::list_displays().ok()?;
         let chosen = display_id
             .and_then(|id| displays.iter().find(|d| d.id == id))
             .or_else(|| displays.iter().find(|d| d.primary))
             .or_else(|| displays.first())?;
-        Some(DisplayRect {
+        // macOS CoreGraphics bounds are logical points; Windows `GetMonitorInfoW` and Linux X11
+        // XRandR report physical virtual-desktop pixels.
+        let physical = !cfg!(target_os = "macos");
+        Some(OverlayDisplayBounds {
             x: chosen.bounds.x.round() as i32,
             y: chosen.bounds.y.round() as i32,
             width: chosen.bounds.width.round() as i32,
             height: chosen.bounds.height.round() as i32,
+            scale_factor: chosen.scale_factor.clamp(1.0, 4.0),
+            physical,
         })
     }
 }
@@ -169,7 +177,7 @@ impl HostScreenPlatform for DesktopHostScreenPlatform {
             self.confirm.cancel_active();
             None
         } else {
-            Self::resolve_display_rect(display_id)
+            Self::resolve_display_bounds(display_id)
         };
         self.overlay.update_state(state, bounds);
     }

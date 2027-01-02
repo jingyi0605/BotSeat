@@ -696,6 +696,7 @@ async fn cross_spec_i2_personal_voice_host_bridge_screen_control_and_enterprise_
         .unwrap();
     let _initial_conn_id = host_client.connect().await.unwrap();
     let screen_cap = HostScreenCapability {
+        supported: None,
         enabled: true,
         permissions: HostScreenPermissions {
             screen_recording: true,
@@ -926,6 +927,7 @@ async fn cross_spec_i2_personal_voice_host_bridge_screen_control_and_enterprise_
         .heartbeat(
             "MacBook Pro I2",
             Some(&HostScreenCapability {
+                supported: None,
                 enabled: true,
                 permissions: HostScreenPermissions {
                     screen_recording: true,
