@@ -1,6 +1,9 @@
 import AVFoundation
 import AuthenticationServices
+import BackgroundTasks
+import EventKit
 import Flutter
+import Security
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
@@ -12,6 +15,7 @@ import WebKit
   private let migrationBridge = LegacyStoreMigrationBridge()
   private let hapticsBridge = HapticsBridge()
   private let composerMediaBridge = ComposerMediaBridge()
+  private let nativeCalendarBridge = NativeCalendarBridge()
   private var apnsDeviceTokenHex: String?
   private var activeAuthSession: ASWebAuthenticationSession?
   private static let appGroupId = "group.dev.botseat.mobile"
@@ -40,6 +44,7 @@ import WebKit
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     apnsDeviceTokenHex = UserDefaults.standard.string(forKey: Self.apnsTokenDefaultsKey)
+    nativeCalendarBridge.registerBackgroundTask()
     if let launchUrl = launchOptions?[.url] as? URL {
       Self.pendingDeepLink = launchUrl.absoluteString
     }
@@ -161,6 +166,18 @@ import WebKit
         return
       }
       self.composerMediaBridge.handle(call, result: result)
+    }
+    let nativeCalendarChannel = FlutterMethodChannel(
+      name: NativeCalendarBridge.channelName,
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    nativeCalendarBridge.attach(channel: nativeCalendarChannel)
+    nativeCalendarChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(FlutterError(code: "disposed", message: "AppDelegate released", details: nil))
+        return
+      }
+      self.nativeCalendarBridge.handle(call, result: result)
     }
     let pushAndShareChannel = FlutterMethodChannel(
       name: "com.botseat.mobile/push_and_share",
@@ -705,5 +722,617 @@ final class ComposerMediaBridge: NSObject, UIDocumentPickerDelegate {
       recordingUrl = nil
     }
     recordStartedAt = nil
+  }
+}
+
+/// Native iOS EventKit bridge powering one-step two-way system calendar sync.
+final class NativeCalendarBridge {
+  static let channelName = "com.botseat.mobile/native_calendar"
+  static let bgTaskId = "dev.botseat.mobile.calendarSync"
+  private static let keychainService = "dev.botseat.mobile.calendar-sync"
+
+  private let store = EKEventStore()
+  private let queue = DispatchQueue(label: "com.botseat.mobile.native_calendar", qos: .userInitiated)
+  private let suppressLock = NSLock()
+  private weak var channel: FlutterMethodChannel?
+  private var observerToken: NSObjectProtocol?
+  private var debounceWorkItem: DispatchWorkItem?
+  private var suppressObserverUntil: Date = .distantPast
+  private var observingEnabled = false
+  private var bgRegistered = false
+
+  func attach(channel: FlutterMethodChannel) {
+    self.channel = channel
+  }
+
+  func registerBackgroundTask() {
+    guard !bgRegistered else { return }
+    bgRegistered = true
+    BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgTaskId, using: nil) { [weak self] task in
+      guard let refreshTask = task as? BGAppRefreshTask else {
+        task.setTaskCompleted(success: false)
+        return
+      }
+      self?.handleBackgroundRefresh(refreshTask)
+    }
+  }
+
+  private func handleBackgroundRefresh(_ task: BGAppRefreshTask) {
+    var completed = false
+    let finish: (Bool) -> Void = { success in
+      DispatchQueue.main.async {
+        guard !completed else { return }
+        completed = true
+        task.setTaskCompleted(success: success)
+      }
+    }
+    task.expirationHandler = {
+      finish(false)
+    }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.observingEnabled, let channel = self.channel else {
+        finish(true)
+        return
+      }
+      self.scheduleBackgroundRefresh()
+      channel.invokeMethod("onBackgroundSync", arguments: nil) { reply in
+        let ok = !(reply is FlutterError) && ((reply as AnyObject?) !== FlutterMethodNotImplemented)
+        finish(ok)
+      }
+    }
+  }
+
+  private func scheduleBackgroundRefresh() {
+    let request = BGAppRefreshTaskRequest(identifier: Self.bgTaskId)
+    request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+    try? BGTaskScheduler.shared.submit(request)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+    switch call.method {
+    case "getPermissionStatus":
+      result(permissionStatusString())
+    case "requestPermission":
+      requestPermission(result: result)
+    case "ensureCalendar":
+      queue.async { [weak self] in
+        self?.ensureCalendar(args: args, result: result)
+      }
+    case "deleteCalendar":
+      queue.async { [weak self] in
+        self?.deleteCalendar(args: args, result: result)
+      }
+    case "listEvents":
+      queue.async { [weak self] in
+        self?.listEvents(args: args, result: result)
+      }
+    case "upsertEvent":
+      queue.async { [weak self] in
+        self?.upsertEvent(args: args, result: result)
+      }
+    case "deleteEvent":
+      queue.async { [weak self] in
+        self?.deleteEvent(args: args, result: result)
+      }
+    case "saveSecret":
+      queue.async { [weak self] in
+        self?.saveSecret(args: args, result: result)
+      }
+    case "readSecret":
+      queue.async { [weak self] in
+        self?.readSecret(args: args, result: result)
+      }
+    case "deleteSecret":
+      queue.async { [weak self] in
+        self?.deleteSecret(args: args, result: result)
+      }
+    case "startObserving":
+      DispatchQueue.main.async { [weak self] in
+        self?.observingEnabled = true
+        self?.startObserving()
+        self?.scheduleBackgroundRefresh()
+        result(true)
+      }
+    case "stopObserving":
+      DispatchQueue.main.async { [weak self] in
+        self?.observingEnabled = false
+        self?.stopObserving()
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.bgTaskId)
+        result(true)
+      }
+    case "openSystemCalendar":
+      DispatchQueue.main.async {
+        guard let url = URL(string: "calshow://") else {
+          result(false)
+          return
+        }
+        UIApplication.shared.open(url, options: [:]) { ok in
+          result(ok)
+        }
+      }
+    case "openAppSettings":
+      DispatchQueue.main.async {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else {
+          result(false)
+          return
+        }
+        UIApplication.shared.open(url, options: [:]) { ok in
+          result(ok)
+        }
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func permissionStatusString() -> String {
+    let status = EKEventStore.authorizationStatus(for: .event)
+    if #available(iOS 17.0, *) {
+      switch status {
+      case .fullAccess:
+        return "granted"
+      case .notDetermined:
+        return "notDetermined"
+      case .restricted:
+        return "restricted"
+      case .denied, .writeOnly:
+        return "denied"
+      @unknown default:
+        return "denied"
+      }
+    } else {
+      switch status {
+      case .authorized:
+        return "granted"
+      case .notDetermined:
+        return "notDetermined"
+      case .restricted:
+        return "restricted"
+      case .denied:
+        return "denied"
+      default:
+        return "denied"
+      }
+    }
+  }
+
+  private func hasFullAccess() -> Bool {
+    permissionStatusString() == "granted"
+  }
+
+  private func requestPermission(result: @escaping FlutterResult) {
+    if hasFullAccess() {
+      queue.async { [weak self] in
+        self?.store.refreshSourcesIfNecessary()
+        self?.respond(result, true)
+      }
+      return
+    }
+    let finish: (Bool) -> Void = { [weak self] granted in
+      guard let self else {
+        DispatchQueue.main.async { result(granted) }
+        return
+      }
+      if granted {
+        // Refresh EKEventStore after first-time authorization so `sources` and
+        // `defaultCalendarForNewEvents` are immediately populated.
+        self.queue.async {
+          self.store.reset()
+          self.store.refreshSourcesIfNecessary()
+          self.respond(result, true)
+        }
+      } else {
+        self.respond(result, false)
+      }
+    }
+    if #available(iOS 17.0, *) {
+      store.requestFullAccessToEvents { granted, _ in
+        finish(granted)
+      }
+    } else {
+      store.requestAccess(to: .event) { granted, _ in
+        finish(granted)
+      }
+    }
+  }
+
+  private func candidateWritableSources() -> [EKSource] {
+    let isWritable: (EKSource) -> Bool = { source in
+      switch source.sourceType {
+      case .subscribed, .birthdays:
+        return false
+      default:
+        return true
+      }
+    }
+    var ordered: [EKSource] = []
+    var seen = Set<String>()
+    func appendUnique(_ src: EKSource) {
+      guard isWritable(src), seen.insert(src.sourceIdentifier).inserted else { return }
+      ordered.append(src)
+    }
+
+    if let defaultSource = store.defaultCalendarForNewEvents?.source {
+      appendUnique(defaultSource)
+    }
+    let writable = store.sources.filter(isWritable)
+    // Prefer iCloud CalDAV, then other CalDAV, then Local, then remaining writable sources.
+    for s in writable where s.sourceType == .calDAV && s.title.localizedCaseInsensitiveContains("icloud") {
+      appendUnique(s)
+    }
+    for s in writable where s.sourceType == .calDAV {
+      appendUnique(s)
+    }
+    for s in writable where s.sourceType == .local {
+      appendUnique(s)
+    }
+    for s in writable {
+      appendUnique(s)
+    }
+    return ordered
+  }
+
+  private func ensureCalendar(args: [String: Any], result: @escaping FlutterResult) {
+    guard hasFullAccess() else {
+      respond(result, FlutterError(code: "permission_denied", message: "Calendar access not granted", details: nil))
+      return
+    }
+    store.refreshSourcesIfNecessary()
+    let existingId = (args["calendarId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let title = ((args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "BotSeat"
+    let colorArgb = (args["colorArgb"] as? NSNumber)?.uint32Value ?? 0xFF0A84FF
+
+    if !existingId.isEmpty, let existing = store.calendar(withIdentifier: existingId), existing.allowsContentModifications {
+      if existing.title != title {
+        suppressObserverBriefly()
+        existing.title = title
+        try? store.saveCalendar(existing, commit: true)
+      }
+      respond(result, [
+        "calendarId": existing.calendarIdentifier,
+        "title": existing.title,
+        "sourceTitle": existing.source?.title ?? "",
+      ])
+      return
+    }
+
+    let candidates = candidateWritableSources()
+    guard !candidates.isEmpty else {
+      respond(result, FlutterError(code: "no_calendar_source", message: "No writable calendar account found on device", details: nil))
+      return
+    }
+
+    var lastError: Error?
+    for source in candidates {
+      let cal = EKCalendar(for: .event, eventStore: store)
+      cal.title = title
+      cal.source = source
+      cal.cgColor = cgColor(fromArgb: colorArgb)
+
+      suppressObserverBriefly()
+      do {
+        try store.saveCalendar(cal, commit: true)
+        respond(result, [
+          "calendarId": cal.calendarIdentifier,
+          "title": cal.title,
+          "sourceTitle": cal.source?.title ?? "",
+        ])
+        return
+      } catch {
+        lastError = error
+      }
+    }
+    respond(result, FlutterError(
+      code: "create_calendar_failed",
+      message: lastError?.localizedDescription ?? "Failed to create calendar on any writable source",
+      details: nil
+    ))
+  }
+
+  private func deleteCalendar(args: [String: Any], result: @escaping FlutterResult) {
+    guard hasFullAccess() else {
+      respond(result, false)
+      return
+    }
+    let calId = (args["calendarId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !calId.isEmpty, let cal = store.calendar(withIdentifier: calId) else {
+      respond(result, true)
+      return
+    }
+    suppressObserverBriefly()
+    do {
+      try store.removeCalendar(cal, commit: true)
+      respond(result, true)
+    } catch {
+      respond(result, FlutterError(code: "delete_calendar_failed", message: error.localizedDescription, details: nil))
+    }
+  }
+
+  private func listEvents(args: [String: Any], result: @escaping FlutterResult) {
+    guard hasFullAccess() else {
+      respond(result, FlutterError(code: "permission_denied", message: "Calendar access not granted", details: nil))
+      return
+    }
+    let calId = (args["calendarId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !calId.isEmpty, let cal = store.calendar(withIdentifier: calId) else {
+      respond(result, FlutterError(code: "calendar_not_found", message: "Calendar not found", details: nil))
+      return
+    }
+    let fromMs = (args["fromMs"] as? NSNumber)?.doubleValue ?? (Date().addingTimeInterval(-35 * 86400).timeIntervalSince1970 * 1000)
+    let toMs = (args["toMs"] as? NSNumber)?.doubleValue ?? (Date().addingTimeInterval(185 * 86400).timeIntervalSince1970 * 1000)
+    let fromDate = Date(timeIntervalSince1970: fromMs / 1000.0)
+    let toDate = Date(timeIntervalSince1970: toMs / 1000.0)
+
+    store.refreshSourcesIfNecessary()
+    let predicate = store.predicateForEvents(withStart: fromDate, end: toDate, calendars: [cal])
+    let events = store.events(matching: predicate)
+    let tzCal = Calendar.current
+
+    var seen = Set<String>()
+    var out: [[String: Any]] = []
+    for ev in events {
+      guard let nativeId = ev.eventIdentifier, !nativeId.isEmpty else { continue }
+      if !seen.insert(nativeId).inserted { continue }
+
+      var row: [String: Any] = [
+        "nativeId": nativeId,
+        "title": ev.title ?? "",
+        "startMs": Int64((ev.startDate.timeIntervalSince1970 * 1000.0).rounded()),
+        "endMs": Int64((ev.endDate.timeIntervalSince1970 * 1000.0).rounded()),
+        "allDay": ev.isAllDay,
+        "dirty": false,
+      ]
+      if let notes = ev.notes {
+        row["notes"] = notes
+      }
+      if let location = ev.location {
+        row["location"] = location
+      }
+      if let url = ev.url?.absoluteString {
+        row["url"] = url
+      }
+      if let mod = ev.lastModifiedDate {
+        row["lastModifiedMs"] = Int64((mod.timeIntervalSince1970 * 1000.0).rounded())
+      }
+      if ev.isAllDay {
+        let startDay = tzCal.startOfDay(for: ev.startDate)
+        let endDay = tzCal.startOfDay(for: max(ev.startDate, ev.endDate))
+        let exclusiveEnd = tzCal.date(byAdding: .day, value: 1, to: endDay) ?? startDay.addingTimeInterval(86400)
+        row["allDayStartDate"] = formatLocalYmd(startDay, calendar: tzCal)
+        row["allDayEndDateExclusive"] = formatLocalYmd(exclusiveEnd, calendar: tzCal)
+      }
+      out.append(row)
+    }
+    respond(result, out)
+  }
+
+  private func upsertEvent(args: [String: Any], result: @escaping FlutterResult) {
+    guard hasFullAccess() else {
+      respond(result, FlutterError(code: "permission_denied", message: "Calendar access not granted", details: nil))
+      return
+    }
+    let calId = (args["calendarId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !calId.isEmpty, let cal = store.calendar(withIdentifier: calId) else {
+      respond(result, FlutterError(code: "calendar_not_found", message: "Calendar not found", details: nil))
+      return
+    }
+    let nativeId = (args["nativeId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let event: EKEvent
+    if !nativeId.isEmpty, let existing = store.event(withIdentifier: nativeId), existing.calendar.calendarIdentifier == calId {
+      event = existing
+    } else {
+      event = EKEvent(eventStore: store)
+      event.calendar = cal
+    }
+
+    let title = (args["title"] as? String) ?? ""
+    let notes = args["notes"] as? String
+    let location = args["location"] as? String
+    let urlRaw = (args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let allDay = (args["allDay"] as? Bool) ?? false
+
+    event.title = title
+    event.notes = (notes?.isEmpty == false) ? notes : nil
+    event.location = (location?.isEmpty == false) ? location : nil
+    event.url = urlRaw.isEmpty ? nil : URL(string: urlRaw)
+    event.isAllDay = allDay
+
+    if allDay,
+       let startYmd = args["allDayStartDate"] as? String,
+       let startDate = parseLocalYmd(startYmd, calendar: Calendar.current) {
+      let tzCal = Calendar.current
+      let exclusiveEnd = (args["allDayEndDateExclusive"] as? String).flatMap { parseLocalYmd($0, calendar: tzCal) }
+      let inclusiveEnd: Date
+      if let exclusiveEnd, let prev = tzCal.date(byAdding: .day, value: -1, to: exclusiveEnd), prev >= startDate {
+        inclusiveEnd = prev
+      } else {
+        inclusiveEnd = startDate
+      }
+      event.startDate = startDate
+      event.endDate = inclusiveEnd
+    } else {
+      let startMs = (args["startMs"] as? NSNumber)?.doubleValue ?? (Date().timeIntervalSince1970 * 1000)
+      let endMs = (args["endMs"] as? NSNumber)?.doubleValue ?? (startMs + 30 * 60 * 1000)
+      let startDate = Date(timeIntervalSince1970: startMs / 1000.0)
+      let endDate = Date(timeIntervalSince1970: max(endMs, startMs + 60 * 1000) / 1000.0)
+      event.startDate = startDate
+      event.endDate = endDate
+    }
+
+    suppressObserverBriefly()
+    do {
+      try store.save(event, span: .thisEvent, commit: true)
+      var resp: [String: Any] = [
+        "nativeId": event.eventIdentifier ?? "",
+      ]
+      if let mod = event.lastModifiedDate {
+        resp["lastModifiedMs"] = Int64((mod.timeIntervalSince1970 * 1000.0).rounded())
+      }
+      respond(result, resp)
+    } catch {
+      respond(result, FlutterError(code: "save_event_failed", message: error.localizedDescription, details: nil))
+    }
+  }
+
+  private func deleteEvent(args: [String: Any], result: @escaping FlutterResult) {
+    guard hasFullAccess() else {
+      respond(result, false)
+      return
+    }
+    let nativeId = (args["nativeId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !nativeId.isEmpty, let event = store.event(withIdentifier: nativeId) else {
+      respond(result, true)
+      return
+    }
+    suppressObserverBriefly()
+    do {
+      try store.remove(event, span: .thisEvent, commit: true)
+      respond(result, true)
+    } catch {
+      respond(result, FlutterError(code: "delete_event_failed", message: error.localizedDescription, details: nil))
+    }
+  }
+
+  private func saveSecret(args: [String: Any], result: @escaping FlutterResult) {
+    let key = (args["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let value = (args["value"] as? String) ?? ""
+    guard !key.isEmpty, let data = value.data(using: .utf8) else {
+      respond(result, false)
+      return
+    }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.keychainService,
+      kSecAttrAccount as String: key,
+    ]
+    let attrs: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    ]
+    let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+    if status == errSecItemNotFound {
+      let addQuery = query.merging(attrs) { _, new in new }
+      let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+      respond(result, addStatus == errSecSuccess)
+    } else {
+      respond(result, status == errSecSuccess)
+    }
+  }
+
+  private func readSecret(args: [String: Any], result: @escaping FlutterResult) {
+    let key = (args["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !key.isEmpty else {
+      respond(result, nil)
+      return
+    }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.keychainService,
+      kSecAttrAccount as String: key,
+      kSecReturnData as String: true,
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    if status == errSecSuccess, let data = item as? Data, let text = String(data: data, encoding: .utf8) {
+      respond(result, text)
+    } else {
+      respond(result, nil)
+    }
+  }
+
+  private func deleteSecret(args: [String: Any], result: @escaping FlutterResult) {
+    let key = (args["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !key.isEmpty else {
+      respond(result, true)
+      return
+    }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.keychainService,
+      kSecAttrAccount as String: key,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    respond(result, status == errSecSuccess || status == errSecItemNotFound)
+  }
+
+  private func startObserving() {
+    guard observerToken == nil else { return }
+    // Deliver on `.main` so `observerToken` and `debounceWorkItem` are strictly main-thread confined.
+    observerToken = NotificationCenter.default.addObserver(
+      forName: .EKEventStoreChanged,
+      object: store,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self, self.observingEnabled else { return }
+      if self.isObserverSuppressed() {
+        return
+      }
+      self.debounceWorkItem?.cancel()
+      let item = DispatchWorkItem { [weak self] in
+        guard let self, self.observingEnabled, !self.isObserverSuppressed() else { return }
+        self.channel?.invokeMethod("onCalendarChanged", arguments: nil)
+      }
+      self.debounceWorkItem = item
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
+    }
+  }
+
+  private func stopObserving() {
+    debounceWorkItem?.cancel()
+    debounceWorkItem = nil
+    if let token = observerToken {
+      NotificationCenter.default.removeObserver(token)
+      observerToken = nil
+    }
+  }
+
+  private func suppressObserverBriefly() {
+    suppressLock.lock()
+    suppressObserverUntil = Date().addingTimeInterval(2.0)
+    suppressLock.unlock()
+  }
+
+  private func isObserverSuppressed() -> Bool {
+    suppressLock.lock()
+    let suppressed = Date() < suppressObserverUntil
+    suppressLock.unlock()
+    return suppressed
+  }
+
+  private func respond(_ result: @escaping FlutterResult, _ value: Any?) {
+    DispatchQueue.main.async {
+      result(value)
+    }
+  }
+
+  private func cgColor(fromArgb argb: UInt32) -> CGColor {
+    let a = CGFloat((argb >> 24) & 0xFF) / 255.0
+    let r = CGFloat((argb >> 16) & 0xFF) / 255.0
+    let g = CGFloat((argb >> 8) & 0xFF) / 255.0
+    let b = CGFloat(argb & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: a).cgColor
+  }
+
+  private func formatLocalYmd(_ date: Date, calendar: Calendar) -> String {
+    let comps = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+  }
+
+  private func parseLocalYmd(_ ymd: String, calendar: Calendar) -> Date? {
+    let parts = ymd.split(separator: "-")
+    guard parts.count == 3,
+          let y = Int(parts[0]),
+          let m = Int(parts[1]),
+          let d = Int(parts[2])
+    else { return nil }
+    var comps = DateComponents()
+    comps.year = y
+    comps.month = m
+    comps.day = d
+    comps.hour = 0
+    comps.minute = 0
+    comps.second = 0
+    return calendar.date(from: comps)
   }
 }
