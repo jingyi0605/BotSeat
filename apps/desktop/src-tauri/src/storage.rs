@@ -232,8 +232,13 @@ fn execute_cleanup(
 
     match scope {
         "attachment_cache" => {
+            let cutoff = retain_days.map(|d| {
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(u64::from(d).saturating_mul(86_400)))
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            });
             let open_asset_dir = roots.app_cache_dir.join("open-asset");
-            let (d, b) = purge_dir_contents(&open_asset_dir, &[], None);
+            let (d, b) = purge_dir_contents(&open_asset_dir, &[], cutoff);
             deleted_files = deleted_files.saturating_add(d);
             freed_bytes = freed_bytes.saturating_add(b);
         }
@@ -247,8 +252,10 @@ fn execute_cleanup(
             freed_bytes = freed_bytes.saturating_add(b1).saturating_add(b2);
         }
         "logs" => {
-            let cutoff = retain_days.and_then(|d| {
-                SystemTime::now().checked_sub(Duration::from_secs(u64::from(d) * 86_400))
+            let cutoff = retain_days.map(|d| {
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(u64::from(d).saturating_mul(86_400)))
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
             });
 
             if let Some(log_dir) = roots.app_log_dir.as_deref() {
@@ -353,11 +360,12 @@ fn truncate_if_eligible(path: &Path, cutoff: Option<SystemTime>) -> Option<u64> 
     if len == 0 {
         return None;
     }
-    if let Some(limit) = cutoff
-        && let Ok(modified) = meta.modified()
-        && modified >= limit
-    {
-        return None;
+    if let Some(limit) = cutoff {
+        match meta.modified() {
+            Ok(modified) if modified >= limit => return None,
+            Err(_) => return None,
+            _ => {}
+        }
     }
     let file = OpenOptions::new().write(true).open(path).ok()?;
     file.set_len(0).ok()?;
@@ -400,11 +408,12 @@ fn purge_dir_contents(root: &Path, exclude: &[PathBuf], cutoff: Option<SystemTim
             if !m.is_file() {
                 continue;
             }
-            if let Some(limit) = cutoff
-                && let Ok(modified) = m.modified()
-                && modified >= limit
-            {
-                continue;
+            if let Some(limit) = cutoff {
+                match m.modified() {
+                    Ok(modified) if modified >= limit => continue,
+                    Err(_) => continue,
+                    _ => {}
+                }
             }
             let len = m.len();
             if fs::remove_file(&path).is_ok() {
@@ -494,7 +503,13 @@ mod tests {
             1000 + 400 + 600 + 300 + 200 + 1200 + 500
         );
 
-        // Clean attachment preview cache.
+        // Clean attachment preview cache with retention filter keeps fresh files.
+        let r1_keep = execute_cleanup(&roots, "attachment_cache", Some(7)).unwrap();
+        assert_eq!(r1_keep.deleted_files, 0);
+        assert_eq!(r1_keep.freed_bytes, 0);
+        assert_eq!(compute_summary(&roots).attachment_preview_cache.bytes, 1000);
+
+        // Clean attachment preview cache completely.
         let r1 = execute_cleanup(&roots, "attachment_cache", None).unwrap();
         assert_eq!(r1.deleted_files, 1);
         assert_eq!(r1.freed_bytes, 1000);

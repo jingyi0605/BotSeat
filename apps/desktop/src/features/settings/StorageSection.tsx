@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Database,
@@ -8,16 +8,23 @@ import {
   RefreshCw,
   ScrollText,
   Server,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { Badge, Banner, Button, Modal, Select, Spinner, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import {
+  readDesktopStorageAutoCleanSettings,
+  writeDesktopStorageAutoCleanSettings,
+  type DesktopStorageAutoCleanSettings,
+} from "../../lib/desktop-storage-auto-clean";
 import type { HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   BotStorageItem,
   DesktopStorageSummaryView,
+  StoragePolicySettings,
   StorageSummaryView,
 } from "../../lib/types";
 import { describeHostError, isLoopbackHost } from "./localServiceState";
@@ -42,6 +49,43 @@ type ActiveModal =
   | { kind: "client-cache" }
   | { kind: "local-attachment-cache" }
   | { kind: "local-logs" };
+
+const DEFAULT_STORAGE_POLICY: StoragePolicySettings = {
+  trashRetentionDays: 30,
+  archivedBotFilesRetentionDays: 7,
+  logRetentionDays: 30,
+  autoCleanOrphanAssets: true,
+  chatAttachmentRetentionDays: null,
+  sandboxArtifactRetentionDays: null,
+};
+
+function encodeOptionalDays(days: number | null, offToken: "never" | "off"): string {
+  return days === null || days <= 0 ? offToken : String(days);
+}
+
+function decodeOptionalDays(raw: string): number | null {
+  if (raw === "never" || raw === "off") return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+}
+
+function buildRetentionOptions(
+  presets: readonly number[],
+  currentDays: number | null,
+  offToken: "never" | "off",
+  offLabel: string,
+  formatDays: (days: number) => string,
+  offFirst = false,
+): Array<{ value: string; label: string }> {
+  const days = [...presets];
+  if (currentDays !== null && currentDays > 0 && !days.includes(currentDays)) {
+    days.push(currentDays);
+    days.sort((a, b) => a - b);
+  }
+  const dayOptions = days.map((d) => ({ value: String(d), label: formatDays(d) }));
+  const offOption = { value: offToken, label: offLabel };
+  return offFirst ? [offOption, ...dayOptions] : [...dayOptions, offOption];
+}
 
 function isEnterpriseLocalModal(kind: ActiveModal["kind"]): boolean {
   return (
@@ -123,6 +167,34 @@ export function StorageSection({
   const [sandboxRangeDays, setSandboxRangeDays] = useState<string>("all");
   const [showAllBots, setShowAllBots] = useState(false);
 
+  // Space-saving auto-cleanup policy states
+  const [policySettings, setPolicySettings] = useState<StoragePolicySettings>(DEFAULT_STORAGE_POLICY);
+  const [policyEditable, setPolicyEditable] = useState<boolean>(!isEnterprise);
+  const [policySaving, setPolicySaving] = useState(false);
+  const [policySavedTick, setPolicySavedTick] = useState(0);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [desktopAutoClean, setDesktopAutoClean] = useState<DesktopStorageAutoCleanSettings>(() =>
+    readDesktopStorageAutoCleanSettings(),
+  );
+  const savedNoticeTimer = useRef<number | null>(null);
+  const [showPolicySaved, setShowPolicySaved] = useState(false);
+
+  useEffect(() => {
+    if (policySavedTick === 0) return;
+    setShowPolicySaved(true);
+    if (savedNoticeTimer.current !== null) {
+      window.clearTimeout(savedNoticeTimer.current);
+    }
+    savedNoticeTimer.current = window.setTimeout(() => {
+      setShowPolicySaved(false);
+    }, 2400);
+    return () => {
+      if (savedNoticeTimer.current !== null) {
+        window.clearTimeout(savedNoticeTimer.current);
+      }
+    };
+  }, [policySavedTick]);
+
   const loadAll = useCallback(
     async (isInitial = false) => {
       if (isInitial) setLoading(true);
@@ -130,7 +202,8 @@ export function StorageSection({
       setLoadError(null);
 
       const errors: string[] = [];
-      const [srv, desk] = await Promise.all([
+      let policyLoadError: string | null = null;
+      const [srv, desk, policyRes] = await Promise.all([
         api?.getStorageSummary
           ? api.getStorageSummary().catch((err: unknown) => {
               errors.push(errorMessage(err));
@@ -143,10 +216,26 @@ export function StorageSection({
               return null;
             })
           : Promise.resolve(null),
+        api?.getStorageSettings
+          ? api.getStorageSettings().catch((err: unknown) => {
+              policyLoadError = errorMessage(err);
+              return null;
+            })
+          : Promise.resolve(null),
       ]);
 
       if (srv) setServerSummary(srv);
       if (desk) setDesktopSummary(desk);
+      if (policyRes) {
+        setPolicySettings(policyRes.settings);
+        setPolicyEditable(!isEnterprise && policyRes.editable);
+        setPolicyError(null);
+      } else {
+        setPolicyEditable(false);
+        if (policyLoadError) {
+          setPolicyError(policyLoadError);
+        }
+      }
       if (errors.length > 0) {
         setLoadError(tv("storageLoadPartialError", { error: errors.join("; ") }));
       }
@@ -154,7 +243,7 @@ export function StorageSection({
       setRefreshing(false);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [api, bridge, isDesktop, includeLocalStack, locale],
+    [api, bridge, isDesktop, includeLocalStack, isEnterprise, locale],
   );
 
   useEffect(() => {
@@ -291,6 +380,32 @@ export function StorageSection({
     setLogRetainDays("7");
     setSandboxRangeDays("all");
     setModal(next);
+  };
+
+  const handleUpdateServerPolicy = async (patch: Partial<StoragePolicySettings>) => {
+    if (!policyEditable || !api?.updateStorageSettings || policySaving) return;
+    const prev = policySettings;
+    const next: StoragePolicySettings = { ...prev, ...patch };
+    setPolicySettings(next);
+    setPolicyError(null);
+    setPolicySaving(true);
+    try {
+      const saved = await api.updateStorageSettings(next);
+      setPolicySettings(saved.settings);
+      setPolicyEditable(!isEnterprise && saved.editable);
+      setPolicySavedTick((n) => n + 1);
+    } catch (err) {
+      setPolicySettings(prev);
+      setPolicyError(errorMessage(err));
+    } finally {
+      setPolicySaving(false);
+    }
+  };
+
+  const handleUpdateDesktopAutoClean = (patch: Partial<DesktopStorageAutoCleanSettings>) => {
+    const saved = writeDesktopStorageAutoCleanSettings({ ...desktopAutoClean, ...patch });
+    setDesktopAutoClean(saved);
+    setPolicySavedTick((n) => n + 1);
   };
 
   const handleConfirm = async () => {
@@ -1338,6 +1453,222 @@ export function StorageSection({
           </div>
         </>
       )}
+
+      {/* Bottom Section: Space-Saving & Auto-Cleanup Settings */}
+      <div data-testid="storage-space-saving-section">
+        <SectionLabel
+          action={
+            <span className="inline-flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+              {policySaving ? (
+                <span>{t("storageSpaceSavingSaving")}</span>
+              ) : showPolicySaved ? (
+                <Badge tone="success" size="sm" data-testid="storage-policy-saved-badge">
+                  {t("storageSpaceSavingSaved")}
+                </Badge>
+              ) : isEnterprise ? (
+                <Badge tone="neutral" size="sm">
+                  {t("storageEnterpriseReadOnlyBadge")}
+                </Badge>
+              ) : null}
+            </span>
+          }
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <SlidersHorizontal
+              className="size-3.5 text-[var(--text-secondary)]"
+              strokeWidth={1.75}
+            />
+            <span>{t("storageSectionSpaceSaving")}</span>
+          </span>
+        </SectionLabel>
+        {policyError ? (
+          <div className="mb-3">
+            <Banner tone="danger" data-testid="storage-policy-error-banner">
+              {policyError}
+            </Banner>
+          </div>
+        ) : null}
+        <SettingsGroup testId="storage-space-saving-group">
+          {isEnterprise ? (
+            <div className="px-4 py-2.5 text-[12px] leading-[17px] text-[var(--text-secondary)]">
+              {t("storageSpaceSavingEnterpriseNote")}
+            </div>
+          ) : null}
+          <SettingsRow
+            title={t("storagePolicyTrashTitle")}
+            description={t("storagePolicyTrashDesc")}
+            control={
+              <Select
+                value={encodeOptionalDays(policySettings.trashRetentionDays, "never")}
+                onValueChange={(val) =>
+                  void handleUpdateServerPolicy({ trashRetentionDays: decodeOptionalDays(val) })
+                }
+                disabled={!policyEditable || policySaving || !api?.updateStorageSettings}
+                data-testid="storage-policy-trash-select"
+                options={buildRetentionOptions(
+                  [7, 14, 30, 90],
+                  policySettings.trashRetentionDays,
+                  "never",
+                  t("storagePolicyOptionNever"),
+                  (days) => tv("storagePolicyOptionDays", { days }),
+                )}
+              />
+            }
+          />
+          <SettingsRow
+            title={t("storagePolicyArchivedBotsTitle")}
+            description={t("storagePolicyArchivedBotsDesc")}
+            control={
+              <Select
+                value={encodeOptionalDays(policySettings.archivedBotFilesRetentionDays, "never")}
+                onValueChange={(val) =>
+                  void handleUpdateServerPolicy({
+                    archivedBotFilesRetentionDays: decodeOptionalDays(val),
+                  })
+                }
+                disabled={!policyEditable || policySaving || !api?.updateStorageSettings}
+                data-testid="storage-policy-archived-bots-select"
+                options={buildRetentionOptions(
+                  [7, 14, 30, 90],
+                  policySettings.archivedBotFilesRetentionDays,
+                  "never",
+                  t("storagePolicyOptionNever"),
+                  (days) => tv("storagePolicyOptionDays", { days }),
+                )}
+              />
+            }
+          />
+          <SettingsRow
+            title={t("storagePolicyLogsTitle")}
+            description={t("storagePolicyLogsDesc")}
+            control={
+              <Select
+                value={encodeOptionalDays(policySettings.logRetentionDays, "never")}
+                onValueChange={(val) =>
+                  void handleUpdateServerPolicy({ logRetentionDays: decodeOptionalDays(val) })
+                }
+                disabled={!policyEditable || policySaving || !api?.updateStorageSettings}
+                data-testid="storage-policy-logs-select"
+                options={buildRetentionOptions(
+                  [7, 14, 30, 90],
+                  policySettings.logRetentionDays,
+                  "never",
+                  t("storagePolicyOptionNever"),
+                  (days) => tv("storagePolicyOptionDays", { days }),
+                )}
+              />
+            }
+          />
+          <SettingsRow
+            title={t("storagePolicyOrphansTitle")}
+            description={t("storagePolicyOrphansDesc")}
+            control={
+              <Switch
+                checked={policySettings.autoCleanOrphanAssets}
+                onCheckedChange={(checked) =>
+                  void handleUpdateServerPolicy({ autoCleanOrphanAssets: checked })
+                }
+                disabled={!policyEditable || policySaving || !api?.updateStorageSettings}
+                ariaLabel={t("storagePolicyOrphansTitle")}
+              />
+            }
+          />
+          <SettingsRow
+            title={t("storagePolicySandboxTitle")}
+            description={t("storagePolicySandboxDesc")}
+            control={
+              <Select
+                value={encodeOptionalDays(policySettings.sandboxArtifactRetentionDays, "off")}
+                onValueChange={(val) =>
+                  void handleUpdateServerPolicy({
+                    sandboxArtifactRetentionDays: decodeOptionalDays(val),
+                  })
+                }
+                disabled={!policyEditable || policySaving || !api?.updateStorageSettings}
+                data-testid="storage-policy-sandbox-select"
+                options={buildRetentionOptions(
+                  [7, 14, 30, 90],
+                  policySettings.sandboxArtifactRetentionDays,
+                  "off",
+                  t("storagePolicyOptionOff"),
+                  (days) => tv("storagePolicyOptionDays", { days }),
+                  true,
+                )}
+              />
+            }
+          />
+          <SettingsRow
+            title={t("storagePolicyChatAttTitle")}
+            description={t("storagePolicyChatAttDesc")}
+            control={
+              <Select
+                value={encodeOptionalDays(policySettings.chatAttachmentRetentionDays, "off")}
+                onValueChange={(val) =>
+                  void handleUpdateServerPolicy({
+                    chatAttachmentRetentionDays: decodeOptionalDays(val),
+                  })
+                }
+                disabled={!policyEditable || policySaving || !api?.updateStorageSettings}
+                data-testid="storage-policy-chat-att-select"
+                options={buildRetentionOptions(
+                  [30, 90, 180],
+                  policySettings.chatAttachmentRetentionDays,
+                  "off",
+                  t("storagePolicyOptionOff"),
+                  (days) => tv("storagePolicyOptionDays", { days }),
+                  true,
+                )}
+              />
+            }
+          />
+          {isDesktop ? (
+            <>
+              <SettingsRow
+                title={t("storagePolicyLocalPreviewTitle")}
+                description={t("storagePolicyLocalPreviewDesc")}
+                control={
+                  <Select
+                    value={encodeOptionalDays(desktopAutoClean.previewCacheRetentionDays, "off")}
+                    onValueChange={(val) =>
+                      handleUpdateDesktopAutoClean({
+                        previewCacheRetentionDays: decodeOptionalDays(val),
+                      })
+                    }
+                    data-testid="storage-policy-local-preview-select"
+                    options={[
+                      { value: "off", label: t("storagePolicyOptionOff") },
+                      { value: "7", label: tv("storagePolicyOptionDays", { days: 7 }) },
+                      { value: "14", label: tv("storagePolicyOptionDays", { days: 14 }) },
+                      { value: "30", label: tv("storagePolicyOptionDays", { days: 30 }) },
+                    ]}
+                  />
+                }
+              />
+              <SettingsRow
+                title={t("storagePolicyLocalLogsTitle")}
+                description={t("storagePolicyLocalLogsDesc")}
+                control={
+                  <Select
+                    value={encodeOptionalDays(desktopAutoClean.localLogsRetentionDays, "off")}
+                    onValueChange={(val) =>
+                      handleUpdateDesktopAutoClean({
+                        localLogsRetentionDays: decodeOptionalDays(val),
+                      })
+                    }
+                    data-testid="storage-policy-local-logs-select"
+                    options={[
+                      { value: "off", label: t("storagePolicyOptionOff") },
+                      { value: "7", label: tv("storagePolicyOptionDays", { days: 7 }) },
+                      { value: "14", label: tv("storagePolicyOptionDays", { days: 14 }) },
+                      { value: "30", label: tv("storagePolicyOptionDays", { days: 30 }) },
+                    ]}
+                  />
+                }
+              />
+            </>
+          ) : null}
+        </SettingsGroup>
+      </div>
 
       {/* Confirmation Modal */}
       <Modal

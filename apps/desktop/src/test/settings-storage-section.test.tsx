@@ -5,7 +5,11 @@ import { SettingsView, getVisibleSettingsTabs } from "../features/settings/Setti
 import { StorageSection } from "../features/settings/StorageSection";
 import type { WorkspaceApi } from "../lib/api-client";
 import type { HostBridge } from "../lib/host-bridge";
-import type { DesktopStorageSummaryView, StorageSummaryView } from "../lib/types";
+import type {
+  DesktopStorageSummaryView,
+  StoragePolicySettings,
+  StorageSummaryView,
+} from "../lib/types";
 
 const MOCK_SERVER_SUMMARY: StorageSummaryView = {
   generatedAt: "2026-12-29T07:00:00Z",
@@ -128,8 +132,26 @@ const MOCK_DESKTOP_SUMMARY: DesktopStorageSummaryView = {
   totalBytes: 7_600_000,
 };
 
-function makeMockApi() {
+function makeMockApi(options?: { policyEditable?: boolean }) {
   const getStorageSummary = vi.fn(async () => MOCK_SERVER_SUMMARY);
+  const defaultPolicy: StoragePolicySettings = {
+    trashRetentionDays: 30,
+    archivedBotFilesRetentionDays: 7,
+    logRetentionDays: 30,
+    autoCleanOrphanAssets: true,
+    chatAttachmentRetentionDays: null,
+    sandboxArtifactRetentionDays: null,
+  };
+  const getStorageSettings = vi.fn(async () => ({
+    settings: { ...defaultPolicy },
+    editable: options?.policyEditable ?? true,
+    updatedAt: "2027-01-02T04:00:00Z",
+  }));
+  const updateStorageSettings = vi.fn(async (input: StoragePolicySettings) => ({
+    settings: { ...input },
+    editable: options?.policyEditable ?? true,
+    updatedAt: "2027-01-02T04:05:00Z",
+  }));
   const cleanupStorageBots = vi.fn(async () => ({
     ok: true,
     cleanedBotCount: 1,
@@ -172,6 +194,8 @@ function makeMockApi() {
     getSettingsWorkspace: vi.fn(async () => null),
     getPluginCenter: vi.fn(async () => null),
     getStorageSummary,
+    getStorageSettings,
+    updateStorageSettings,
     cleanupStorageBots,
     cleanupStorageAttachments,
     cleanupStorageLogs,
@@ -181,6 +205,8 @@ function makeMockApi() {
   return {
     api,
     getStorageSummary,
+    getStorageSettings,
+    updateStorageSettings,
     cleanupStorageBots,
     cleanupStorageAttachments,
     cleanupStorageLogs,
@@ -461,6 +487,9 @@ describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
     expect(screen.queryByTestId("storage-clean-sandbox-artifacts-btn")).not.toBeInTheDocument();
     expect(screen.getByTestId("storage-sandbox-runtime-size")).toBeInTheDocument();
     expect(screen.getByTestId("storage-sandbox-artifacts-size")).toBeInTheDocument();
+    expect(screen.getByTestId("storage-space-saving-section")).toBeInTheDocument();
+    expect(screen.getByTestId("storage-policy-trash-select")).toBeDisabled();
+    expect(screen.getByTestId("storage-policy-local-preview-select")).not.toBeDisabled();
   });
 
   it("splits OS sandbox into non-cleanable runtime and cleanable artifacts and cleans artifacts", async () => {
@@ -497,5 +526,78 @@ describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
       expect(getStorageSummary).toHaveBeenCalledTimes(2);
       expect(screen.getByTestId("storage-feedback-banner")).toBeInTheDocument();
     });
+  });
+
+  it("saves space-saving auto-cleanup policy settings at the bottom of StorageSection", async () => {
+    const { api, updateStorageSettings } = makeMockApi();
+    const { bridge } = makeMockBridge(true);
+
+    render(
+      <TooltipProvider>
+        <StorageSection
+          api={api}
+          bridge={bridge}
+          locale="zh-CN"
+          isEnterprise={false}
+          isHostedWeb={false}
+          serverUrl="http://127.0.0.1:8787"
+        />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("storage-space-saving-section")).toBeInTheDocument();
+      expect(screen.getByTestId("storage-policy-trash-select")).toHaveTextContent("30 天");
+    });
+
+    fireEvent.click(screen.getByTestId("storage-policy-trash-select"));
+    fireEvent.click(screen.getByRole("option", { name: "14 天" }));
+    await waitFor(() => {
+      expect(updateStorageSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ trashRetentionDays: 14, logRetentionDays: 30 }),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("storage-policy-logs-select"));
+    fireEvent.click(screen.getByRole("option", { name: "7 天" }));
+    await waitFor(() => {
+      expect(updateStorageSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ trashRetentionDays: 14, logRetentionDays: 7 }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole("switch", { name: "自动清理孤立附件与临时上传文件" }));
+    await waitFor(() => {
+      expect(updateStorageSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ autoCleanOrphanAssets: false }),
+      );
+    });
+  });
+
+  it("disables server policy writes and displays error when GET /api/storage/settings fails", async () => {
+    const { api, getStorageSettings, updateStorageSettings } = makeMockApi();
+    getStorageSettings.mockRejectedValueOnce(new Error("settings endpoint failed"));
+    const { bridge } = makeMockBridge(true);
+
+    render(
+      <TooltipProvider>
+        <StorageSection
+          api={api}
+          bridge={bridge}
+          locale="zh-CN"
+          isEnterprise={false}
+          isHostedWeb={false}
+          serverUrl="http://127.0.0.1:8787"
+        />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("storage-policy-error-banner")).toHaveTextContent(
+        /settings endpoint failed/,
+      );
+    });
+    expect(screen.getByTestId("storage-policy-trash-select")).toBeDisabled();
+    expect(updateStorageSettings).not.toHaveBeenCalled();
   });
 });

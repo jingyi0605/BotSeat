@@ -3535,6 +3535,21 @@ export interface StorageSummaryView {
   sandboxSummary?: SandboxStorageSummary;
 }
 
+export interface StoragePolicySettings {
+  trashRetentionDays: number | null;
+  archivedBotFilesRetentionDays: number | null;
+  logRetentionDays: number | null;
+  autoCleanOrphanAssets: boolean;
+  chatAttachmentRetentionDays: number | null;
+  sandboxArtifactRetentionDays: number | null;
+}
+
+export interface StoragePolicyResponse {
+  settings: StoragePolicySettings;
+  editable: boolean;
+  updatedAt?: string | null;
+}
+
 export interface CleanupStorageSandboxRequest {
   olderThanDays?: number | null;
 }
