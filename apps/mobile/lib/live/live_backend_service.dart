@@ -5219,6 +5219,59 @@ class LiveBackendService extends ChangeNotifier {
     return fetchPluginToolCatalog();
   }
 
+  Future<Map<String, dynamic>?> updatePluginToolPoliciesBatch({
+    required List<String> toolIds,
+    String? approval,
+    String? catalogMode,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final unique = toolIds.map((id) => id.trim()).where((id) => id.isNotEmpty).toSet().toList(growable: false);
+    if (unique.isEmpty) return fetchPluginToolCatalog();
+    if (catalogMode != null) {
+      try {
+        await ffi.apiRequest(
+          method: 'PUT',
+          apiPath: '/api/v0/plugins/tool-catalog/pins',
+          bodyJson: jsonEncode(<String, Object?>{'toolIds': unique, 'mode': catalogMode}),
+        );
+      } catch (err) {
+        if (_shouldFallbackToFeatureSettings(err)) {
+          for (final toolId in unique) {
+            await ffi.apiRequest(
+              method: 'PUT',
+              apiPath: '/api/v0/plugins/tool-catalog/pin',
+              bodyJson: jsonEncode(<String, Object?>{'toolId': toolId, 'mode': catalogMode}),
+            );
+          }
+        } else {
+          rethrow;
+        }
+      }
+    }
+    if (approval != null) {
+      try {
+        await ffi.apiRequest(
+          method: 'PUT',
+          apiPath: '/api/v0/plugins/tool-catalog/permissions',
+          bodyJson: jsonEncode(<String, Object?>{'toolIds': unique, 'mode': approval}),
+        );
+      } catch (err) {
+        if (_shouldFallbackToFeatureSettings(err)) {
+          for (final toolId in unique) {
+            await ffi.apiRequest(
+              method: 'PUT',
+              apiPath: '/api/v0/plugins/tool-catalog/permission',
+              bodyJson: jsonEncode(<String, Object?>{'toolId': toolId, 'mode': approval}),
+            );
+          }
+        } else {
+          rethrow;
+        }
+      }
+    }
+    return fetchPluginToolCatalog();
+  }
+
   Future<Map<String, dynamic>?> resetPluginToolPolicies() async {
     if (!controller.isLive || controller.isEnterprise) return null;
     await ffi.apiRequest(method: 'POST', apiPath: '/api/v0/plugins/tool-catalog/reset');

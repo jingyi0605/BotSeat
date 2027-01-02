@@ -127,6 +127,7 @@ class _FakeToolManagementGateway implements ToolManagementGateway {
   final List<Map<String, Object?>> webCheckCalls = <Map<String, Object?>>[];
   final List<Map<String, Object?>> taskPatchCalls = <Map<String, Object?>>[];
   final List<Map<String, Object?>> pluginPolicyCalls = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> pluginBatchPolicyCalls = <Map<String, Object?>>[];
   int resetCalls = 0;
 
   @override
@@ -200,6 +201,35 @@ class _FakeToolManagementGateway implements ToolManagementGateway {
         if (catalogMode != null) {
           t['catalogMode'] = catalogMode;
           t['catalogModeCustomized'] = true;
+        }
+      }
+    }
+    pluginCatalog['tools'] = tools;
+    return Map<String, dynamic>.from(pluginCatalog);
+  }
+
+  @override
+  Future<Map<String, dynamic>?> updatePluginToolPoliciesBatch({
+    required List<String> toolIds,
+    String? approval,
+    String? catalogMode,
+  }) async {
+    pluginBatchPolicyCalls.add(<String, Object?>{
+      'toolIds': List<String>.from(toolIds),
+      if (approval != null) 'approval': approval,
+      if (catalogMode != null) 'catalogMode': catalogMode,
+    });
+    final wanted = toolIds.toSet();
+    final tools = (pluginCatalog['tools'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    for (final t in tools) {
+      if (wanted.contains(t['name'])) {
+        if (approval != null) {
+          t['approval'] = approval;
+          t['approvalCustomized'] = true;
+        }
+        if (catalogMode != null) {
+          t['catalogMode'] = catalogMode;
+          t['catalogModeCustomized'] = catalogMode != 'auto';
         }
       }
     }
@@ -567,7 +597,131 @@ void main() {
       await pumpScreen(tester, controller, ToolManagementScreen(gateway: gw));
       expect(byKey('tools-subtab-seg'), findsNothing);
       expect(byKey('tools-graphical-toggle'), findsOneWidget);
+      expect(byKey('tools-batch-plugin'), findsNothing);
       expect(find.text('只读'), findsWidgets);
+
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('batch-edits matched plugin and built-in permissions from search results', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      final gw = makeGateway();
+      gw.pluginCatalog['tools'] = <Map<String, dynamic>>[
+        ...(gw.pluginCatalog['tools'] as List).cast<Map<String, dynamic>>(),
+        <String, dynamic>{
+          'name': 'notion:search',
+          'source': 'MCP',
+          'access': 'read',
+          'catalogMode': 'auto',
+          'approval': 'allow',
+          'pluginKey': 'notion',
+          'toolName': 'search',
+          'pluginName': <String, dynamic>{'en': 'Notion', 'zhCn': 'Notion 知识库'},
+          'title': <String, dynamic>{'en': 'Notion search', 'zhCn': 'Notion 搜索'},
+          'summary': <String, dynamic>{'en': 'Search Notion.', 'zhCn': '搜索 Notion。'},
+          'risk': 'read',
+          'approvalCustomized': false,
+          'catalogModeCustomized': false,
+        },
+        <String, dynamic>{
+          'name': 'notion:create_page',
+          'source': 'MCP',
+          'access': 'write',
+          'catalogMode': 'auto',
+          'approval': 'ask',
+          'pluginKey': 'notion',
+          'toolName': 'create_page',
+          'pluginName': <String, dynamic>{'en': 'Notion', 'zhCn': 'Notion 知识库'},
+          'title': <String, dynamic>{'en': 'Notion create page', 'zhCn': 'Notion 创建页面'},
+          'summary': <String, dynamic>{'en': 'Create page.', 'zhCn': '创建页面。'},
+          'risk': 'write',
+          'approvalCustomized': false,
+          'catalogModeCustomized': false,
+        },
+      ];
+
+      await pumpScreen(
+        tester,
+        controller,
+        ToolManagementScreen(initialSubTab: ToolManagementSubTab.permissions, gateway: gw),
+      );
+      await tapAndPump(tester, find.text('自定义'), frames: 8);
+
+      // Search "notion" and batch allow all matching plugin tools
+      await tester.enterText(
+        find.descendant(of: byKey('tools-perm-search'), matching: find.byType(EditableText)),
+        'notion',
+      );
+      await pumpFrames(tester, frames: 6);
+      expect(byKey('tools-batch-bar'), findsOneWidget);
+      expect(byKey('tools-batch-plugin-allow'), findsOneWidget);
+      await tapAndPump(tester, byKey('tools-batch-plugin-allow'), frames: 8);
+      expect(gw.pluginBatchPolicyCalls, hasLength(1));
+      expect(gw.pluginBatchPolicyCalls.first, <String, Object?>{
+        'toolIds': <String>['notion:search', 'notion:create_page'],
+        'approval': 'allow',
+      });
+
+      // Turn on "Show loading mode" and batch-set loading mode for matched plugin tools
+      await tester.ensureVisible(byKey('tools-show-loading-toggle'));
+      await tapAndPump(tester, byKey('tools-show-loading-toggle'), frames: 6);
+      await tester.ensureVisible(byKey('tools-batch-plugin-mode-lazy'));
+      await tapAndPump(tester, byKey('tools-batch-plugin-mode-lazy'), frames: 8);
+      expect(gw.pluginBatchPolicyCalls, hasLength(2));
+      expect(gw.pluginBatchPolicyCalls.last, <String, Object?>{
+        'toolIds': <String>['notion:search', 'notion:create_page'],
+        'catalogMode': 'lazy',
+      });
+
+      // Search built-in tool "Shell" and batch disable matched built-in tools
+      await tester.ensureVisible(byKey('tools-perm-search'));
+      await tester.enterText(
+        find.descendant(of: byKey('tools-perm-search'), matching: find.byType(EditableText)),
+        'Shell',
+      );
+      await pumpFrames(tester, frames: 6);
+      await tapAndPump(tester, byKey('tools-batch-builtin-block'), frames: 8);
+      expect(gw.taskPatchCalls, hasLength(1));
+      expect(gw.taskPatchCalls.first['disabledToolIdentifiers'], <String>['SHELL']);
+
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('collapsed external plugin cards match built-in group card height and support quick batch sheet', (
+      tester,
+    ) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      final gw = makeGateway();
+
+      await pumpScreen(
+        tester,
+        controller,
+        ToolManagementScreen(initialSubTab: ToolManagementSubTab.permissions, gateway: gw),
+      );
+      await tapAndPump(tester, find.text('自定义'), frames: 8);
+
+      // Collapsed external plugin group should NOT render inline expanded batch rows
+      expect(byKey('plugin-group-batch-github'), findsNothing);
+
+      // Verify collapsed card dimensions match built-in tool group card
+      final builtinSize = tester.getSize(byKey('builtin-group-files'));
+      await tester.ensureVisible(byKey('plugin-group-github'));
+      await pumpFrames(tester, frames: 4);
+      final pluginSize = tester.getSize(byKey('plugin-group-github'));
+      expect(pluginSize.width, closeTo(builtinSize.width, 0.5));
+      expect(pluginSize.height, closeTo(builtinSize.height, 0.5));
+
+      // Tapping the collapsed trailing policy pill opens quick batch sheet without expanding
+      await tapAndPump(tester, byKey('plugin-group-policy-pill-github'), frames: 8);
+      expect(byKey('plugin-group-sheet-approval-github'), findsOneWidget);
+      await tapAndPump(tester, byKey('plugin-group-sheet-github-allow'), frames: 8);
+      expect(gw.pluginBatchPolicyCalls, hasLength(1));
+      expect(gw.pluginBatchPolicyCalls.first, <String, Object?>{
+        'toolIds': <String>['github:create_issue'],
+        'approval': 'allow',
+      });
 
       await disposeApp(tester, controller);
     });
