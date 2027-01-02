@@ -35,6 +35,12 @@ abstract class ToolManagementGateway {
 
   Future<Map<String, dynamic>?> updatePluginToolPolicy({required String toolId, String? approval, String? catalogMode});
 
+  Future<Map<String, dynamic>?> updatePluginToolPoliciesBatch({
+    required List<String> toolIds,
+    String? approval,
+    String? catalogMode,
+  });
+
   Future<Map<String, dynamic>?> resetPluginToolPolicies();
 }
 
@@ -77,6 +83,14 @@ class _LiveToolManagementGateway implements ToolManagementGateway {
     String? catalogMode,
   }) =>
       _live.updatePluginToolPolicy(toolId: toolId, approval: approval, catalogMode: catalogMode);
+
+  @override
+  Future<Map<String, dynamic>?> updatePluginToolPoliciesBatch({
+    required List<String> toolIds,
+    String? approval,
+    String? catalogMode,
+  }) =>
+      _live.updatePluginToolPoliciesBatch(toolIds: toolIds, approval: approval, catalogMode: catalogMode);
 
   @override
   Future<Map<String, dynamic>?> resetPluginToolPolicies() => _live.resetPluginToolPolicies();
@@ -123,7 +137,7 @@ const List<_WebProviderMeta> _kDefaultFetchProviders = <_WebProviderMeta>[
 ];
 
 final RegExp _kToolIdRegex = RegExp(r'^[A-Z][A-Z0-9_]{0,63}$');
-const int _kMaxDisabledTools = 100;
+const int _kMaxDisabledTools = 500;
 
 /// Tool management screen (`/settings/tools`), mirroring desktop `ToolManagementSection`:
 /// - Personal space: "Tool providers" (Web search & Web fetch) + "Tools & permissions"
@@ -708,6 +722,171 @@ class _ToolManagementScreenState extends State<ToolManagementScreen> {
     }
   }
 
+  Future<void> _updatePluginToolsBatch(
+    List<PluginToolPolicyEntry> tools, {
+    String? approval,
+    String? catalogMode,
+  }) async {
+    final controller = AppScope.read(context);
+    if (controller.isEnterprise || tools.isEmpty) return;
+    final names = tools.map((t) => t.name).toSet().toList(growable: false);
+    if (names.any(_pendingPluginTools.contains)) return;
+    final gw = _resolveGateway(controller);
+
+    if (gw == null) {
+      final wanted = names.toSet();
+      setState(() {
+        _pluginTools = _pluginTools
+            .map(
+              (t) => !wanted.contains(t.name)
+                  ? t
+                  : PluginToolPolicyEntry(
+                      name: t.name,
+                      source: t.source,
+                      access: t.access,
+                      catalogMode: catalogMode ?? t.catalogMode,
+                      approval: approval ?? t.approval,
+                      pluginKey: t.pluginKey,
+                      toolName: t.toolName,
+                      pluginNameZh: t.pluginNameZh,
+                      pluginNameEn: t.pluginNameEn,
+                      titleZh: t.titleZh,
+                      titleEn: t.titleEn,
+                      summaryZh: t.summaryZh,
+                      summaryEn: t.summaryEn,
+                      description: t.description,
+                      risk: t.risk,
+                      approvalCustomized: approval != null ? true : t.approvalCustomized,
+                      catalogModeCustomized: catalogMode != null ? catalogMode != 'auto' : t.catalogModeCustomized,
+                    ),
+            )
+            .toList(growable: false);
+      });
+      return;
+    }
+
+    setState(() {
+      _pluginError = null;
+      _pendingPluginTools.addAll(names);
+    });
+    try {
+      final updated = await gw.updatePluginToolPoliciesBatch(
+        toolIds: names,
+        approval: approval,
+        catalogMode: catalogMode,
+      );
+      if (!mounted) return;
+      setState(() {
+        if (updated != null) _applyPluginCatalog(updated);
+      });
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _pluginError = FfiSignInDelegate.formatMobileError(err));
+    } finally {
+      if (mounted) {
+        setState(() => _pendingPluginTools.removeAll(names));
+      }
+    }
+  }
+
+  Future<void> _openPluginGroupBatchSheet({
+    required String groupKey,
+    required String groupName,
+    required List<PluginToolPolicyEntry> tools,
+    required String? currentApproval,
+    required String? currentMode,
+  }) async {
+    if (tools.isEmpty) return;
+    final s = S.of(context);
+    await showLiquidGlassSheet<void>(
+      context: context,
+      detents: <double>[_showLoadingMode ? 0.44 : 0.34],
+      builder: (sheetContext) {
+        final theme = BotSeatTheme.of(sheetContext);
+        final p = theme.palette;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                groupName,
+                style: theme.typography.pageTitle.copyWith(fontSize: 17),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                s.tr('批量修改 ${tools.length} 个工具的权限', 'Batch update ${tools.length} tools'),
+                style: theme.typography.caption,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              Text(s.tr('审批方式', 'Approval'), style: theme.typography.caption.copyWith(color: p.text2)),
+              const SizedBox(height: 6),
+              GlassSegmentedControl<String>(
+                key: ValueKey<String>('plugin-group-sheet-approval-$groupKey'),
+                selected: currentApproval,
+                segments: <GlassSegment<String>>[
+                  GlassSegment<String>(
+                    key: ValueKey<String>('plugin-group-sheet-$groupKey-allow'),
+                    value: 'allow',
+                    label: s.tr('允许', 'Allow'),
+                  ),
+                  GlassSegment<String>(
+                    key: ValueKey<String>('plugin-group-sheet-$groupKey-ask'),
+                    value: 'ask',
+                    label: s.tr('询问', 'Ask'),
+                  ),
+                  GlassSegment<String>(
+                    key: ValueKey<String>('plugin-group-sheet-$groupKey-block'),
+                    value: 'block',
+                    label: s.tr('禁止', 'Block'),
+                  ),
+                ],
+                onChanged: (v) {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_updatePluginToolsBatch(tools, approval: v));
+                },
+              ),
+              if (_showLoadingMode) ...<Widget>[
+                const SizedBox(height: 12),
+                Text(s.tr('加载方式', 'Loading mode'), style: theme.typography.caption.copyWith(color: p.text2)),
+                const SizedBox(height: 6),
+                GlassSegmentedControl<String>(
+                  key: ValueKey<String>('plugin-group-sheet-mode-$groupKey'),
+                  selected: currentMode,
+                  segments: <GlassSegment<String>>[
+                    GlassSegment<String>(
+                      key: ValueKey<String>('plugin-group-sheet-$groupKey-mode-auto'),
+                      value: 'auto',
+                      label: s.tr('自动', 'Auto'),
+                    ),
+                    GlassSegment<String>(
+                      key: ValueKey<String>('plugin-group-sheet-$groupKey-mode-pin'),
+                      value: 'pin',
+                      label: s.tr('常驻', 'Pin'),
+                    ),
+                    GlassSegment<String>(
+                      key: ValueKey<String>('plugin-group-sheet-$groupKey-mode-lazy'),
+                      value: 'lazy',
+                      label: s.tr('按需', 'Lazy'),
+                    ),
+                  ],
+                  onChanged: (v) {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_updatePluginToolsBatch(tools, catalogMode: v));
+                  },
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> _choosePermissionMode(_PermissionViewMode next) async {
     final isEnterprise = AppScope.read(context).isEnterprise;
     if (next == _PermissionViewMode.smart && _hasCustomFor(isEnterprise)) {
@@ -1227,6 +1406,86 @@ class _ToolManagementScreenState extends State<ToolManagementScreen> {
     }
 
     // ---- Custom view ----
+    final matchedBuiltinGroups = <({BuiltinToolGroup group, List<BuiltinToolEntry> shown})>[];
+    for (final g in groups) {
+      final shown = g.tools
+          .where((t) => matchesQuery(<String?>[
+                t.displayTitle(),
+                t.name,
+                t.identifier,
+                t.description,
+                g.name(isZh: true),
+                g.name(isZh: false),
+              ]))
+          .toList(growable: false);
+      if (q.isNotEmpty && shown.isEmpty) continue;
+      matchedBuiltinGroups.add((group: g, shown: shown));
+    }
+    final matchedBuiltinTools = <BuiltinToolEntry>[
+      for (final entry in matchedBuiltinGroups) ...entry.shown,
+    ];
+    final matchedBuiltinAllowed = matchedBuiltinTools
+        .where((t) => !isBuiltinToolBlocked(t.name, _disabledToolIds, serverIdentifier: t.identifier))
+        .length;
+
+    final pluginGroupsMap = <String, ({String name, List<PluginToolPolicyEntry> tools})>{};
+    for (final tool in _pluginTools) {
+      final k = tool.effectivePluginKey;
+      final existing = pluginGroupsMap[k];
+      if (existing != null) {
+        existing.tools.add(tool);
+      } else {
+        pluginGroupsMap[k] = (name: tool.displayPluginName(isZh: isZh), tools: <PluginToolPolicyEntry>[tool]);
+      }
+    }
+    final pluginGroups = pluginGroupsMap.entries.toList()..sort((a, b) => a.value.name.compareTo(b.value.name));
+    final matchedPluginGroups =
+        <({String key, String name, List<PluginToolPolicyEntry> all, List<PluginToolPolicyEntry> shown})>[];
+    for (final entry in pluginGroups) {
+      final filteredTools = entry.value.tools.where((tool) {
+        final title = tool.displayTitle(isZh: isZh);
+        final summary = tool.displaySummary(isZh: isZh);
+        return matchesQuery(<String?>[
+          title,
+          tool.titleZh,
+          tool.titleEn,
+          tool.name,
+          tool.toolName,
+          summary,
+          tool.summaryZh,
+          tool.summaryEn,
+          tool.description,
+          entry.value.name,
+          tool.pluginNameZh,
+          tool.pluginNameEn,
+          tool.effectivePluginKey,
+        ]);
+      }).toList(growable: false);
+      if (q.isNotEmpty && filteredTools.isEmpty) continue;
+      matchedPluginGroups.add((
+        key: entry.key,
+        name: entry.value.name,
+        all: entry.value.tools,
+        shown: filteredTools,
+      ));
+    }
+    final matchedPluginTools = <PluginToolPolicyEntry>[
+      for (final entry in matchedPluginGroups) ...entry.shown,
+    ];
+    final matchedPluginBusy = matchedPluginTools.any((t) => _pendingPluginTools.contains(t.name));
+
+    String? commonApproval(List<PluginToolPolicyEntry> items) {
+      if (items.isEmpty) return null;
+      final first = items.first.approval;
+      return items.every((t) => t.approval == first) ? first : null;
+    }
+
+    String? commonCatalogMode(List<PluginToolPolicyEntry> items) {
+      if (items.isEmpty) return null;
+      final first = items.first.catalogMode;
+      return items.every((t) => t.catalogMode == first) ? first : null;
+    }
+
     widgets.add(
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset, vertical: 6),
@@ -1238,6 +1497,163 @@ class _ToolManagementScreenState extends State<ToolManagementScreen> {
         ),
       ),
     );
+
+    final showBuiltinBatch = matchedBuiltinTools.isNotEmpty;
+    final showPluginBatch = !isEnterprise && matchedPluginTools.isNotEmpty;
+    if (showBuiltinBatch || showPluginBatch) {
+      final commonBatchApproval = commonApproval(matchedPluginTools);
+      final commonBatchMode = commonCatalogMode(matchedPluginTools);
+      widgets.add(
+        ShellCard(
+          key: const ValueKey<String>('tools-batch-bar'),
+          margin: const EdgeInsets.fromLTRB(BotSeatMetrics.cardInset, 4, BotSeatMetrics.cardInset, 4),
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                q.isNotEmpty
+                    ? s.tr('批量修改搜索结果', 'Batch edit search results')
+                    : s.tr('批量修改权限', 'Batch edit permissions'),
+                style: theme.typography.caption.copyWith(fontWeight: FontWeight.w600),
+              ),
+              if (showBuiltinBatch) ...<Widget>[
+                const SizedBox(height: 8),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        s.tr(
+                          '内置能力（$matchedBuiltinAllowed/${matchedBuiltinTools.length}）',
+                          'Built-in ($matchedBuiltinAllowed/${matchedBuiltinTools.length})',
+                        ),
+                        style: theme.typography.rowTitle.copyWith(fontSize: 13.5),
+                      ),
+                    ),
+                    InlineCapsuleButton(
+                      key: const ValueKey<String>('tools-batch-builtin-allow'),
+                      label: s.tr('全部允许', 'Allow all'),
+                      outlined: true,
+                      onPressed: (!_tasksLoaded || matchedBuiltinAllowed == matchedBuiltinTools.length)
+                          ? null
+                          : () {
+                              var next = List<String>.from(_disabledToolIds);
+                              for (final t in matchedBuiltinTools) {
+                                next = setBuiltinToolBlocked(t.name, false, next, serverIdentifier: t.identifier);
+                              }
+                              unawaited(
+                                _applyTaskToolFields(
+                                  graphicalAvailable: _graphicalAvailable,
+                                  disabledToolIdentifiers: next,
+                                ),
+                              );
+                            },
+                    ),
+                    const SizedBox(width: 6),
+                    InlineCapsuleButton(
+                      key: const ValueKey<String>('tools-batch-builtin-block'),
+                      label: s.tr('全部禁止', 'Disable all'),
+                      outlined: true,
+                      onPressed: (!_tasksLoaded || matchedBuiltinAllowed == 0)
+                          ? null
+                          : () {
+                              var next = List<String>.from(_disabledToolIds);
+                              for (final t in matchedBuiltinTools) {
+                                next = setBuiltinToolBlocked(t.name, true, next, serverIdentifier: t.identifier);
+                              }
+                              unawaited(
+                                _applyTaskToolFields(
+                                  graphicalAvailable: _graphicalAvailable,
+                                  disabledToolIdentifiers: next,
+                                ),
+                              );
+                            },
+                    ),
+                  ],
+                ),
+              ],
+              if (showPluginBatch) ...<Widget>[
+                if (showBuiltinBatch)
+                  Container(
+                    margin: const EdgeInsets.only(top: 10),
+                    padding: const EdgeInsets.only(top: 10),
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: p.settingsBorder, width: 0.5)),
+                    ),
+                    child: Text(
+                      s.tr(
+                        '插件工具（${matchedPluginTools.length} 个）',
+                        'Plugin tools (${matchedPluginTools.length})',
+                      ),
+                      style: theme.typography.rowTitle.copyWith(fontSize: 13.5),
+                    ),
+                  )
+                else ...<Widget>[
+                  const SizedBox(height: 8),
+                  Text(
+                    s.tr(
+                      '插件工具（${matchedPluginTools.length} 个）',
+                      'Plugin tools (${matchedPluginTools.length})',
+                    ),
+                    style: theme.typography.rowTitle.copyWith(fontSize: 13.5),
+                  ),
+                ],
+                const SizedBox(height: 4),
+                GlassSegmentedControl<String>(
+                  key: const ValueKey<String>('tools-batch-plugin'),
+                  selected: commonBatchApproval,
+                  enabled: !matchedPluginBusy,
+                  segments: <GlassSegment<String>>[
+                    GlassSegment<String>(
+                      key: const ValueKey<String>('tools-batch-plugin-allow'),
+                      value: 'allow',
+                      label: s.tr('全部允许', 'Allow all'),
+                    ),
+                    GlassSegment<String>(
+                      key: const ValueKey<String>('tools-batch-plugin-ask'),
+                      value: 'ask',
+                      label: s.tr('全部询问', 'Ask all'),
+                    ),
+                    GlassSegment<String>(
+                      key: const ValueKey<String>('tools-batch-plugin-block'),
+                      value: 'block',
+                      label: s.tr('全部禁止', 'Block all'),
+                    ),
+                  ],
+                  onChanged: (v) => unawaited(_updatePluginToolsBatch(matchedPluginTools, approval: v)),
+                ),
+                if (_showLoadingMode) ...<Widget>[
+                  const SizedBox(height: 4),
+                  GlassSegmentedControl<String>(
+                    key: const ValueKey<String>('tools-batch-plugin-mode'),
+                    selected: commonBatchMode,
+                    enabled: !matchedPluginBusy,
+                    segments: <GlassSegment<String>>[
+                      GlassSegment<String>(
+                        key: const ValueKey<String>('tools-batch-plugin-mode-auto'),
+                        value: 'auto',
+                        label: s.tr('自动', 'Auto'),
+                      ),
+                      GlassSegment<String>(
+                        key: const ValueKey<String>('tools-batch-plugin-mode-pin'),
+                        value: 'pin',
+                        label: s.tr('常驻', 'Pin'),
+                      ),
+                      GlassSegment<String>(
+                        key: const ValueKey<String>('tools-batch-plugin-mode-lazy'),
+                        value: 'lazy',
+                        label: s.tr('按需', 'Lazy'),
+                      ),
+                    ],
+                    onChanged: (v) => unawaited(_updatePluginToolsBatch(matchedPluginTools, catalogMode: v)),
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ),
+      );
+    }
 
     // 1. Built-in abilities section
     widgets.add(
@@ -1262,65 +1678,79 @@ class _ToolManagementScreenState extends State<ToolManagementScreen> {
         ],
       ),
     );
+    widgets.add(const SizedBox(height: 8));
+
+    const groupCardMargin = EdgeInsets.fromLTRB(BotSeatMetrics.cardInset, 0, BotSeatMetrics.cardInset, 8);
+    const groupCardPadding = EdgeInsets.fromLTRB(14, 10, 12, 10);
 
     final builtinGroupWidgets = <Widget>[];
-    for (final g in groups) {
-      final shown = g.tools
-          .where((t) => matchesQuery(<String?>[t.displayTitle(), t.name, t.description]))
-          .toList(growable: false);
-      if (q.isNotEmpty && shown.isEmpty) continue;
-      final allowed =
-          g.tools.where((t) => !isBuiltinToolBlocked(t.name, _disabledToolIds, serverIdentifier: t.identifier)).length;
+    for (final entry in matchedBuiltinGroups) {
+      final g = entry.group;
+      final shown = entry.shown;
+      final scopeTools = q.isNotEmpty ? shown : g.tools;
+      final allowed = scopeTools
+          .where((t) => !isBuiltinToolBlocked(t.name, _disabledToolIds, serverIdentifier: t.identifier))
+          .length;
       final open = q.isNotEmpty || _openGroups.contains(g.id);
       builtinGroupWidgets.add(
         ShellCard(
           key: ValueKey<String>('builtin-group-${g.id}'),
-          padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+          margin: groupCardMargin,
+          padding: groupCardPadding,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: GestureDetector(
-                      key: ValueKey<String>('builtin-group-expand-${g.id}'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => setState(() {
-                        if (!_openGroups.add(g.id)) _openGroups.remove(g.id);
-                      }),
-                      child: Row(
-                        children: <Widget>[
-                          Icon(open ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight, size: 16, color: p.muted),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(g.name(isZh: isZh), style: theme.typography.rowTitle),
-                          ),
-                          const SizedBox(width: 8),
-                          Text('$allowed/${g.tools.length}', style: theme.typography.caption),
-                        ],
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: BotSeatMetrics.minTouchTarget),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: GestureDetector(
+                        key: ValueKey<String>('builtin-group-expand-${g.id}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => setState(() {
+                          if (!_openGroups.add(g.id)) _openGroups.remove(g.id);
+                        }),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(open ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight, size: 16, color: p.muted),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                g.name(isZh: isZh),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.typography.rowTitle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text('$allowed/${scopeTools.length}', style: theme.typography.caption),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  CapsuleToggle(
-                    key: ValueKey<String>('builtin-group-toggle-${g.id}'),
-                    value: allowed == g.tools.length,
-                    semanticLabel: g.name(isZh: isZh),
-                    onChanged: !_tasksLoaded
-                        ? null
-                        : (checked) {
-                            var next = List<String>.from(_disabledToolIds);
-                            for (final t in g.tools) {
-                              next = setBuiltinToolBlocked(t.name, !checked, next, serverIdentifier: t.identifier);
-                            }
-                            unawaited(
-                              _applyTaskToolFields(
-                                graphicalAvailable: _graphicalAvailable,
-                                disabledToolIdentifiers: next,
-                              ),
-                            );
-                          },
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    CapsuleToggle(
+                      key: ValueKey<String>('builtin-group-toggle-${g.id}'),
+                      value: allowed == scopeTools.length,
+                      semanticLabel: g.name(isZh: isZh),
+                      onChanged: !_tasksLoaded
+                          ? null
+                          : (checked) {
+                              var next = List<String>.from(_disabledToolIds);
+                              for (final t in scopeTools) {
+                                next = setBuiltinToolBlocked(t.name, !checked, next, serverIdentifier: t.identifier);
+                              }
+                              unawaited(
+                                _applyTaskToolFields(
+                                  graphicalAvailable: _graphicalAvailable,
+                                  disabledToolIdentifiers: next,
+                                ),
+                              );
+                            },
+                    ),
+                  ],
+                ),
               ),
               if (open)
                 for (final tool in shown) ...<Widget>[
@@ -1389,18 +1819,6 @@ class _ToolManagementScreenState extends State<ToolManagementScreen> {
     if (saveFeedback != null) widgets.add(saveFeedback);
 
     // 2. Plugin tools section
-    final pluginGroupsMap = <String, ({String name, List<PluginToolPolicyEntry> tools})>{};
-    for (final tool in _pluginTools) {
-      final k = tool.effectivePluginKey;
-      final existing = pluginGroupsMap[k];
-      if (existing != null) {
-        existing.tools.add(tool);
-      } else {
-        pluginGroupsMap[k] = (name: tool.displayPluginName(isZh: isZh), tools: <PluginToolPolicyEntry>[tool]);
-      }
-    }
-    final pluginGroups = pluginGroupsMap.entries.toList()..sort((a, b) => a.value.name.compareTo(b.value.name));
-
     widgets.add(
       GroupedSection(
         key: const ValueKey<String>('tools-plugin-header-section'),
@@ -1447,40 +1865,200 @@ class _ToolManagementScreenState extends State<ToolManagementScreen> {
       );
     }
 
-    for (final entry in pluginGroups) {
-      final filteredTools = entry.value.tools.where((tool) {
-        final title = tool.displayTitle(isZh: isZh);
-        final summary = tool.displaySummary(isZh: isZh);
-        return matchesQuery(<String?>[title, tool.titleEn, tool.name, summary]);
-      }).toList(growable: false);
-      if (q.isNotEmpty && filteredTools.isEmpty) continue;
+    if (matchedPluginGroups.isNotEmpty) {
+      widgets.add(const SizedBox(height: 8));
+    }
+
+    for (final entry in matchedPluginGroups) {
+      final filteredTools = entry.shown;
       final groupKey = 'plugin:${entry.key}';
       final open = q.isNotEmpty || _openGroups.contains(groupKey);
+      final groupBusy = filteredTools.any((t) => _pendingPluginTools.contains(t.name));
+      final groupCommon = commonApproval(filteredTools);
+      final groupCommonMode = commonCatalogMode(filteredTools);
+      final groupPillLabel = switch (groupCommon) {
+        'allow' => s.tr('允许', 'Allow'),
+        'ask' => s.tr('询问', 'Ask'),
+        'block' => s.tr('禁止', 'Block'),
+        _ => s.tr('混合', 'Mixed'),
+      };
+      final Color groupPillBg;
+      final Color groupPillFg;
+      switch (groupCommon) {
+        case 'allow':
+          groupPillBg = p.ok.withValues(alpha: p.isDark ? 0.22 : 0.12);
+          groupPillFg = p.ok;
+        case 'ask':
+          groupPillBg = p.warn.withValues(alpha: p.isDark ? 0.22 : 0.12);
+          groupPillFg = p.warn;
+        case 'block':
+          groupPillBg = p.danger.withValues(alpha: p.isDark ? 0.22 : 0.12);
+          groupPillFg = p.danger;
+        default:
+          groupPillBg = p.surface;
+          groupPillFg = p.text2;
+      }
+      final countText = q.isNotEmpty && filteredTools.length < entry.all.length
+          ? '${filteredTools.length}/${entry.all.length}'
+          : s.tr('${entry.all.length} 项', '${entry.all.length}');
       widgets.add(
         ShellCard(
           key: ValueKey<String>('plugin-group-${entry.key}'),
-          padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+          margin: groupCardMargin,
+          padding: groupCardPadding,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              GestureDetector(
-                key: ValueKey<String>('plugin-group-expand-${entry.key}'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () => setState(() {
-                  if (!_openGroups.add(groupKey)) _openGroups.remove(groupKey);
-                }),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: BotSeatMetrics.minTouchTarget),
                 child: Row(
                   children: <Widget>[
-                    Icon(open ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight, size: 16, color: p.muted),
-                    const SizedBox(width: 6),
-                    Expanded(child: Text(entry.value.name, style: theme.typography.rowTitle)),
-                    Text(
-                      s.tr('${entry.value.tools.length} 个工具', '${entry.value.tools.length} tools'),
-                      style: theme.typography.caption,
+                    Expanded(
+                      child: GestureDetector(
+                        key: ValueKey<String>('plugin-group-expand-${entry.key}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => setState(() {
+                          if (!_openGroups.add(groupKey)) _openGroups.remove(groupKey);
+                        }),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(open ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight, size: 16, color: p.muted),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                entry.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.typography.rowTitle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(countText, style: theme.typography.caption),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Semantics(
+                      button: !isEnterprise,
+                      label: s.tr('批量设置「${entry.name}」权限：$groupPillLabel', 'Batch permission for ${entry.name}: $groupPillLabel'),
+                      child: GestureDetector(
+                        key: ValueKey<String>('plugin-group-policy-pill-${entry.key}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: isEnterprise || groupBusy || filteredTools.isEmpty
+                            ? null
+                            : () => unawaited(
+                                  _openPluginGroupBatchSheet(
+                                    groupKey: entry.key,
+                                    groupName: entry.name,
+                                    tools: filteredTools,
+                                    currentApproval: groupCommon,
+                                    currentMode: groupCommonMode,
+                                  ),
+                                ),
+                        child: SizedBox(
+                          height: BotSeatMetrics.minTouchTarget,
+                          child: Center(
+                            child: Container(
+                              constraints: const BoxConstraints(minWidth: 52),
+                              height: 28,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              decoration: BoxDecoration(
+                                color: groupPillBg,
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                groupPillLabel,
+                                style: theme.typography.caption.copyWith(
+                                  color: groupPillFg,
+                                  fontWeight: uiWeight(FontWeight.w600),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
               ),
+              if (open && !isEnterprise && filteredTools.isNotEmpty)
+                Container(
+                  key: ValueKey<String>('plugin-group-batch-${entry.key}'),
+                  margin: const EdgeInsets.only(top: 10),
+                  padding: const EdgeInsets.only(top: 10, left: 10),
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: p.settingsBorder, width: 0.5)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Text(
+                        q.isNotEmpty && filteredTools.length < entry.all.length
+                            ? s.tr(
+                                '批量设置匹配项（${filteredTools.length}/${entry.all.length}）',
+                                'Batch set matches (${filteredTools.length}/${entry.all.length})',
+                              )
+                            : s.tr(
+                                '批量设置全部 ${filteredTools.length} 个工具',
+                                'Batch set all ${filteredTools.length} tools',
+                              ),
+                        style: theme.typography.caption,
+                      ),
+                      const SizedBox(height: 4),
+                      GlassSegmentedControl<String>(
+                        key: ValueKey<String>('plugin-group-batch-approval-${entry.key}'),
+                        selected: groupCommon,
+                        enabled: !groupBusy,
+                        segments: <GlassSegment<String>>[
+                          GlassSegment<String>(
+                            key: ValueKey<String>('plugin-group-batch-${entry.key}-allow'),
+                            value: 'allow',
+                            label: s.tr('允许', 'Allow'),
+                          ),
+                          GlassSegment<String>(
+                            key: ValueKey<String>('plugin-group-batch-${entry.key}-ask'),
+                            value: 'ask',
+                            label: s.tr('询问', 'Ask'),
+                          ),
+                          GlassSegment<String>(
+                            key: ValueKey<String>('plugin-group-batch-${entry.key}-block'),
+                            value: 'block',
+                            label: s.tr('禁止', 'Block'),
+                          ),
+                        ],
+                        onChanged: (v) => unawaited(_updatePluginToolsBatch(filteredTools, approval: v)),
+                      ),
+                      if (_showLoadingMode) ...<Widget>[
+                        const SizedBox(height: 4),
+                        GlassSegmentedControl<String>(
+                          key: ValueKey<String>('plugin-group-batch-mode-${entry.key}'),
+                          selected: groupCommonMode,
+                          enabled: !groupBusy,
+                          segments: <GlassSegment<String>>[
+                            GlassSegment<String>(
+                              key: ValueKey<String>('plugin-group-batch-${entry.key}-mode-auto'),
+                              value: 'auto',
+                              label: s.tr('自动', 'Auto'),
+                            ),
+                            GlassSegment<String>(
+                              key: ValueKey<String>('plugin-group-batch-${entry.key}-mode-pin'),
+                              value: 'pin',
+                              label: s.tr('常驻', 'Pin'),
+                            ),
+                            GlassSegment<String>(
+                              key: ValueKey<String>('plugin-group-batch-${entry.key}-mode-lazy'),
+                              value: 'lazy',
+                              label: s.tr('按需', 'Lazy'),
+                            ),
+                          ],
+                          onChanged: (v) => unawaited(_updatePluginToolsBatch(filteredTools, catalogMode: v)),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               if (open)
                 for (final tool in filteredTools) ...<Widget>[
                   () {

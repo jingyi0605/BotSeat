@@ -36,6 +36,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::plugins::{
     connection_visible_to, load_owner_managed_catalog_creds, load_owner_tool_catalog_state,
     save_owner_lazy_catalog_config, save_owner_managed_catalog_creds, save_owner_tool_permission,
+    save_owner_tool_permissions, save_owner_tool_pin_overrides,
 };
 use crate::state::AppState;
 
@@ -1496,7 +1497,7 @@ pub struct SetPinOverrideRequest {
     pub threshold: Option<usize>,
 }
 
-/// `PUT /api/plugins/tool-catalog/pin` (persists per-owner to `system_settings(namespace = 'tool_catalog')` — 0 new tables!)
+/// `PUT /api/plugins/tool-catalog/pin` (persists per-owner atomically to `system_settings(namespace = 'tool_catalog')` — 0 new tables!)
 pub async fn set_tool_pin_override(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1505,17 +1506,62 @@ pub async fn set_tool_pin_override(
     state
         .plugins
         .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
-    let (mut cfg, _) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
-    if let Some(t) = req.threshold {
-        cfg.threshold = t.max(1);
-    }
-    if req.mode == ToolPinMode::Auto {
-        cfg.pin_overrides.remove(&req.tool_id);
-    } else {
-        cfg.pin_overrides.insert(req.tool_id.clone(), req.mode);
-    }
-    let snapshot = save_owner_lazy_catalog_config(&state.pool, &auth.user_id, &cfg).await?;
+    let snapshot = save_owner_tool_pin_overrides(
+        &state.pool,
+        &auth.user_id,
+        &[req.tool_id],
+        req.mode,
+        req.threshold,
+    )
+    .await?;
     Ok(Json(json!({ "ok": true, "config": snapshot })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPinOverridesBatchRequest {
+    pub tool_ids: Vec<String>,
+    pub mode: ToolPinMode,
+    pub threshold: Option<usize>,
+}
+
+fn dedupe_nonempty_tool_ids(raw_ids: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// `PUT /api/plugins/tool-catalog/pins` (atomic batch per-owner loading-mode overrides)
+pub async fn set_tool_pin_overrides_batch(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SetPinOverridesBatchRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    let tool_ids = dedupe_nonempty_tool_ids(req.tool_ids);
+    let snapshot = save_owner_tool_pin_overrides(
+        &state.pool,
+        &auth.user_id,
+        &tool_ids,
+        req.mode,
+        req.threshold,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "updatedCount": tool_ids.len(),
+        "toolIds": tool_ids,
+        "mode": req.mode,
+        "config": snapshot,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1538,6 +1584,36 @@ pub async fn set_tool_permission_override(
     Ok(Json(json!({
         "ok": true,
         "toolId": req.tool_id,
+        "mode": req.mode,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPermissionOverridesBatchRequest {
+    pub tool_ids: Vec<String>,
+    pub mode: ToolPermissionMode,
+}
+
+/// `PUT /api/plugins/tool-catalog/permissions` (atomic batch per-owner permission overrides)
+pub async fn set_tool_permission_overrides_batch(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SetPermissionOverridesBatchRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    let tool_ids = dedupe_nonempty_tool_ids(req.tool_ids);
+    if !tool_ids.is_empty() {
+        let updates: Vec<(String, ToolPermissionMode)> =
+            tool_ids.iter().map(|id| (id.clone(), req.mode)).collect();
+        save_owner_tool_permissions(&state.pool, &auth.user_id, &updates).await?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "updatedCount": tool_ids.len(),
+        "toolIds": tool_ids,
         "mode": req.mode,
     })))
 }

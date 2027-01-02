@@ -16,7 +16,7 @@ use crate::subagent::SubagentType;
 
 pub const MAX_EXECUTOR_PROFILES: usize = 20;
 pub const MAX_EXECUTOR_DESCRIPTION_CHARS: usize = 500;
-pub const MAX_DISABLED_TOOL_IDENTIFIERS: usize = 100;
+pub const MAX_DISABLED_TOOL_IDENTIFIERS: usize = 500;
 
 /// Allowed top-level JSON keys for `PATCH /api/server-settings/tasks`.
 const ALLOWED_TASK_CONFIG_KEYS: &[&str] = &[
@@ -673,8 +673,10 @@ mod tests {
             .collect();
         assert!(parse_task_configuration(&json!({ "executorProfiles": too_many })).is_err());
 
-        // > 100 disabled tool ids rejected
-        let too_many_tools: Vec<String> = (0..101).map(|i| format!("TOOL_{i}")).collect();
+        // > MAX_DISABLED_TOOL_IDENTIFIERS disabled tool ids rejected
+        let too_many_tools: Vec<String> = (0..=MAX_DISABLED_TOOL_IDENTIFIERS)
+            .map(|i| format!("TOOL_{i}"))
+            .collect();
         assert!(
             parse_task_configuration(&json!({
                 "executorProfiles": [],

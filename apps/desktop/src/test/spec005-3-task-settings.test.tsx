@@ -454,6 +454,148 @@ describe("Spec 005.4 — Tools & Permissions page", () => {
     const row = screen.getByTestId("plugin-tool-whatsapp:send_text");
     expect(within(row).queryByRole("radio")).not.toBeInTheDocument();
     expect(within(row).getByText("Ask")).toBeInTheDocument();
+    // Enterprise hides plugin batch controls but keeps built-in batch controls available
+    expect(screen.queryByTestId("tools-batch-plugin")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("plugin-group-batch-whatsapp")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tools-batch-builtin")).toBeInTheDocument();
+  });
+
+  it("batch-updates plugin and built-in permissions based on search results and plugin groups", async () => {
+    const notionTools: PluginCenterSnapshot = {
+      plugins: [],
+      lazyThreshold: 20,
+      tools: [
+        {
+          name: "notion:notion-search",
+          pluginKey: "notion",
+          toolName: "notion-search",
+          pluginName: { zhCn: "Notion 知识库", en: "Notion" },
+          source: "MCP",
+          description: "Search Notion pages and databases.",
+          access: "read",
+          risk: "read",
+          catalogMode: "auto",
+          approval: "allow",
+        },
+        {
+          name: "notion:notion-create-page",
+          pluginKey: "notion",
+          toolName: "notion-create-page",
+          pluginName: { zhCn: "Notion 知识库", en: "Notion" },
+          source: "MCP",
+          description: "Create a new Notion page.",
+          access: "write",
+          risk: "write",
+          catalogMode: "auto",
+          approval: "ask",
+        },
+        {
+          name: "whatsapp:send_text",
+          pluginKey: "whatsapp",
+          toolName: "send_text",
+          pluginName: { zhCn: "WhatsApp", en: "WhatsApp" },
+          source: "MCP",
+          description: "Send a WhatsApp message.",
+          access: "write",
+          risk: "write",
+          catalogMode: "auto",
+          approval: "ask",
+        },
+      ],
+    };
+
+    const updateLazyToolPoliciesBatch = vi.fn(async (toolNames: string[], patch) => ({
+      ...notionTools,
+      tools: notionTools.tools.map((tool) =>
+        toolNames.includes(tool.name)
+          ? {
+              ...tool,
+              approval: patch.approval ?? tool.approval,
+              catalogMode: patch.catalogMode ?? tool.catalogMode,
+              approvalCustomized: patch.approval ? true : tool.approvalCustomized,
+              catalogModeCustomized: patch.catalogMode ? patch.catalogMode !== "auto" : tool.catalogModeCustomized,
+            }
+          : tool,
+      ),
+    }));
+    const onPluginToolsChange = vi.fn();
+    const { api, updates } = taskApi(
+      { executorProfiles: [], graphicalAvailable: true, disabledToolIdentifiers: [] },
+      { updateLazyToolPoliciesBatch },
+    );
+
+    renderTools(api, { pluginTools: notionTools, onPluginToolsChange });
+    await screen.findByTestId("settings-tools-panel");
+
+    // 1. Search by Chinese plugin display name ("知识库") and batch-allow all matching Notion tools
+    fireEvent.change(screen.getByTestId("tools-perm-search"), { target: { value: "知识库" } });
+    const batchBar = screen.getByTestId("tools-batch-bar");
+    expect(within(batchBar).getByText("批量修改搜索结果")).toBeInTheDocument();
+    expect(within(batchBar).queryByTestId("tools-batch-builtin")).not.toBeInTheDocument();
+    const pluginBatch = within(batchBar).getByTestId("tools-batch-plugin");
+    expect(pluginBatch).toHaveTextContent("插件工具（2 个）");
+
+    fireEvent.click(within(pluginBatch).getByRole("radio", { name: "允许" }));
+    await waitFor(() =>
+      expect(updateLazyToolPoliciesBatch).toHaveBeenCalledWith(
+        ["notion:notion-search", "notion:notion-create-page"],
+        { approval: "allow" },
+      ),
+    );
+    await waitFor(() => expect(onPluginToolsChange).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("tools-plugin-feedback")).toHaveTextContent("已批量更新 2 个插件工具");
+
+    // 2. Narrow search within Notion ("create") -> group batch updates only matched subset
+    fireEvent.change(screen.getByTestId("tools-perm-search"), { target: { value: "create" } });
+    const notionGroup = screen.getByTestId("plugin-group-notion");
+    expect(within(notionGroup).getByText("匹配 1 / 2 个工具")).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByTestId("plugin-group-batch-notion")).getByRole("radio", { name: "禁止" }),
+    );
+    await waitFor(() =>
+      expect(updateLazyToolPoliciesBatch).toHaveBeenLastCalledWith(
+        ["notion:notion-create-page"],
+        { approval: "block" },
+      ),
+    );
+
+    // 3. Search built-in abilities ("browser_click") and batch-disable / batch-allow only matched results
+    fireEvent.change(screen.getByTestId("tools-perm-search"), { target: { value: "browser_click" } });
+    expect(screen.queryByTestId("tools-batch-plugin")).not.toBeInTheDocument();
+    const builtinBatch = screen.getByTestId("tools-batch-builtin");
+    expect(builtinBatch).toHaveTextContent("内置能力（1 项，已允许 1）");
+
+    fireEvent.click(screen.getByTestId("tools-batch-builtin-block"));
+    await waitFor(() => expect(updates).toHaveLength(1));
+    expect(updates[0].disabledToolIdentifiers).toEqual(["BROWSER_CLICK"]);
+
+    fireEvent.click(screen.getByTestId("tools-batch-builtin-allow"));
+    await waitFor(() => expect(updates).toHaveLength(2));
+    expect(updates[1].disabledToolIdentifiers).toEqual([]);
+
+    // 4. Canonical built-in ID search ("OPENAI_COMPUTER_USE") matches Computer
+    fireEvent.change(screen.getByTestId("tools-perm-search"), {
+      target: { value: "OPENAI_COMPUTER_USE" },
+    });
+    expect(screen.getByTestId("builtin-tool-Computer")).toBeInTheDocument();
+
+    // 5. Batch loading mode when "Show loading mode" is toggled on + cross-locale search ("Notion" in zh-CN)
+    fireEvent.change(screen.getByTestId("tools-perm-search"), { target: { value: "Notion" } });
+    fireEvent.click(screen.getByRole("switch", { name: "显示加载方式" }));
+    const modeBatch = screen.getByTestId("tools-batch-plugin");
+    fireEvent.click(within(modeBatch).getByRole("radio", { name: "按需" }));
+    await waitFor(() =>
+      expect(updateLazyToolPoliciesBatch).toHaveBeenLastCalledWith(
+        ["notion:notion-search", "notion:notion-create-page"],
+        { catalogMode: "lazy" },
+      ),
+    );
+
+    // 6. Clearing search and clicking "Disable all" built-in abilities submits >100 items cleanly
+    fireEvent.change(screen.getByTestId("tools-perm-search"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("tools-batch-builtin-block"));
+    await waitFor(() => expect(updates).toHaveLength(3));
+    expect(updates[2].disabledToolIdentifiers?.length).toBeGreaterThan(100);
   });
 });
 

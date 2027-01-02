@@ -3958,11 +3958,19 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     toolName: string,
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
   ): Promise<PluginCenterSnapshot> {
-    const tool = this.pluginCenter.tools.find((t) => t.name === toolName);
-    if (tool) {
+    return this.updateLazyToolPoliciesBatch([toolName], patch);
+  }
+
+  async updateLazyToolPoliciesBatch(
+    toolNames: string[],
+    patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
+  ): Promise<PluginCenterSnapshot> {
+    const wanted = new Set(toolNames.map((n) => n.trim()).filter(Boolean));
+    for (const tool of this.pluginCenter.tools) {
+      if (!wanted.has(tool.name)) continue;
       if (patch.catalogMode) {
         tool.catalogMode = patch.catalogMode;
-        tool.catalogModeCustomized = true;
+        tool.catalogModeCustomized = patch.catalogMode !== "auto";
       }
       if (patch.approval) {
         tool.approval = patch.approval;

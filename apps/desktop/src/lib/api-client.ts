@@ -1254,6 +1254,10 @@ export interface WorkspaceApi {
     toolName: string,
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
   ): Promise<PluginCenterSnapshot>;
+  updateLazyToolPoliciesBatch?(
+    toolNames: string[],
+    patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
+  ): Promise<PluginCenterSnapshot>;
   updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot>;
   /** Return every plugin tool to the smart defaults (read = allow, write = ask, loading = auto). */
   resetToolPolicies?(): Promise<PluginCenterSnapshot>;
@@ -3871,6 +3875,53 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         method: "PUT",
         body: JSON.stringify({ toolId: toolName, mode: patch.approval }),
       });
+    }
+    return this.getPluginCenter();
+  }
+
+  async updateLazyToolPoliciesBatch(
+    toolNames: string[],
+    patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
+  ): Promise<PluginCenterSnapshot> {
+    const unique = [...new Set(toolNames.map((n) => n.trim()).filter(Boolean))];
+    if (unique.length === 0) return this.getPluginCenter();
+    if (patch.catalogMode) {
+      try {
+        await this.request<unknown>("/api/v0/plugins/tool-catalog/pins", {
+          method: "PUT",
+          body: JSON.stringify({ toolIds: unique, mode: patch.catalogMode }),
+        });
+      } catch (err) {
+        if (err instanceof BotSeatApiError && (err.status === 404 || err.status === 405)) {
+          for (const toolId of unique) {
+            await this.request<unknown>("/api/v0/plugins/tool-catalog/pin", {
+              method: "PUT",
+              body: JSON.stringify({ toolId, mode: patch.catalogMode }),
+            });
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+    if (patch.approval) {
+      try {
+        await this.request<unknown>("/api/v0/plugins/tool-catalog/permissions", {
+          method: "PUT",
+          body: JSON.stringify({ toolIds: unique, mode: patch.approval }),
+        });
+      } catch (err) {
+        if (err instanceof BotSeatApiError && (err.status === 404 || err.status === 405)) {
+          for (const toolId of unique) {
+            await this.request<unknown>("/api/v0/plugins/tool-catalog/permission", {
+              method: "PUT",
+              body: JSON.stringify({ toolId, mode: patch.approval }),
+            });
+          }
+        } else {
+          throw err;
+        }
+      }
     }
     return this.getPluginCenter();
   }

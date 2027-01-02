@@ -259,8 +259,9 @@ class CountBadge extends StatelessWidget {
 /// Segment definition for [GlassSegmentedControl].
 @immutable
 class GlassSegment<T> {
-  const GlassSegment({required this.value, required this.label, this.count});
+  const GlassSegment({this.key, required this.value, required this.label, this.count});
 
+  final Key? key;
   final T value;
   final String label;
   final int? count;
@@ -268,32 +269,51 @@ class GlassSegment<T> {
 
 /// Capsule segmented control with a sliding thumb (glass.css `.seg`). The
 /// visual track is 34dp tall; the hit area is 44dp.
+///
+/// When [selected] is `null` (or not present in [segments]), no thumb is shown,
+/// allowing callers to represent a mixed batch state.
 class GlassSegmentedControl<T> extends StatefulWidget {
-  const GlassSegmentedControl({super.key, required this.segments, required this.selected, required this.onChanged});
+  const GlassSegmentedControl({
+    super.key,
+    required this.segments,
+    required this.selected,
+    required this.onChanged,
+    this.enabled = true,
+  });
 
   final List<GlassSegment<T>> segments;
-  final T selected;
+  final T? selected;
   final ValueChanged<T> onChanged;
+  final bool enabled;
 
   @override
   State<GlassSegmentedControl<T>> createState() => _GlassSegmentedControlState<T>();
 }
 
 class _GlassSegmentedControlState<T> extends State<GlassSegmentedControl<T>> with SingleTickerProviderStateMixin {
-  late final AnimationController _thumb = AnimationController.unbounded(vsync: this, value: _index.toDouble());
+  late final AnimationController _thumb = AnimationController.unbounded(
+    vsync: this,
+    value: (_rawIndex >= 0 ? _rawIndex : 0).toDouble(),
+  );
 
-  int get _index => widget.segments.indexWhere((s) => s.value == widget.selected).clamp(0, widget.segments.length - 1);
+  int get _rawIndex =>
+      widget.selected == null ? -1 : widget.segments.indexWhere((s) => s.value == widget.selected);
+
+  bool get _hasSelection => _rawIndex >= 0;
 
   @override
   void didUpdateWidget(GlassSegmentedControl<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final target = _index.toDouble();
-    if (_thumb.value != target) {
-      if (GlassQualityScope.reduceMotionOf(context)) {
-        _thumb.value = target;
-      } else {
-        _thumb.animateWith(SpringSimulation(BotSeatSprings.capsule, _thumb.value, target, _thumb.velocity));
-      }
+    final oldIdx = oldWidget.selected == null
+        ? -1
+        : oldWidget.segments.indexWhere((s) => s.value == oldWidget.selected);
+    final newIdx = _rawIndex;
+    if (newIdx < 0) return;
+    final target = newIdx.toDouble();
+    if (oldIdx < 0 || GlassQualityScope.reduceMotionOf(context)) {
+      _thumb.value = target;
+    } else if (_thumb.value != target) {
+      _thumb.animateWith(SpringSimulation(BotSeatSprings.capsule, _thumb.value, target, _thumb.velocity));
     }
   }
 
@@ -309,85 +329,94 @@ class _GlassSegmentedControlState<T> extends State<GlassSegmentedControl<T>> wit
     final p = theme.palette;
     final d = theme.density;
     const pad = 2.5;
-    return SizedBox(
-      height: BotSeatMetrics.minTouchTarget,
-      child: Center(
-        child: Container(
-          height: d.segmentHeight + pad * 2,
-          padding: const EdgeInsets.all(pad),
-          decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(999)),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final w = constraints.maxWidth / widget.segments.length;
-              return Stack(
-                children: <Widget>[
-                  AnimatedBuilder(
-                    animation: _thumb,
-                    builder: (context, _) => Positioned(
-                      key: const ValueKey<String>('segment-thumb'),
-                      left: _thumb.value * w,
-                      top: 0,
-                      bottom: 0,
-                      width: w,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: p.segmentThumb,
-                          borderRadius: BorderRadius.circular(999),
-                          boxShadow: p.isDark
-                              ? null
-                              : <BoxShadow>[
-                                  const BoxShadow(color: Color(0x17000000), blurRadius: 3, offset: Offset(0, 1)),
-                                  BoxShadow(color: p.hairline, spreadRadius: 0.5),
-                                ],
+    return Opacity(
+      opacity: widget.enabled ? 1.0 : 0.55,
+      child: SizedBox(
+        height: BotSeatMetrics.minTouchTarget,
+        child: Center(
+          child: Container(
+            height: d.segmentHeight + pad * 2,
+            padding: const EdgeInsets.all(pad),
+            decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(999)),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final w = constraints.maxWidth / widget.segments.length;
+                return Stack(
+                  children: <Widget>[
+                    if (_hasSelection)
+                      AnimatedBuilder(
+                        animation: _thumb,
+                        builder: (context, _) => Positioned(
+                          key: const ValueKey<String>('segment-thumb'),
+                          left: _thumb.value * w,
+                          top: 0,
+                          bottom: 0,
+                          width: w,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: p.segmentThumb,
+                              borderRadius: BorderRadius.circular(999),
+                              boxShadow: p.isDark
+                                  ? null
+                                  : <BoxShadow>[
+                                      const BoxShadow(color: Color(0x17000000), blurRadius: 3, offset: Offset(0, 1)),
+                                      BoxShadow(color: p.hairline, spreadRadius: 0.5),
+                                    ],
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                  Row(
-                    children: <Widget>[
-                      for (final s in widget.segments)
-                        Expanded(
-                          child: Semantics(
-                            button: true,
-                            selected: s.value == widget.selected,
-                            label: s.label,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () {
-                                if (s.value != widget.selected) {
-                                  playHaptic(HapticEffect.selection);
-                                  widget.onChanged(s.value);
-                                }
-                              },
-                              child: Center(
-                                child: Text.rich(
-                                  TextSpan(
-                                    text: s.label,
-                                    children: <InlineSpan>[
-                                      if (s.count != null)
-                                        TextSpan(
-                                          text: ' ${s.count}',
-                                          style: TextStyle(color: p.muted, fontWeight: FontWeight.w500),
-                                        ),
-                                    ],
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.typography.secondary.copyWith(
-                                    color: s.value == widget.selected ? p.text : p.text2,
-                                    fontWeight:
-                                        s.value == widget.selected ? uiWeight(FontWeight.w600) : FontWeight.w500,
+                    Row(
+                      children: <Widget>[
+                        for (final s in widget.segments)
+                          Expanded(
+                            child: Semantics(
+                              button: true,
+                              enabled: widget.enabled,
+                              selected: widget.selected != null && s.value == widget.selected,
+                              label: s.label,
+                              child: GestureDetector(
+                                key: s.key,
+                                behavior: HitTestBehavior.opaque,
+                                onTap: !widget.enabled
+                                    ? null
+                                    : () {
+                                        if (widget.selected == null || s.value != widget.selected) {
+                                          playHaptic(HapticEffect.selection);
+                                          widget.onChanged(s.value);
+                                        }
+                                      },
+                                child: Center(
+                                  child: Text.rich(
+                                    TextSpan(
+                                      text: s.label,
+                                      children: <InlineSpan>[
+                                        if (s.count != null)
+                                          TextSpan(
+                                            text: ' ${s.count}',
+                                            style: TextStyle(color: p.muted, fontWeight: FontWeight.w500),
+                                          ),
+                                      ],
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.typography.secondary.copyWith(
+                                      color: widget.selected != null && s.value == widget.selected ? p.text : p.text2,
+                                      fontWeight: widget.selected != null && s.value == widget.selected
+                                          ? uiWeight(FontWeight.w600)
+                                          : FontWeight.w500,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
-                  ),
-                ],
-              );
-            },
+                      ],
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),
