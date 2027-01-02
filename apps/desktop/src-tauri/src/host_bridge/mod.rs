@@ -134,6 +134,7 @@ pub struct DesktopHostBridgeStatusView {
     pub connected: bool,
     pub space_kind: Option<String>,
     pub error: Option<String>,
+    pub screen_supported: bool,
     pub screen_enabled: bool,
     pub screen_session_state: String,
     pub screen_permissions: ScreenPermissionsView,
@@ -246,7 +247,8 @@ impl DesktopHostBridgeManager {
         screen_platform.attach_controller(&screen_controller);
 
         let initial_prefs = prefs.get();
-        let initial_screen_enabled = initial_prefs.host_screen_enabled;
+        let screen_supported = DesktopHostScreenPlatform::is_screen_supported_sync();
+        let initial_screen_enabled = screen_supported && initial_prefs.host_screen_enabled;
         let initial_messages_enabled = initial_prefs.host_messages_enabled;
         let bundle_id = app.config().identifier.clone();
         let mut bundle_ids = vec![bundle_id];
@@ -345,14 +347,16 @@ impl DesktopHostBridgeManager {
         if is_enterprise {
             return None;
         }
+        let supported = DesktopHostScreenPlatform::is_screen_supported_sync();
         let perms = DesktopHostScreenPlatform::permissions_snapshot_sync();
         Some(HostScreenCapability {
-            enabled: screen_enabled,
+            supported: Some(supported),
+            enabled: supported && screen_enabled,
             permissions: HostScreenPermissions {
                 screen_recording: perms.screen_recording,
                 accessibility: perms.accessibility,
             },
-            routes_ready: Some(true),
+            routes_ready: Some(supported),
         })
     }
 
@@ -576,6 +580,13 @@ impl DesktopHostBridgeManager {
         prefs: &PrefsStore,
         enabled: bool,
     ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        let supported = DesktopHostScreenPlatform::is_screen_supported_sync();
+        if enabled && !supported {
+            return Err(DesktopError::invalid_input(
+                "Local screen control is not available in this desktop session (on Linux, switch to an X11 session).",
+            ));
+        }
+
         let _ = prefs.update(DesktopPrefsPatch {
             host_screen_enabled: Some(enabled),
             ..Default::default()
@@ -836,13 +847,15 @@ impl DesktopHostBridgeManager {
         let cap = if is_enterprise {
             None
         } else {
+            let screen_supported = DesktopHostScreenPlatform::is_screen_supported_sync();
             Some(HostScreenCapability {
-                enabled: screen_enabled,
+                supported: Some(screen_supported),
+                enabled: screen_supported && screen_enabled,
                 permissions: HostScreenPermissions {
                     screen_recording: perms.screen_recording,
                     accessibility: perms.accessibility,
                 },
-                routes_ready: Some(true),
+                routes_ready: Some(screen_supported),
             })
         };
         *self.screen_cap_slot.write().await = cap.clone();
@@ -914,6 +927,7 @@ impl DesktopHostBridgeManager {
     }
 
     async fn status_with_perms(&self, perms: ScreenPermissionsView) -> DesktopHostBridgeStatusView {
+        let screen_supported = DesktopHostScreenPlatform::is_screen_supported_sync();
         let screen_state = self.screen_controller.session_state().await;
         let (configured, connected, space_kind, label, error, screen_enabled, bn_info) = {
             let st = self.state.lock().await;
@@ -1005,7 +1019,8 @@ impl DesktopHostBridgeManager {
             connected,
             space_kind,
             error,
-            screen_enabled,
+            screen_supported,
+            screen_enabled: screen_supported && screen_enabled,
             screen_session_state: match screen_state {
                 ScreenSessionState::Idle => "idle".to_owned(),
                 ScreenSessionState::Active => "active".to_owned(),
