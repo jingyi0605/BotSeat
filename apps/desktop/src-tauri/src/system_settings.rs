@@ -7,6 +7,8 @@
 //!   global drag detector on `isTrustedAccessibilityClient`). Other platforms need no grant.
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 
 use crate::error::{DesktopError, DesktopResult};
 
@@ -165,11 +167,14 @@ pub async fn system_microphone_permission(request: bool) -> DesktopResult<&'stat
 /// Shows the macOS Accessibility trust prompt and opens the Accessibility pane when not yet
 /// trusted. BotDock's drag monitor polls trust, so a later grant takes effect without restart.
 #[tauri::command]
-pub fn system_accessibility_request() -> AccessibilityStatus {
+pub fn system_accessibility_request(app: tauri::AppHandle) -> AccessibilityStatus {
     #[cfg(target_os = "macos")]
     {
         let snapshot =
             crate::host_screen::DesktopHostScreenPlatform::request_permission_sync("accessibility");
+        if let Some(mgr) = app.try_state::<crate::host_bridge::DesktopHostBridgeManager>() {
+            mgr.boost_permission_watch();
+        }
         AccessibilityStatus {
             required: true,
             trusted: snapshot.accessibility,
@@ -177,6 +182,7 @@ pub fn system_accessibility_request() -> AccessibilityStatus {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = app;
         accessibility_status()
     }
 }

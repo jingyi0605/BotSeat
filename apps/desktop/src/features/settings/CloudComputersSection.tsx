@@ -829,11 +829,23 @@ export function CloudComputersSection({
         setMessagesPerms(status.messagesPermissions);
       }
     };
-    void hostBridge.getHostBridgeStatus?.().then(update).catch(() => {});
+    const refresh = () => {
+      void hostBridge.getHostBridgeStatus?.().then(update).catch(() => {});
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refresh();
+      }
+    };
+    refresh();
     const unsub = hostBridge.subscribeHostBridgeStatus?.(update);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       active = false;
       unsub?.();
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [isHostedWeb, isMacHost, isEnterprise]);
 

@@ -207,12 +207,28 @@ export function GeneralSection({
         })
         .catch(() => undefined);
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refresh();
+      }
+    };
     refresh();
+    // Apply live macOS TCC permission updates pushed from the host bridge watcher.
+    const unsubStatus = bridge.subscribeHostBridgeStatus?.((status) => {
+      if (!alive || !status?.screenPermissions) return;
+      setAxStatus((prev) => ({
+        required: prev?.required ?? true,
+        trusted: status.screenPermissions.accessibility,
+      }));
+    });
     // Returning from System Settings re-focuses the window: re-probe the grant then.
     window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       alive = false;
+      unsubStatus?.();
       window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [bridge, isMacHost]);
 
