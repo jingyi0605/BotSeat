@@ -234,6 +234,11 @@ pub fn bootstrap_delegated_cgroups(
         ));
     }
 
+    // Best-effort enable `+cpu` alongside `+memory` when the host kernel exposes the cpu
+    // controller (writing both together avoids clobbering `+memory` on regular test filesystems).
+    let _ = fs::write(&root_subtree, b"+memory +cpu\n");
+    let _ = fs::write(&desktops_subtree, b"+memory +cpu\n");
+
     Ok(CgroupSetupReport {
         root_memory_max_bytes,
         supervisor_dir,
@@ -288,6 +293,65 @@ pub fn prepare_desktop_slot_cgroup(
         memory_max_bytes: effective_limit,
         procs_file,
     })
+}
+
+/// Read container root `memory.max` in bytes (`None` when unbounded `"max"` or unavailable).
+pub fn read_cgroup_memory_limit_bytes(cgroup_root: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(cgroup_root.join("memory.max")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+/// Read container root `cpu.max` quota in cores (`None` when unbounded `"max"` or unavailable).
+pub fn read_cgroup_cpu_limit_cores(cgroup_root: &Path) -> Option<f64> {
+    let raw = fs::read_to_string(cgroup_root.join("cpu.max")).ok()?;
+    let mut parts = raw.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota_us: f64 = quota_str.parse().ok()?;
+    let period_us: f64 = parts
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(100_000.0);
+    if quota_us <= 0.0 || period_us <= 0.0 {
+        return None;
+    }
+    Some((quota_us / period_us * 100.0).round() / 100.0)
+}
+
+/// Write cgroup v2 `memory.max` on a delegated subgroup directory.
+pub fn apply_cgroup_memory_limit(
+    cgroup_dir: &Path,
+    memory_limit_bytes: Option<u64>,
+) -> Result<(), String> {
+    let path = cgroup_dir.join("memory.max");
+    let content = match memory_limit_bytes {
+        Some(bytes) => format!("{}\n", bytes.max(MIN_MEMORY_LIMIT_BYTES)),
+        None => "max\n".to_owned(),
+    };
+    fs::write(&path, content).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+}
+
+/// Write cgroup v2 `cpu.max` on a delegated subgroup directory (`100_000 us` period).
+pub fn apply_cgroup_cpu_limit(
+    cgroup_dir: &Path,
+    cpu_limit_cores: Option<f64>,
+) -> Result<(), String> {
+    let path = cgroup_dir.join("cpu.max");
+    let content = match cpu_limit_cores {
+        Some(cores) if cores.is_finite() && cores > 0.0 => {
+            let period_us: u64 = 100_000;
+            let quota_us = ((cores * period_us as f64).round() as u64).max(1_000);
+            format!("{quota_us} {period_us}\n")
+        }
+        _ => "max 100000\n".to_owned(),
+    };
+    fs::write(&path, content).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
 }
 
 fn migrate_all_root_pids(root_procs: &Path, sup_procs: &Path) -> Result<(), String> {
@@ -444,5 +508,29 @@ mod tests {
             assert!(!report.delegated_subgroups_ready);
             assert!(report.degraded_reason.is_some());
         }
+    }
+
+    #[test]
+    fn reads_and_writes_cgroup_v2_cpu_and_memory_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+
+        assert_eq!(read_cgroup_cpu_limit_cores(cg), None);
+        assert_eq!(read_cgroup_memory_limit_bytes(cg), None);
+
+        apply_cgroup_cpu_limit(cg, Some(2.5)).unwrap();
+        assert_eq!(read_cgroup_cpu_limit_cores(cg), Some(2.5));
+
+        apply_cgroup_cpu_limit(cg, None).unwrap();
+        assert_eq!(read_cgroup_cpu_limit_cores(cg), None);
+
+        apply_cgroup_memory_limit(cg, Some(4 * 1024 * 1024 * 1024)).unwrap();
+        assert_eq!(
+            read_cgroup_memory_limit_bytes(cg),
+            Some(4 * 1024 * 1024 * 1024)
+        );
+
+        apply_cgroup_memory_limit(cg, None).unwrap();
+        assert_eq!(read_cgroup_memory_limit_bytes(cg), None);
     }
 }

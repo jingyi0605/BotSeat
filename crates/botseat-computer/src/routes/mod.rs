@@ -106,6 +106,7 @@ pub struct ComputerAppState {
     pub injected_wipe_failure: Arc<Mutex<Option<String>>>,
     pub space_type: SpaceType,
     pub infer_stream_backend: Arc<dyn StreamInferBackend>,
+    pub resource_limits: Arc<Mutex<environment_control::PersistedResourceLimits>>,
 }
 
 impl ComputerAppState {
@@ -141,7 +142,8 @@ impl ComputerAppState {
             Some(control_token.clone())
         };
 
-        Ok(Self {
+        let persisted_limits = environment_control::load_persisted_resource_limits(&state_dir);
+        let state = Self {
             control_token,
             telemetry: Arc::new(TelemetryCollector::new(workspace_root.clone())),
             display_settings: Arc::new(DisplaySettingsCache::new(
@@ -184,10 +186,17 @@ impl ComputerAppState {
             infer_stream_backend: Arc::new(HttpStreamInferBackend::new(
                 HttpStreamInferConfig::from_env(),
             )),
+            resource_limits: Arc::new(Mutex::new(persisted_limits.clone())),
             workspace_root,
             state_dir,
             lifecycle,
-        })
+        };
+        if persisted_limits.cpu_limit_cores.is_some()
+            || persisted_limits.memory_limit_bytes.is_some()
+        {
+            let _ = environment_control::apply_runtime_resource_limits(&state, &persisted_limits);
+        }
+        Ok(state)
     }
 
     pub fn with_space_type(mut self, space_type: SpaceType) -> Self {
@@ -340,6 +349,11 @@ pub fn build_computer_router(state: ComputerAppState) -> Router {
         .route(
             "/v1/system/telemetry",
             get(environment_control::get_telemetry),
+        )
+        .route(
+            "/v1/system/resources",
+            get(environment_control::get_system_resources)
+                .put(environment_control::put_system_resources),
         )
         .route(
             "/v1/task-capabilities",

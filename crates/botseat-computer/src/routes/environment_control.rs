@@ -7,12 +7,348 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::init::cgroup::{apply_cgroup_cpu_limit, apply_cgroup_memory_limit};
 use crate::lifecycle::ComputerLifecycleMode;
 use crate::paths::{resolve_confined_path, validate_safe_segment};
 use crate::routes::ComputerAppState;
+
+pub const MIN_COMPUTER_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_COMPUTER_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024 * 1024;
+pub const MIN_COMPUTER_CPU_LIMIT_CORES: f64 = 0.5;
+pub const MAX_COMPUTER_CPU_LIMIT_CORES: f64 = 256.0;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedResourceLimits {
+    #[serde(default)]
+    pub cpu_limit_cores: Option<f64>,
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutSystemResourcesRequest {
+    #[serde(default)]
+    pub cpu_limit_cores: Option<f64>,
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemResourcesConfigView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    pub cpu_limit_cores: Option<f64>,
+    pub memory_limit_bytes: Option<u64>,
+    pub host_cpu_cores: u32,
+    pub host_memory_bytes: u64,
+    pub container_cpu_limit_cores: Option<f64>,
+    pub container_memory_limit_bytes: Option<u64>,
+    pub effective_cpu_limit_cores: Option<f64>,
+    pub effective_memory_limit_bytes: u64,
+    pub cgroup_writable: bool,
+    pub apply_state: String,
+    pub apply_message: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+fn detect_container_id() -> Option<String> {
+    if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn load_persisted_resource_limits(state_dir: &std::path::Path) -> PersistedResourceLimits {
+    let path = state_dir.join("resource-limits.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedResourceLimits>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_persisted_resource_limits(
+    state_dir: &std::path::Path,
+    limits: &PersistedResourceLimits,
+) -> Result<(), String> {
+    let path = state_dir.join("resource-limits.json");
+    let tmp = state_dir.join(format!("resource-limits.{}.tmp", uuid::Uuid::new_v4()));
+    let raw = serde_json::to_string_pretty(limits).map_err(|e| e.to_string())?;
+    fs::write(&tmp, raw).map_err(|e| format!("Failed writing '{}': {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed renaming '{}': {e}", path.display())
+    })?;
+    Ok(())
+}
+
+fn build_resource_limits_view(
+    state: &ComputerAppState,
+    limits: &PersistedResourceLimits,
+    cgroup_writable: bool,
+    requested_cgroup_ok: bool,
+) -> SystemResourcesConfigView {
+    let (host_cpus, host_mem, container_cpu, container_mem) =
+        state.telemetry.inspect_host_and_container_limits();
+    let hard_mem_ceiling = container_mem.unwrap_or(host_mem);
+    let effective_mem = match limits.memory_limit_bytes {
+        Some(req_mem) => hard_mem_ceiling.min(req_mem),
+        None => hard_mem_ceiling,
+    };
+    let hard_cpu_ceiling = container_cpu.unwrap_or(host_cpus as f64);
+    let effective_cpu = match (container_cpu, limits.cpu_limit_cores) {
+        (Some(c), Some(req_cpu)) => Some(c.min(req_cpu)),
+        (Some(c), None) => Some(c),
+        (None, Some(req_cpu)) => Some(req_cpu.min(host_cpus as f64)),
+        (None, None) => None,
+    };
+
+    let mem_clamped = limits
+        .memory_limit_bytes
+        .is_some_and(|req| req > hard_mem_ceiling);
+    let cpu_clamped = limits
+        .cpu_limit_cores
+        .is_some_and(|req| req > hard_cpu_ceiling);
+
+    let (apply_state, apply_message) = if mem_clamped || cpu_clamped {
+        let mut parts = Vec::new();
+        if mem_clamped {
+            parts.push(format!(
+                "container memory ceiling is {:.1} GiB",
+                hard_mem_ceiling as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+        if cpu_clamped {
+            parts.push(format!(
+                "container/host CPU ceiling is {:.1} cores",
+                hard_cpu_ceiling
+            ));
+        }
+        (
+            "clamped_by_container".to_owned(),
+            Some(format!(
+                "Saved, but currently capped because {}; raise Docker mem_limit/cpus and recreate the container to unlock higher limits.",
+                parts.join("; ")
+            )),
+        )
+    } else if requested_cgroup_ok {
+        ("applied".to_owned(), None)
+    } else if cgroup_writable {
+        (
+            "advisory".to_owned(),
+            Some(
+                "Saved and applied to desktop slot budgets; not all requested cgroup v2 controllers (cpu/memory) are delegated, so hard OS limits follow host Docker settings."
+                    .to_owned(),
+            ),
+        )
+    } else {
+        (
+            "advisory".to_owned(),
+            Some(
+                "Saved and applied to desktop slot budgets; container cgroup v2 is read-only so hard OS enforcement follows the host Docker mem_limit/cpus."
+                    .to_owned(),
+            ),
+        )
+    };
+
+    SystemResourcesConfigView {
+        container_id: detect_container_id(),
+        cpu_limit_cores: limits.cpu_limit_cores,
+        memory_limit_bytes: limits.memory_limit_bytes,
+        host_cpu_cores: host_cpus,
+        host_memory_bytes: host_mem,
+        container_cpu_limit_cores: container_cpu,
+        container_memory_limit_bytes: container_mem,
+        effective_cpu_limit_cores: effective_cpu,
+        effective_memory_limit_bytes: effective_mem,
+        cgroup_writable,
+        apply_state,
+        apply_message,
+        updated_at: limits.updated_at,
+    }
+}
+
+/// Read-only inspection of current resource limits & cgroup capability (zero side effects).
+pub fn inspect_runtime_resource_limits(
+    state: &ComputerAppState,
+    limits: &PersistedResourceLimits,
+) -> SystemResourcesConfigView {
+    let desktops_dir = state.screens.desktops_cgroup_dir();
+    let mem_writable = desktops_dir.is_dir()
+        && fs::OpenOptions::new()
+            .write(true)
+            .open(desktops_dir.join("memory.max"))
+            .is_ok();
+    let cpu_writable = desktops_dir.is_dir()
+        && fs::OpenOptions::new()
+            .write(true)
+            .open(desktops_dir.join("cpu.max"))
+            .is_ok();
+    let cgroup_writable = mem_writable || cpu_writable;
+    let mem_requested_ok = limits.memory_limit_bytes.is_none() || mem_writable;
+    let cpu_requested_ok = limits.cpu_limit_cores.is_none() || cpu_writable;
+    let requested_cgroup_ok = cgroup_writable && mem_requested_ok && cpu_requested_ok;
+    build_resource_limits_view(state, limits, cgroup_writable, requested_cgroup_ok)
+}
+
+pub fn apply_runtime_resource_limits(
+    state: &ComputerAppState,
+    limits: &PersistedResourceLimits,
+) -> SystemResourcesConfigView {
+    let (host_cpus, host_mem, container_cpu, container_mem) =
+        state.telemetry.inspect_host_and_container_limits();
+    let hard_mem_ceiling = container_mem.unwrap_or(host_mem);
+    let effective_mem = match limits.memory_limit_bytes {
+        Some(req_mem) => hard_mem_ceiling.min(req_mem),
+        None => hard_mem_ceiling,
+    };
+    let effective_cpu = match (container_cpu, limits.cpu_limit_cores) {
+        (Some(c), Some(req_cpu)) => Some(c.min(req_cpu)),
+        (Some(c), None) => Some(c),
+        (None, Some(req_cpu)) => Some(req_cpu.min(host_cpus as f64)),
+        (None, None) => None,
+    };
+
+    // Update live telemetry ceiling and per-slot defaults on ScreenBroker.
+    // Passing `None` restores the initial default slot memory budget.
+    state
+        .telemetry
+        .set_configured_limits(limits.cpu_limit_cores, limits.memory_limit_bytes);
+    let slot_mem_budget = limits
+        .memory_limit_bytes
+        .map(|_| effective_mem.max(MIN_COMPUTER_MEMORY_LIMIT_BYTES));
+    state
+        .screens
+        .set_slot_resource_limits(slot_mem_budget, effective_cpu);
+
+    // Best-effort live enforcement on delegated cgroup v2 `desktops/` and existing active slots.
+    let desktops_dir = state.screens.desktops_cgroup_dir();
+    let mut mem_ok = false;
+    let mut cpu_ok = false;
+    if desktops_dir.is_dir() {
+        mem_ok = apply_cgroup_memory_limit(
+            desktops_dir,
+            limits.memory_limit_bytes.map(|_| effective_mem),
+        )
+        .is_ok();
+        cpu_ok = apply_cgroup_cpu_limit(desktops_dir, effective_cpu).is_ok();
+        if mem_ok || cpu_ok {
+            let slot_mem_effective = slot_mem_budget.unwrap_or_else(|| {
+                state
+                    .screens
+                    .default_slot_memory_max_bytes()
+                    .min(hard_mem_ceiling)
+            });
+            for bot_id in state.screens.active_bot_ids() {
+                let slot_dir = desktops_dir.join(&bot_id);
+                if slot_dir.is_dir() {
+                    if mem_ok {
+                        let _ = apply_cgroup_memory_limit(&slot_dir, Some(slot_mem_effective));
+                    }
+                    if cpu_ok {
+                        let _ = apply_cgroup_cpu_limit(&slot_dir, effective_cpu);
+                    }
+                }
+            }
+        }
+    }
+
+    let cgroup_writable = mem_ok || cpu_ok;
+    let mem_requested_ok = limits.memory_limit_bytes.is_none() || mem_ok;
+    let cpu_requested_ok = limits.cpu_limit_cores.is_none() || cpu_ok;
+    let requested_cgroup_ok = cgroup_writable && mem_requested_ok && cpu_requested_ok;
+
+    build_resource_limits_view(state, limits, cgroup_writable, requested_cgroup_ok)
+}
+
+pub async fn get_system_resources(State(state): State<ComputerAppState>) -> Json<Value> {
+    let limits = state
+        .resource_limits
+        .lock()
+        .expect("resource_limits mutex poisoned")
+        .clone();
+    let view = inspect_runtime_resource_limits(&state, &limits);
+    Json(serde_json::to_value(view).unwrap_or_else(|_| json!({})))
+}
+
+pub async fn put_system_resources(
+    State(state): State<ComputerAppState>,
+    Json(req): Json<PutSystemResourcesRequest>,
+) -> Response {
+    if let Some(cpu) = req.cpu_limit_cores
+        && (!cpu.is_finite()
+            || !(MIN_COMPUTER_CPU_LIMIT_CORES..=MAX_COMPUTER_CPU_LIMIT_CORES).contains(&cpu))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_resource_limits",
+                "message": format!(
+                    "cpuLimitCores must be between {MIN_COMPUTER_CPU_LIMIT_CORES} and {MAX_COMPUTER_CPU_LIMIT_CORES} (or null for unlimited)"
+                ),
+            })),
+        )
+            .into_response();
+    }
+    if let Some(mem) = req.memory_limit_bytes
+        && !(MIN_COMPUTER_MEMORY_LIMIT_BYTES..=MAX_COMPUTER_MEMORY_LIMIT_BYTES).contains(&mem)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_resource_limits",
+                "message": "memoryLimitBytes must be between 512 MiB and 512 GiB (or null for container default)",
+            })),
+        )
+            .into_response();
+    }
+
+    let next = PersistedResourceLimits {
+        cpu_limit_cores: req.cpu_limit_cores.map(|v| (v * 100.0).round() / 100.0),
+        memory_limit_bytes: req.memory_limit_bytes,
+        updated_at: Some(Utc::now()),
+    };
+
+    // Serialize persistence, in-memory state update, and cgroup application under the mutex so
+    // concurrent PUTs never race on disk or apply limits out of order.
+    let mut guard = state
+        .resource_limits
+        .lock()
+        .expect("resource_limits mutex poisoned");
+    if let Err(err) = save_persisted_resource_limits(&state.state_dir, &next) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "persist_resource_limits_failed",
+                "message": err,
+            })),
+        )
+            .into_response();
+    }
+    *guard = next.clone();
+    let view = apply_runtime_resource_limits(&state, &next);
+    drop(guard);
+
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))),
+    )
+        .into_response()
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +499,16 @@ pub async fn post_drain(
         None => state.shells.stop_for_bot(None),
     };
     let released_screen_sessions = state.screens.release_screens(req.bot_ids.as_deref());
+    match req.bot_ids.as_deref() {
+        Some(ids) => {
+            for id in ids {
+                let _ = state.browser_runtime.stop_bot(id).await;
+            }
+        }
+        None => {
+            state.browser_runtime.stop_all().await;
+        }
+    }
 
     let _ = req.mode;
     (
@@ -376,4 +722,89 @@ fn clear_directory_contents(dir: &PathBuf) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn system_resources_endpoint_persists_validates_and_updates_telemetry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let st = tmp.path().join("state");
+        let store = tmp.path().join("box-store");
+        let state =
+            ComputerAppState::initialize("tok-test".to_owned(), ws, st.clone(), store).unwrap();
+        let app = crate::routes::build_computer_router(state.clone());
+
+        // Reject invalid memory (< 512 MiB)
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/system/resources")
+                    .header("authorization", "Bearer tok-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"cpuLimitCores":2,"memoryLimitBytes":1024}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Save valid limits
+        let mem_2g: u64 = 2 * 1024 * 1024 * 1024;
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/system/resources")
+                    .header("authorization", "Bearer tok-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"cpuLimitCores":2.5,"memoryLimitBytes":{mem_2g}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["cpuLimitCores"], 2.5);
+        assert_eq!(body["memoryLimitBytes"], mem_2g);
+
+        // Persisted on disk and reloaded cleanly
+        let loaded = load_persisted_resource_limits(&st);
+        assert_eq!(loaded.cpu_limit_cores, Some(2.5));
+        assert_eq!(loaded.memory_limit_bytes, Some(mem_2g));
+
+        // GET returns the saved values
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/system/resources")
+                    .header("authorization", "Bearer tok-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let get_body: Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(get_body["cpuLimitCores"], 2.5);
+        assert_eq!(get_body["memoryLimitBytes"], mem_2g);
+    }
 }
