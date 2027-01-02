@@ -53,6 +53,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, "index.html"),
+        "bot-screen": resolve(__dirname, "bot-screen.html"),
         screenbot: resolve(__dirname, "screenbot.html"),
         botdock: resolve(__dirname, "botdock.html"),
         "screen-control-overlay": resolve(__dirname, "screen-control-overlay.html"),

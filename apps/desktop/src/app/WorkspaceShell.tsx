@@ -150,8 +150,15 @@ import {
 import { dockAvatarDataUrl } from "../lib/dock-avatars";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import { syncGlassRegions, type GlassRegionSpec } from "../lib/glass";
-import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../lib/types";
+import { BotSeatApiError } from "../lib/api-client";
+import type {
+  BotSummary,
+  InspectorTarget,
+  PreviewDocumentTarget,
+  ScreenTakeoverInput,
+} from "../lib/types";
 import { useAuth } from "../stores/auth";
+import { useEnterprisePolicy } from "../stores/enterprise-policy";
 import { DurableSendProvider, useDurableSend, type IncomingAttachmentFile } from "../stores/durable-send";
 import {
   isVisibleActiveRun,
@@ -489,19 +496,30 @@ function useChatColumnWidthLock(
 }
 
 /**
- * Coordinates desktop overlay surfaces (`ScreenBot` and `BotDock`) with the main window's
- * active account scope, snapshot state, transcription API, and workspace-level `DurableSendProvider`.
+ * Coordinates desktop overlay surfaces (`ScreenBot`, `BotDock`, and standalone robot screen
+ * windows) with the main window's active account scope, snapshot state, transcription/VNC APIs,
+ * and workspace-level `DurableSendProvider`.
  */
 function DesktopOverlayBridge({
   locale,
   appearance,
+  accent,
+  enterprisePaused,
 }: {
   locale: Locale;
   appearance: AppearanceMode;
+  accent: AccentColor;
+  enterprisePaused: boolean;
 }) {
   const { api, bridge, session, isHostedWeb } = useAuth();
   const { snapshot, activity, unreadByChannel, selectBot, setActiveSection } = useWorkspace();
+  const enterprisePolicy = useEnterprisePolicy();
   const durableSend = useDurableSend();
+  const activePopoutLeasesRef = useRef(
+    new Map<string, { controlId: string; generation: number }>(),
+  );
+  const botScreenClosedEpochRef = useRef(new Map<string, number>());
+  const botScreenScopeEpochRef = useRef(0);
 
   // Keep latest reactive references in refs so event subscriptions mount ONCE (zero listener leak)
   const latestRef = useRef({ api, session, snapshot, durableSend, selectBot, setActiveSection });
@@ -659,12 +677,88 @@ function DesktopOverlayBridge({
       .catch(() => {});
   }, [bridge, isHostedWeb, session, snapshot, activity, unreadByChannel, locale, appearance, dockAvatars]);
 
+  // Keep open standalone robot screen windows synced with theme, locale, policy, and bot names.
+  useEffect(() => {
+    if (isHostedWeb || !bridge.isDesktop || !session || !api) return;
+    const botNames: Record<string, string> = {};
+    for (const bot of snapshot?.bots ?? []) {
+      botNames[bot.id] = bot.name;
+    }
+    void bridge
+      .updateBotScreenContext?.({
+        locale,
+        appearance,
+        accent,
+        enterprisePaused,
+        baseUrl: api.getBaseUrl?.() ?? "",
+        supportsClipboard: Boolean(api.screenClipboard),
+        policy: {
+          allowView:
+            enterprisePolicy?.computerAccess?.allowView !== false &&
+            enterprisePolicy?.computerAccess?.allowVnc !== false,
+          allowTakeover:
+            enterprisePolicy?.computerAccess?.allowControl !== false &&
+            enterprisePolicy?.computerAccess?.allowTakeover !== false,
+          allowClipboardCopy: enterprisePolicy?.fileTransfer?.allowClipboardCopy !== false,
+          allowClipboardPaste: enterprisePolicy?.fileTransfer?.allowClipboardPaste !== false,
+        },
+        botNames,
+      })
+      .catch(() => {});
+  }, [
+    api,
+    appearance,
+    accent,
+    bridge,
+    enterprisePaused,
+    enterprisePolicy,
+    isHostedWeb,
+    locale,
+    session,
+    snapshot?.bots,
+  ]);
+
+  // Close standalone robot screen windows and release any active takeover leases on space switch.
+  useEffect(() => {
+    if (isHostedWeb || !bridge.isDesktop) return;
+    const authScope = session?.authScope ?? "";
+    const scopedApi = api;
+    return () => {
+      if (!authScope) return;
+      botScreenScopeEpochRef.current += 1;
+      for (const [botId, lease] of activePopoutLeasesRef.current.entries()) {
+        void scopedApi
+          ?.setScreenTakeover(botId, {
+            active: false,
+            controlId: lease.controlId,
+            generation: lease.generation,
+          })
+          .catch(() => {});
+      }
+      activePopoutLeasesRef.current.clear();
+      void bridge.closeAllBotScreenWindows?.().catch(() => {});
+    };
+  }, [api, bridge, isHostedWeb, session?.authScope]);
+
   // Clear overlays on unmount, sign-out, or page reload to enforce instant accountEpoch revocation
   useEffect(() => {
     if (isHostedWeb) return;
     const clearOverlays = () => {
+      botScreenScopeEpochRef.current += 1;
       void bridge.publishScreenBotRoster?.(null).catch(() => {});
       void bridge.publishBotDockState?.(null).catch(() => {});
+      const curApi = latestRef.current.api;
+      for (const [botId, lease] of activePopoutLeasesRef.current.entries()) {
+        void curApi
+          ?.setScreenTakeover(botId, {
+            active: false,
+            controlId: lease.controlId,
+            generation: lease.generation,
+          })
+          .catch(() => {});
+      }
+      activePopoutLeasesRef.current.clear();
+      void bridge.closeAllBotScreenWindows?.().catch(() => {});
     };
     window.addEventListener("beforeunload", clearOverlays);
     return () => {
@@ -883,9 +977,151 @@ function DesktopOverlayBridge({
       },
     });
 
+    const unsubBotScreen = bridge.subscribeBotScreenEvents?.({
+      onClosed: (payload) => {
+        const prevEpoch = botScreenClosedEpochRef.current.get(payload.botId) ?? 0;
+        botScreenClosedEpochRef.current.set(payload.botId, prevEpoch + 1);
+        const lease = activePopoutLeasesRef.current.get(payload.botId);
+        if (!lease) return;
+        activePopoutLeasesRef.current.delete(payload.botId);
+        void latestRef.current.api
+          ?.setScreenTakeover(payload.botId, {
+            active: false,
+            controlId: lease.controlId,
+            generation: lease.generation,
+          })
+          .catch(() => {});
+      },
+      onRpcRequest: (payload) => {
+        const curApi = latestRef.current.api;
+        const replyError = (err: unknown) => {
+          if (err instanceof BotSeatApiError) {
+            void bridge
+              .replyBotScreenRpc?.({
+                requestId: payload.requestId,
+                ok: false,
+                error: {
+                  message: err.message,
+                  code: err.code,
+                  status: err.status,
+                },
+              })
+              .catch(() => {});
+            return;
+          }
+          const status =
+            err && typeof err === "object" && "status" in err && typeof (err as { status?: unknown }).status === "number"
+              ? (err as { status: number }).status
+              : null;
+          const code =
+            err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+              ? (err as { code: string }).code
+              : null;
+          void bridge
+            .replyBotScreenRpc?.({
+              requestId: payload.requestId,
+              ok: false,
+              error: {
+                message: err instanceof Error ? err.message : String(err),
+                code,
+                status,
+              },
+            })
+            .catch(() => {});
+        };
+
+        if (!curApi) {
+          replyError(new BotSeatApiError({ status: 401, code: "not_signed_in", message: "Not signed in" }));
+          return;
+        }
+
+        const run = async () => {
+          if (payload.method === "issueVncTicket") {
+            const rawLease = payload.params?.lease as
+              | { controlId: string; generation: number }
+              | null
+              | undefined;
+            const data = await curApi.issueVncTicket(
+              payload.botId,
+              rawLease ?? undefined,
+            );
+            await bridge.replyBotScreenRpc?.({
+              requestId: payload.requestId,
+              ok: true,
+              data,
+            });
+            return;
+          }
+
+          if (payload.method === "setScreenTakeover") {
+            const input = payload.params?.input as ScreenTakeoverInput | undefined;
+            if (!input) {
+              throw new Error("Missing takeover input");
+            }
+            const closedEpoch = botScreenClosedEpochRef.current.get(payload.botId) ?? 0;
+            const scopeEpoch = botScreenScopeEpochRef.current;
+            const data = await curApi.setScreenTakeover(payload.botId, input);
+            if (input.active) {
+              const taken = {
+                controlId: input.controlId,
+                generation: data.controlSession.generation,
+              };
+              if (
+                botScreenScopeEpochRef.current !== scopeEpoch ||
+                (botScreenClosedEpochRef.current.get(payload.botId) ?? 0) !== closedEpoch
+              ) {
+                void curApi
+                  .setScreenTakeover(payload.botId, { active: false, ...taken })
+                  .catch(() => {});
+              } else {
+                activePopoutLeasesRef.current.set(payload.botId, taken);
+              }
+            } else {
+              activePopoutLeasesRef.current.delete(payload.botId);
+            }
+            await bridge.replyBotScreenRpc?.({
+              requestId: payload.requestId,
+              ok: true,
+              data,
+            });
+            return;
+          }
+
+          if (payload.method === "screenClipboard") {
+            if (!curApi.screenClipboard) {
+              throw new Error("Clipboard sync is not supported");
+            }
+            const input = payload.params?.input as
+              | {
+                  operation: "copy" | "paste";
+                  text?: string;
+                  controlId: string;
+                  generation: number;
+                }
+              | undefined;
+            if (!input) {
+              throw new Error("Missing clipboard input");
+            }
+            const data = await curApi.screenClipboard(payload.botId, input);
+            await bridge.replyBotScreenRpc?.({
+              requestId: payload.requestId,
+              ok: true,
+              data,
+            });
+            return;
+          }
+
+          throw new Error(`Unsupported RPC method: ${String(payload.method)}`);
+        };
+
+        void run().catch(replyError);
+      },
+    });
+
     return () => {
       unsubScreenBot?.();
       unsubBotDock?.();
+      unsubBotScreen?.();
     };
   }, [bridge, isHostedWeb]);
 
@@ -2144,7 +2380,12 @@ export function WorkspaceShell({
       bridge={bridge}
       clearedChannelSeq={clearedChannelSeq}
     >
-    <DesktopOverlayBridge locale={locale} appearance={appearance} />
+    <DesktopOverlayBridge
+      locale={locale}
+      appearance={appearance}
+      accent={accent}
+      enterprisePaused={enterprisePaused}
+    />
     <div
       data-testid="workspace-viewport"
       className="bs-app-viewport bs-workspace-viewport w-full flex overflow-hidden relative"

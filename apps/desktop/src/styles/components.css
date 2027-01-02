@@ -2136,17 +2136,21 @@
     color: var(--text-primary);
     animation: bs-vnc-viewer-in 180ms var(--ease-standard);
   }
+  .bs-vnc-viewer[data-standalone] {
+    animation: none;
+  }
   .bs-vnc-viewer-bar {
     display: flex;
-    min-height: 56px;
+    height: 44px;
+    min-height: 44px;
     flex-shrink: 0;
     align-items: center;
-    gap: 10px;
-    padding: 8px 14px 8px 16px;
+    gap: 8px;
+    padding: 0 12px 0 14px;
     border-bottom: 1px solid var(--border-hairline);
     background: var(--bg-canvas-elevated);
   }
-  /* Clear the macOS traffic lights, which float above the full-window viewer */
+  /* Clear the macOS traffic lights, which float above the full-window viewer at y=22px */
   html[data-host-mode="desktop"][data-platform="macos"] .bs-vnc-viewer-bar {
     padding-left: var(--macos-traffic-lights-inset);
   }
@@ -2161,24 +2165,26 @@
       0 14px 28px -14px rgba(0, 0, 0, 0.7);
   }
   .bs-vnc-viewer-error {
-    margin: 10px 16px 0;
+    margin: 0;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border-hairline);
+    background: var(--bg-canvas-elevated);
     font-size: 12px;
     color: var(--status-danger-fg);
   }
   .bs-vnc-viewer-screen {
     position: relative;
-    aspect-ratio: 16 / 10;
+    width: 100%;
+    height: 100%;
     overflow: hidden;
-    border-radius: var(--radius-md);
-    box-shadow:
-      0 0 0 1px var(--border-subtle),
-      0 18px 48px -18px rgba(0, 0, 0, 0.45);
-    transition: box-shadow var(--duration-normal) var(--ease-standard);
   }
-  .bs-vnc-viewer-screen[data-controlling] {
-    box-shadow:
-      0 0 0 1.5px var(--status-warning-fg),
-      0 18px 48px -18px rgba(0, 0, 0, 0.45);
+  .bs-vnc-viewer-screen[data-controlling]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 2px var(--status-warning-fg);
   }
   @keyframes bs-vnc-viewer-in {
     from {
