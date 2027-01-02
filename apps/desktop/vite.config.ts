@@ -8,6 +8,7 @@ export default defineConfig({
   worker: { format: "es" },
   server: {
     host: "0.0.0.0",
+    allowedHosts: true,
     cors: {
       origin: [
         /^https?:\/\/(?:(?:[^:]+\.)?localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/,
