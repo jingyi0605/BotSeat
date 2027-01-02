@@ -12,6 +12,7 @@ import type {
   ToolCatalogMode,
 } from "../../lib/types";
 import {
+  builtinToolIdentifier,
   catalogIdentifierSet,
   isBuiltinToolBlocked,
   setBuiltinToolBlocked,
@@ -30,7 +31,7 @@ import {
 import { mergeToolFields, type TaskToolFields } from "./taskSettingsMerge";
 
 const TOOL_ID_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
-const MAX_DISABLED_TOOLS = 100;
+const MAX_DISABLED_TOOLS = 500;
 
 type SaveState =
   | { kind: "idle" }
@@ -47,6 +48,23 @@ const sameFields = (a: TaskToolFields, b: TaskToolFields) =>
   a.graphicalAvailable === b.graphicalAvailable &&
   a.disabledToolIdentifiers.length === b.disabledToolIdentifiers.length &&
   a.disabledToolIdentifiers.every((id) => b.disabledToolIdentifiers.includes(id));
+
+type PluginSaveState =
+  | { kind: "idle" }
+  | { kind: "saving" }
+  | { kind: "saved"; count: number };
+
+function commonApproval(tools: LazyToolEntry[]): ToolApprovalPolicy | null {
+  if (tools.length === 0) return null;
+  const first = tools[0].approval;
+  return tools.every((t) => t.approval === first) ? first : null;
+}
+
+function commonCatalogMode(tools: LazyToolEntry[]): ToolCatalogMode | null {
+  if (tools.length === 0) return null;
+  const first = tools[0].catalogMode;
+  return tools.every((t) => t.catalogMode === first) ? first : null;
+}
 
 function matches(query: string, ...texts: Array<string | null | undefined>): boolean {
   if (!query) return true;
@@ -96,6 +114,8 @@ export function ToolsPermissionsSection({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [pendingPluginTools, setPendingPluginTools] = useState<Set<string>>(new Set());
+  const pluginQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pluginPendingOpsRef = useRef(0);
 
   const [query, setQuery] = useState("");
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
@@ -104,6 +124,7 @@ export function ToolsPermissionsSection({
   const [customInput, setCustomInput] = useState("");
   const [customError, setCustomError] = useState<string | null>(null);
   const [pluginError, setPluginError] = useState<string | null>(null);
+  const [pluginSaveState, setPluginSaveState] = useState<PluginSaveState>({ kind: "idle" });
   const [viewChoice, setViewChoice] = useState<ToolPermissionView | null>(null);
   const [confirmSmart, setConfirmSmart] = useState(false);
 
@@ -204,6 +225,7 @@ export function ToolsPermissionsSection({
     // Without the reset API the plugin overrides stay, so the page simply remains "custom".
     if (customizedPluginTools.length > 0 && api?.resetToolPolicies) {
       setPluginError(null);
+      setPluginSaveState({ kind: "idle" });
       void api
         .resetToolPolicies()
         .then(onPluginToolsChange)
@@ -212,6 +234,8 @@ export function ToolsPermissionsSection({
             `${t("toolsPermSaveFailed")}: ${err instanceof Error ? err.message : String(err)}`,
           ),
         );
+    } else {
+      setPluginSaveState({ kind: "idle" });
     }
   };
 
@@ -219,8 +243,18 @@ export function ToolsPermissionsSection({
   const groups = useMemo(() => visibleBuiltinToolGroups(isEnterprise), [isEnterprise]);
   const q = query.trim().toLowerCase();
 
-  const toolMatches = (tool: BuiltinToolEntry) =>
-    matches(q, tool.zh.title, tool.en.title, tool.name, tool.zh.summary, tool.en.summary);
+  const toolMatches = (tool: BuiltinToolEntry, g: BuiltinToolGroup) =>
+    matches(
+      q,
+      tool.zh.title,
+      tool.en.title,
+      tool.name,
+      builtinToolIdentifier(tool.name),
+      tool.zh.summary,
+      tool.en.summary,
+      g.zh,
+      g.en,
+    );
 
   const setToolsBlocked = (tools: BuiltinToolEntry[], blocked: boolean) => {
     let next = [...disabled];
@@ -258,10 +292,9 @@ export function ToolsPermissionsSection({
 
   const groupName = (g: BuiltinToolGroup) => (zh ? g.zh : g.en);
 
-  const renderBuiltinGroup = (g: BuiltinToolGroup) => {
-    const shown = g.tools.filter(toolMatches);
-    if (q && shown.length === 0) return null;
-    const allowed = g.tools.filter((tool) => !isBuiltinToolBlocked(tool.name, disabled)).length;
+  const renderBuiltinGroup = (g: BuiltinToolGroup, shown: BuiltinToolEntry[]) => {
+    const scopeTools = q ? shown : g.tools;
+    const allowed = scopeTools.filter((tool) => !isBuiltinToolBlocked(tool.name, disabled)).length;
     const open = q ? true : openGroups.has(g.id);
     const name = groupName(g);
     return (
@@ -287,14 +320,14 @@ export function ToolsPermissionsSection({
               <span className="text-[11.5px] text-[var(--text-tertiary)]">{g.en}</span>
             ) : null}
             <span className="ml-auto text-[12px] text-[var(--text-secondary)]">
-              {tv("toolsPermGroupCount", { allowed, total: g.tools.length })}
+              {tv("toolsPermGroupCount", { allowed, total: scopeTools.length })}
             </span>
           </button>
           <Switch
             ariaLabel={tv("toolsPermGroupToggle", { group: name })}
-            checked={allowed === g.tools.length}
+            checked={allowed === scopeTools.length}
             disabled={builtinLocked}
-            onCheckedChange={(checked) => setToolsBlocked(g.tools, !checked)}
+            onCheckedChange={(checked) => setToolsBlocked(scopeTools, !checked)}
           />
         </div>
         {open ? (
@@ -357,22 +390,79 @@ export function ToolsPermissionsSection({
   ) => {
     if (!api || enterprisePaused || isEnterprise || pendingPluginTools.has(tool.name)) return;
     setPluginError(null);
+    setPluginSaveState({ kind: "idle" });
     setPendingPluginTools((prev) => new Set(prev).add(tool.name));
-    void api
-      .updateLazyToolPolicy(tool.name, patch)
-      .then(onPluginToolsChange)
-      .catch((err) =>
+    pluginPendingOpsRef.current += 1;
+    pluginQueueRef.current = pluginQueueRef.current.then(async () => {
+      try {
+        const next = await api.updateLazyToolPolicy(tool.name, patch);
+        onPluginToolsChange(next);
+      } catch (err) {
         setPluginError(
           `${t("toolsPermSaveFailed")}: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-      )
-      .finally(() =>
+        );
+      } finally {
+        pluginPendingOpsRef.current -= 1;
         setPendingPluginTools((prev) => {
           const next = new Set(prev);
           next.delete(tool.name);
           return next;
-        }),
-      );
+        });
+      }
+    });
+  };
+
+  const updatePoliciesBatch = (
+    tools: LazyToolEntry[],
+    patch: { approval?: ToolApprovalPolicy; catalogMode?: ToolCatalogMode },
+  ) => {
+    if (!api || enterprisePaused || isEnterprise || tools.length === 0) return;
+    if (patch.approval && !patch.catalogMode && commonApproval(tools) === patch.approval) return;
+    if (patch.catalogMode && !patch.approval && commonCatalogMode(tools) === patch.catalogMode) return;
+    const names = [...new Set(tools.map((tool) => tool.name))];
+    if (names.some((name) => pendingPluginTools.has(name))) return;
+    setPluginError(null);
+    setPluginSaveState({ kind: "saving" });
+    setPendingPluginTools((prev) => {
+      const next = new Set(prev);
+      for (const name of names) next.add(name);
+      return next;
+    });
+    pluginPendingOpsRef.current += 1;
+    pluginQueueRef.current = pluginQueueRef.current.then(async () => {
+      let partialSnapshot: PluginCenterSnapshot | null = null;
+      try {
+        const next = api.updateLazyToolPoliciesBatch
+          ? await api.updateLazyToolPoliciesBatch(names, patch)
+          : await (async () => {
+              for (const name of names) {
+                partialSnapshot = await api.updateLazyToolPolicy(name, patch);
+              }
+              return partialSnapshot;
+            })();
+        if (next) onPluginToolsChange(next);
+        if (pluginPendingOpsRef.current === 1) {
+          setPluginSaveState({ kind: "saved", count: names.length });
+        }
+      } catch (err) {
+        if (partialSnapshot) {
+          onPluginToolsChange(partialSnapshot);
+        } else if (api.getPluginCenter) {
+          await api.getPluginCenter().then(onPluginToolsChange).catch(() => {});
+        }
+        setPluginSaveState({ kind: "idle" });
+        setPluginError(
+          `${t("toolsPermSaveFailed")}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        pluginPendingOpsRef.current -= 1;
+        setPendingPluginTools((prev) => {
+          const next = new Set(prev);
+          for (const name of names) next.delete(name);
+          return next;
+        });
+      }
+    });
   };
 
   const approvalLabel = (a: ToolApprovalPolicy) =>
@@ -405,9 +495,29 @@ export function ToolsPermissionsSection({
     );
   };
 
+  const pluginToolMatches = (tool: LazyToolEntry, groupDisplayName: string) => {
+    const d = pluginToolDisplay(tool, locale);
+    return matches(
+      q,
+      d.title,
+      d.secondaryTitle,
+      tool.title?.zhCn,
+      tool.title?.en,
+      tool.name,
+      tool.toolName,
+      d.summary,
+      tool.summary?.zhCn,
+      tool.summary?.en,
+      tool.description,
+      groupDisplayName,
+      tool.pluginName?.zhCn,
+      tool.pluginName?.en,
+      tool.pluginKey,
+    );
+  };
+
   const renderPluginTool = (tool: LazyToolEntry) => {
     const d = pluginToolDisplay(tool, locale);
-    if (!matches(q, d.title, d.secondaryTitle, tool.name, d.summary)) return null;
     return (
       <div
         key={tool.name}
@@ -470,23 +580,47 @@ export function ToolsPermissionsSection({
     );
   };
 
-  const renderedBuiltin = groups.map(renderBuiltinGroup).filter(Boolean);
+  const matchedBuiltinGroups = groups
+    .map((group) => ({ group, shown: group.tools.filter((tool) => toolMatches(tool, group)) }))
+    .filter(({ shown }) => !q || shown.length > 0);
+  const matchedBuiltinTools = matchedBuiltinGroups.flatMap(({ shown }) => shown);
+  const matchedBuiltinAllowed = matchedBuiltinTools.filter(
+    (tool) => !isBuiltinToolBlocked(tool.name, disabled),
+  ).length;
 
-  const renderedPlugin = pluginGroups.map(([key, group]) => {
-      const rows = group.tools.map(renderPluginTool).filter(Boolean);
-      if (q && rows.length === 0) return null;
-      const open = q ? true : openGroups.has(`plugin:${key}`);
-      return (
-        <div
-          key={key}
-          data-testid={`plugin-group-${key}`}
-          className="border-t border-[var(--border-hairline)] first:border-t-0"
-        >
+  const renderedBuiltin = matchedBuiltinGroups.map(({ group, shown }) =>
+    renderBuiltinGroup(group, shown),
+  );
+
+  const matchedPluginGroups = pluginGroups
+    .map(([key, group]) => ({
+      key,
+      group,
+      shown: group.tools.filter((tool) => pluginToolMatches(tool, group.name)),
+    }))
+    .filter(({ shown }) => !q || shown.length > 0);
+  const matchedPluginTools = matchedPluginGroups.flatMap(({ shown }) => shown);
+  const matchedPluginBusy = matchedPluginTools.some((tool) => pendingPluginTools.has(tool.name));
+
+  const renderedPlugin = matchedPluginGroups.map(({ key, group, shown }) => {
+    const open = q ? true : openGroups.has(`plugin:${key}`);
+    const groupBusy = shown.some((tool) => pendingPluginTools.has(tool.name));
+    const countLabel =
+      q && shown.length < group.tools.length
+        ? tv("toolsPermMatchedToolCount", { matched: shown.length, total: group.tools.length })
+        : tv("toolsPermToolCount", { count: group.tools.length });
+    return (
+      <div
+        key={key}
+        data-testid={`plugin-group-${key}`}
+        className="border-t border-[var(--border-hairline)] first:border-t-0"
+      >
+        <div className="flex flex-wrap items-center gap-3 px-4 py-3">
           <button
             type="button"
             aria-expanded={open}
             onClick={() => toggleGroup(`plugin:${key}`)}
-            className="flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
           >
             {open ? (
               <ChevronDown className="size-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
@@ -496,14 +630,45 @@ export function ToolsPermissionsSection({
             <span className="text-[13px] font-medium text-[var(--text-primary)]">
               {group.name}
             </span>
-            <span className="ml-auto text-[12px] text-[var(--text-secondary)]">
-              {tv("toolsPermToolCount", { count: group.tools.length })}
-            </span>
+            <span className="ml-auto text-[12px] text-[var(--text-secondary)]">{countLabel}</span>
           </button>
-          {open ? <div className="pb-1">{rows}</div> : null}
+          {!isEnterprise && shown.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2" data-testid={`plugin-group-batch-${key}`}>
+              {showLoadingMode ? (
+                <SegmentedControl<ToolCatalogMode>
+                  ariaLabel={tv("toolsPermGroupModeLabel", { group: group.name })}
+                  size="xs"
+                  value={commonCatalogMode(shown)}
+                  onChange={(catalogMode) => updatePoliciesBatch(shown, { catalogMode })}
+                  options={(["auto", "pin", "lazy"] as const).map((m) => ({
+                    value: m,
+                    label: modeLabel(m),
+                    disabled: enterprisePaused || groupBusy,
+                  }))}
+                />
+              ) : null}
+              <SegmentedControl<ToolApprovalPolicy>
+                ariaLabel={tv("toolsPermGroupApprovalLabel", { group: group.name })}
+                size="xs"
+                value={commonApproval(shown)}
+                onChange={(approval) => updatePoliciesBatch(shown, { approval })}
+                options={(["allow", "ask", "block"] as const).map((a) => ({
+                  value: a,
+                  label: approvalLabel(a),
+                  disabled: enterprisePaused || groupBusy,
+                }))}
+              />
+            </div>
+          ) : null}
         </div>
-      );
-    }).filter(Boolean);
+        {open ? <div className="pb-1">{shown.map(renderPluginTool)}</div> : null}
+      </div>
+    );
+  });
+
+  const showBuiltinBatch = matchedBuiltinTools.length > 0;
+  const showPluginBatch = !isEnterprise && matchedPluginTools.length > 0;
+  const showBatchBar = showBuiltinBatch || showPluginBatch;
 
   const feedback = (
     <div
@@ -625,6 +790,94 @@ export function ToolsPermissionsSection({
             />
           </label>
 
+          {showBatchBar ? (
+            <section data-testid="tools-batch-bar">
+              <SettingsGroup>
+                <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                  <span>{q ? t("toolsPermBatchSearchTitle") : t("toolsPermBatchTitle")}</span>
+                  {q ? (
+                    <Badge tone="neutral" size="sm">
+                      {query.trim()}
+                    </Badge>
+                  ) : null}
+                </div>
+                {showBuiltinBatch ? (
+                  <div
+                    data-testid="tools-batch-builtin"
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-4 py-2.5"
+                  >
+                    <span className="text-[12.5px] text-[var(--text-primary)]">
+                      {tv("toolsPermBatchBuiltinScope", {
+                        count: matchedBuiltinTools.length,
+                        allowed: matchedBuiltinAllowed,
+                      })}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={builtinLocked || matchedBuiltinAllowed === matchedBuiltinTools.length}
+                        onClick={() => setToolsBlocked(matchedBuiltinTools, false)}
+                        data-testid="tools-batch-builtin-allow"
+                      >
+                        {t("toolsPermBatchAllowAll")}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={builtinLocked || matchedBuiltinAllowed === 0}
+                        onClick={() => setToolsBlocked(matchedBuiltinTools, true)}
+                        data-testid="tools-batch-builtin-block"
+                      >
+                        {t("toolsPermBatchBlockAll")}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+                {showPluginBatch ? (
+                  <div
+                    data-testid="tools-batch-plugin"
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-4 py-2.5"
+                  >
+                    <span className="text-[12.5px] text-[var(--text-primary)]">
+                      {tv("toolsPermBatchPluginScope", { count: matchedPluginTools.length })}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {showLoadingMode ? (
+                        <SegmentedControl<ToolCatalogMode>
+                          ariaLabel={t("toolsPermBatchModeLabel")}
+                          size="xs"
+                          value={commonCatalogMode(matchedPluginTools)}
+                          onChange={(catalogMode) =>
+                            updatePoliciesBatch(matchedPluginTools, { catalogMode })
+                          }
+                          options={(["auto", "pin", "lazy"] as const).map((m) => ({
+                            value: m,
+                            label: modeLabel(m),
+                            disabled: enterprisePaused || matchedPluginBusy,
+                          }))}
+                        />
+                      ) : null}
+                      <SegmentedControl<ToolApprovalPolicy>
+                        ariaLabel={t("toolsPermBatchApprovalLabel")}
+                        size="xs"
+                        value={commonApproval(matchedPluginTools)}
+                        onChange={(approval) =>
+                          updatePoliciesBatch(matchedPluginTools, { approval })
+                        }
+                        options={(["allow", "ask", "block"] as const).map((a) => ({
+                          value: a,
+                          label: approvalLabel(a),
+                          disabled: enterprisePaused || matchedPluginBusy,
+                        }))}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </SettingsGroup>
+            </section>
+          ) : null}
+
           <section data-testid="tools-builtin-section">
             <SectionLabel>{t("toolsPermBuiltinHeading")}</SectionLabel>
             <p className="mb-2 px-1 text-[12px] text-[var(--text-secondary)]">
@@ -704,6 +957,17 @@ export function ToolsPermissionsSection({
                 )
               )}
             </SettingsGroup>
+            {pluginSaveState.kind !== "idle" && !pluginError ? (
+              <p
+                className="mt-2 px-1 text-[12px] text-[var(--text-tertiary)]"
+                data-testid="tools-plugin-feedback"
+                aria-live="polite"
+              >
+                {pluginSaveState.kind === "saving"
+                  ? t("toolsPermPluginSaving")
+                  : tv("toolsPermPluginBatchSaved", { count: pluginSaveState.count })}
+              </p>
+            ) : null}
             {pluginError ? (
               <p className="mt-2 px-1 text-[12px] text-[var(--status-danger-fg)]">{pluginError}</p>
             ) : null}

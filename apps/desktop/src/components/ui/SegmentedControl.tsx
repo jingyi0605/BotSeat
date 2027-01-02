@@ -9,7 +9,8 @@ export interface SegmentedOption<T extends string> {
 }
 
 export interface SegmentedControlProps<T extends string> {
-  value: T;
+  /** Active option value, or `null` when representing a mixed/unset batch state. */
+  value: T | null;
   onChange: (value: T) => void;
   options: readonly SegmentedOption<T>[];
   size?: "xs" | "sm" | "md";
@@ -51,9 +52,10 @@ export function SegmentedControl<T extends string>({
   const [animate, setAnimate] = React.useState(false);
 
   const measure = React.useCallback(() => {
-    const el = itemRefs.current.get(value);
+    const el = value === null ? undefined : itemRefs.current.get(value);
     if (!el || el.offsetWidth === 0) {
       setThumb(null);
+      setAnimate(false);
       return;
     }
     setThumb((prev) => {
@@ -103,16 +105,17 @@ export function SegmentedControl<T extends string>({
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (enabled.length === 0) return;
     const index = enabled.findIndex((o) => o.value === value);
     const rtl = rootRef.current ? getComputedStyle(rootRef.current).direction === "rtl" : false;
     const forward = rtl ? "ArrowLeft" : "ArrowRight";
     const backward = rtl ? "ArrowRight" : "ArrowLeft";
     if (event.key === forward || event.key === "ArrowDown") {
       event.preventDefault();
-      focusAndSelect(enabled[(index + 1) % enabled.length]);
+      focusAndSelect(enabled[index < 0 ? 0 : (index + 1) % enabled.length]);
     } else if (event.key === backward || event.key === "ArrowUp") {
       event.preventDefault();
-      focusAndSelect(enabled[(index - 1 + enabled.length) % enabled.length]);
+      focusAndSelect(enabled[index < 0 ? enabled.length - 1 : (index - 1 + enabled.length) % enabled.length]);
     } else if (event.key === "Home") {
       event.preventDefault();
       focusAndSelect(enabled[0]);
@@ -121,6 +124,9 @@ export function SegmentedControl<T extends string>({
       focusAndSelect(enabled[enabled.length - 1]);
     }
   };
+
+  const focusableValue =
+    value !== null && enabled.some((o) => o.value === value) ? value : (enabled[0]?.value ?? null);
 
   return (
     <div
@@ -159,7 +165,7 @@ export function SegmentedControl<T extends string>({
             type="button"
             role="radio"
             aria-checked={active}
-            tabIndex={active ? 0 : -1}
+            tabIndex={opt.value === focusableValue ? 0 : -1}
             disabled={opt.disabled}
             data-size={size}
             onClick={() => onChange(opt.value)}
