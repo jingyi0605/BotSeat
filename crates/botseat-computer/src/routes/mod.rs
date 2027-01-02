@@ -103,7 +103,6 @@ pub struct ComputerAppState {
     pub context_sessions: Arc<Mutex<HashMap<String, Value>>>,
     pub user_forms: Arc<Mutex<HashMap<String, Value>>>,
     pub mcp_connections: Arc<Mutex<HashMap<String, Value>>>,
-    pub dingtalk_runtime: crate::dingtalk::DingTalkRuntime,
     pub injected_wipe_failure: Arc<Mutex<Option<String>>>,
     pub space_type: SpaceType,
     pub infer_stream_backend: Arc<dyn StreamInferBackend>,
@@ -173,7 +172,6 @@ impl ComputerAppState {
             context_sessions: Arc::new(Mutex::new(HashMap::new())),
             user_forms: Arc::new(Mutex::new(HashMap::new())),
             mcp_connections: Arc::new(Mutex::new(HashMap::new())),
-            dingtalk_runtime: crate::dingtalk::DingTalkRuntime::new(state_dir.clone()),
             injected_wipe_failure: Arc::new(Mutex::new(None)),
             space_type: if std::env::var("BOTSEAT_SPACE_TYPE")
                 .ok()
@@ -360,7 +358,7 @@ pub fn build_computer_router(state: ComputerAppState) -> Router {
             "/v1/box-store/agents/{bot_id}",
             delete(delete_box_store_agent),
         )
-        // User forms, local stdio MCP, DingTalk compat bridge
+        // User forms and local stdio MCP
         .route(
             "/v1/user-forms/{bot_id}/{form_id}/{action}",
             post(post_user_form_action),
@@ -373,7 +371,6 @@ pub fn build_computer_router(state: ComputerAppState) -> Router {
             "/v1/mcp/connections/{id}/{action}",
             post(post_mcp_connection_action),
         )
-        .route("/v1/dingtalk", post(post_dingtalk))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             control_plane_gate_middleware,
@@ -2456,7 +2453,7 @@ async fn delete_box_store_agent(
     }
 }
 
-// --- User Forms, Local Stdio MCP, DingTalk Local Compat Bridge ---
+// --- User Forms and Local Stdio MCP ---
 
 async fn post_user_form_action(
     State(state): State<ComputerAppState>,
@@ -2547,39 +2544,6 @@ async fn post_mcp_connection_action(
         .expect("mcp_connections")
         .insert(id, entry.clone());
     (StatusCode::OK, Json(entry)).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DingTalkRouteRequest {
-    #[serde(default)]
-    input: Option<crate::dingtalk::DingTalkActionInput>,
-    #[serde(default)]
-    package_files: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    force: bool,
-}
-
-async fn post_dingtalk(
-    State(state): State<ComputerAppState>,
-    Json(req): Json<DingTalkRouteRequest>,
-) -> Response {
-    if let Some(action) = req.input {
-        match state
-            .dingtalk_runtime
-            .action(action, &req.package_files)
-            .await
-        {
-            Ok(status) => (StatusCode::OK, Json(json!(status))).into_response(),
-            Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
-        }
-    } else {
-        let status = state
-            .dingtalk_runtime
-            .status(&req.package_files, req.force)
-            .await;
-        (StatusCode::OK, Json(json!(status))).into_response()
-    }
 }
 
 #[cfg(test)]

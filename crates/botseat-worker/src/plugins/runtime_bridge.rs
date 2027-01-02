@@ -32,9 +32,7 @@ use botseat_db::{IdentityRepo, Spec005BotRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::dispatcher::{
     builtin_connector_tools, dispatch_builtin_connector_tool, native_connection_tools,
 };
-use botseat_plugins::connectors::{
-    builtin_plugin_package_files, find_builtin_manifest, inject_observed_peers,
-};
+use botseat_plugins::connectors::{find_builtin_manifest, inject_observed_peers};
 use botseat_plugins::dingtalk_runtime::DingTalkRuntime;
 use botseat_plugins::external_messaging::ExternalMessageEnvelope;
 use botseat_plugins::host_gate::{
@@ -4428,13 +4426,18 @@ impl PluginToolBridge for DbPluginToolBridge {
                     return Ok(Some(body.to_string()));
                 }
 
-                let state_dir = std::env::var("BOTSEAT_PLUGIN_STATE_DIR")
+                let state_dir = std::env::var("BOTSEAT_DWS_STATE_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
                     .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|_| std::env::temp_dir().join("botseat-dingtalk-workspace"));
-                let rt = DingTalkRuntime::new(state_dir);
-                let pkg = builtin_plugin_package_files("dingtalk-workspace");
+                    .unwrap_or_else(|| {
+                        self.connector_supervisor
+                            .plugin_state_root()
+                            .join("dingtalk-workspace")
+                    });
+                let rt = DingTalkRuntime::new(state_dir).with_legacy_home_fallback(true);
                 let out = rt
-                    .exec_dws(&pkg, &cli_args)
+                    .exec_dws(&cli_args)
                     .await
                     .map_err(|msg| CoreError::unavailable("dingtalk_exec_failed", msg))?;
                 Ok(Some(out.to_string()))
