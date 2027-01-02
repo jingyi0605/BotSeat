@@ -26,6 +26,7 @@ import 'live_computer_service.dart';
 import 'live_outcomes_service.dart';
 import 'live_plugins_service.dart';
 import 'live_push_and_share_service.dart';
+import 'native_calendar_sync_service.dart';
 
 /// Bridges the Flutter Liquid Glass UI ([AppController]) to the real BotSeat
 /// backend via `crates/botseat-mobile-ffi` (Rust Core encrypted storage,
@@ -55,6 +56,16 @@ class LiveBackendService extends ChangeNotifier {
     nativeCredentialsProvider: rustCoreNativeCredentials,
   );
   late final LiveComputerGateway computer = LiveComputerGateway(controller: controller);
+  late final NativeCalendarSyncService nativeCalendarSync = NativeCalendarSyncService(
+    controller: controller,
+    createSyncAccount: ({required String label, required bool writable, required List<String> kinds}) =>
+        createCalendarSyncAccount(label: label, writable: writable, kinds: kinds),
+    patchSyncAccount: (String accountId, {List<String>? kinds}) =>
+        patchCalendarSyncAccount(accountId, kinds: kinds),
+    deleteSyncAccount: deleteCalendarSyncAccount,
+    listSyncAccounts: listCalendarSyncAccounts,
+    onDidPushChanges: refreshSchedule,
+  );
   String _installationId = 'mobile-device-default';
 
   bool _coreReady = false;
@@ -363,6 +374,7 @@ class LiveBackendService extends ChangeNotifier {
         controller.clearEnterpriseBranding();
       }
       unawaited(_hydrateAndStream());
+      unawaited(nativeCalendarSync.loadForActiveSpace(syncIfDue: true));
       return true;
     } catch (err) {
       _lastError = err.toString();
@@ -375,6 +387,7 @@ class LiveBackendService extends ChangeNotifier {
   Future<void> _hydrateAndStream() async {
     await syncActiveSpace();
     await startLiveStreams();
+    unawaited(nativeCalendarSync.loadForActiveSpace(syncIfDue: true));
   }
 
   /// Fetches public enterprise branding from Hub (`/api/v0/auth/config`) and applies it
@@ -416,6 +429,7 @@ class LiveBackendService extends ChangeNotifier {
     }
     await syncActiveSpace();
     await startLiveStreams();
+    unawaited(nativeCalendarSync.loadForActiveSpace(syncIfDue: true));
   }
 
   /// Pulls `GET /api/v0/client-bootstrap`, sidebar layout (pins + custom
@@ -3061,6 +3075,7 @@ class LiveBackendService extends ChangeNotifier {
         await syncActiveSpace();
         await startLiveStreams();
       }
+      unawaited(nativeCalendarSync.loadForActiveSpace(syncIfDue: session.hasToken));
       return true;
     } catch (err) {
       debugPrint('[LiveBackendService] switchSpace failed: $err');
@@ -3087,6 +3102,7 @@ class LiveBackendService extends ChangeNotifier {
       ChatDraftStore.instance.clearScope(activeId);
       await _wipeDraftAttachmentsForPartition(activeId);
     }
+    await nativeCalendarSync.handleSpaceSignOut(activeId, wipeLocal: wipeLocal);
     _resetPreferences();
     controller.signOut();
   }
@@ -3111,6 +3127,7 @@ class LiveBackendService extends ChangeNotifier {
       ChatDraftStore.instance.clearScope(partitionKey);
       await _wipeDraftAttachmentsForPartition(partitionKey);
     }
+    await nativeCalendarSync.handleSpaceSignOut(partitionKey, wipeLocal: wipeLocal);
     controller.removeSpace(partitionKey);
     if (isActive) _resetPreferences();
     if (isActive && controller.activeSpace != null && controller.isLive) {
@@ -5827,8 +5844,15 @@ class LiveBackendService extends ChangeNotifier {
     return list.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
   }
 
+  /// Refreshes the in-app schedule projection (`GET /api/v0/schedule`).
+  Future<void> refreshSchedule() => _syncSchedule();
+
   /// Creates a real CalDAV sync account (`POST /api/v0/calendar/sync-accounts`).
-  Future<Map<String, dynamic>?> createCalendarSyncAccount({required String label, bool writable = true}) async {
+  Future<Map<String, dynamic>?> createCalendarSyncAccount({
+    required String label,
+    bool writable = true,
+    List<String>? kinds,
+  }) async {
     if (!controller.isLive) return null;
     final raw = await ffi.apiRequest(
       method: 'POST',
@@ -5838,10 +5862,32 @@ class LiveBackendService extends ChangeNotifier {
         'includeTasks': true,
         'writable': writable,
         'includeLinks': true,
+        if (kinds != null) 'kinds': kinds,
       }),
     );
     final decoded = jsonDecode(raw);
     return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  /// Updates an existing CalDAV sync account (`PATCH /api/v0/calendar/sync-accounts/{id}`).
+  Future<void> patchCalendarSyncAccount(
+    String accountId, {
+    List<String>? kinds,
+    bool? writable,
+    String? label,
+  }) async {
+    if (!controller.isLive) return;
+    final body = <String, Object?>{
+      if (kinds != null) 'kinds': kinds,
+      if (writable != null) 'writable': writable,
+      if (label != null) 'label': label,
+    };
+    if (body.isEmpty) return;
+    await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/calendar/sync-accounts/${Uri.encodeComponent(accountId)}',
+      bodyJson: jsonEncode(body),
+    );
   }
 
   /// Deletes a CalDAV sync account (`DELETE /api/v0/calendar/sync-accounts/{id}`).
@@ -5888,6 +5934,7 @@ class LiveBackendService extends ChangeNotifier {
 
   @override
   void dispose() {
+    nativeCalendarSync.dispose();
     unawaited(ChatDraftStore.instance.flush());
     unawaited(stopLiveStreams());
     super.dispose();

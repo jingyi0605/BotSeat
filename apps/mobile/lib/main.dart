@@ -245,6 +245,11 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     if (isForeground) {
       unawaited(live.refreshPreferences());
       unawaited(_notifyEgressSafe(true));
+      if (live.nativeCalendarSync.enabled) {
+        unawaited(live.nativeCalendarSync.syncNow(silent: true));
+      } else {
+        unawaited(live.nativeCalendarSync.loadForActiveSpace(syncIfDue: true));
+      }
       final clientId = live.installationId;
       if (clientId.isNotEmpty) {
         unawaited(live.pushAndShare.updatePresence(clientId: clientId, active: true));
