@@ -99,14 +99,7 @@ impl AppState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                let data_parent = config
-                    .asset_root
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("/data"));
-                data_parent.join("plugin-state").join("dingtalk-workspace")
-            });
+            .unwrap_or_else(|| config.plugin_state_root.join("dingtalk-workspace"));
         let resolved_dt_dir = if std::fs::create_dir_all(&dingtalk_dir).is_ok() {
             dingtalk_dir
         } else {
@@ -114,7 +107,8 @@ impl AppState {
             let _ = std::fs::create_dir_all(&fallback);
             fallback
         };
-        let dingtalk_runtime = Arc::new(DingTalkRuntime::new(resolved_dt_dir));
+        let dingtalk_runtime =
+            Arc::new(DingTalkRuntime::new(resolved_dt_dir).with_legacy_home_fallback(true));
         let config = Arc::new(config);
         let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
             config.effective_policy_state(),

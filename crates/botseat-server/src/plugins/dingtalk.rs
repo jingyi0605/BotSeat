@@ -1,16 +1,12 @@
-//! Server-side DingTalk Workspace (`dingtalk-workspace` / `dws`) host runtime routes (`Spec 010.3`).
-//! Executes `DingTalkRuntime` directly on the `botseat-server` / `botseat-daemon` host with ZERO
-//! dependency on any `computer` container, so DingTalk Workspace works out-of-the-box even when no
-//! cloud computer is deployed.
-
-use std::collections::BTreeMap;
+//! Worker-host DingTalk Workspace (`dingtalk-workspace` / `dws`) runtime routes (`Spec 010.3`).
+//! Executes `DingTalkRuntime` directly in pure Rust on the `botseat-daemon` / `botseat-server`
+//! worker host with ZERO dependency on `botseat-computer` or `bash`.
 
 use axum::Json;
 use axum::extract::{Extension, Query, State};
 use botseat_core::PluginPolicyAction;
 use botseat_core::enums::PluginInstallationStatus;
 use botseat_db::Spec010PluginRepo;
-use botseat_plugins::connectors::builtin_plugin_package_files;
 use botseat_plugins::dingtalk_runtime::DingTalkActionInput;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,12 +27,12 @@ pub async fn get_dingtalk_workspace_runtime(
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<DingTalkStatusQuery>,
 ) -> ApiResult<Json<Value>> {
-    let package_files = load_authorized_package_files(&state, &auth).await?;
+    ensure_authorized_and_installed(&state, &auth).await?;
     let force = matches!(
         query.force.as_deref().map(str::trim),
         Some("1" | "true" | "yes")
     );
-    let status = state.dingtalk_runtime.status(&package_files, force).await;
+    let status = state.dingtalk_runtime.status(force).await;
     Ok(Json(json!(status)))
 }
 
@@ -47,13 +43,13 @@ pub async fn post_dingtalk_workspace_runtime(
     Json(raw_body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let validated = parse_dingtalk_action(&raw_body)?;
-    let package_files = load_authorized_package_files(&state, &auth).await?;
+    ensure_authorized_and_installed(&state, &auth).await?;
     let action_input: DingTalkActionInput = serde_json::from_value(validated).map_err(|_| {
         ApiError::bad_request("dingtalk_action_invalid", "Invalid DingTalk action.")
     })?;
     let status = state
         .dingtalk_runtime
-        .action(action_input, &package_files)
+        .action(action_input)
         .await
         .map_err(|msg| ApiError::bad_request("dingtalk_runtime_error", msg))?;
     Ok(Json(json!(status)))
@@ -66,30 +62,22 @@ pub struct InternalDingTalkExecRequest {
 }
 
 /// `POST /api/internal/dingtalk/exec` (protected by `/api/internal/*` `control_token` middleware).
-/// Allows `botseat-worker` to execute `dws` commands on the same host where `botseat-server`
-/// installed and authenticated DWS, without requiring any `computer` container.
+/// Executes `dws` commands directly on the worker host without requiring any `computer` container.
 pub async fn post_internal_dingtalk_exec(
     State(state): State<AppState>,
     Json(req): Json<InternalDingTalkExecRequest>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let inst = repo.get_installation("dingtalk-workspace").await?;
-    let Some(inst) = inst.filter(|i| i.status == PluginInstallationStatus::Installed) else {
+    if !inst.is_some_and(|i| i.status == PluginInstallationStatus::Installed) {
         return Err(ApiError::conflict(
             "dingtalk_not_enabled",
             "Enable the DingTalk plugin first.",
         ));
-    };
-    let package_files = resolve_package_files(&inst.manifest);
-    if !package_files.contains_key("skills/dingtalk-setup/scripts/dws.sh") {
-        return Err(ApiError::conflict(
-            "dingtalk_package_missing",
-            "Update the DingTalk plugin to configure DWS.",
-        ));
     }
     let out = state
         .dingtalk_runtime
-        .exec_dws(&package_files, &req.args)
+        .exec_dws(&req.args)
         .await
         .map_err(|msg| ApiError::bad_request("dingtalk_exec_failed", msg))?;
     Ok(Json(out))
@@ -178,31 +166,7 @@ pub fn parse_dingtalk_action(value: &Value) -> ApiResult<Value> {
     Ok(value.clone())
 }
 
-fn resolve_package_files(manifest: &Value) -> BTreeMap<String, String> {
-    // Prefer up-to-date built-in scripts for the built-in `dingtalk-workspace` package so script
-    // fixes (e.g. GNU tar `./dws` extraction) take effect immediately without requiring reinstall.
-    let builtin = builtin_plugin_package_files("dingtalk-workspace");
-    if builtin.contains_key("skills/dingtalk-setup/scripts/dws.sh") {
-        return builtin;
-    }
-    if let Some(files_obj) = manifest.get("files").and_then(Value::as_object) {
-        let mut out = BTreeMap::new();
-        for (k, v) in files_obj {
-            if let Some(s) = v.as_str() {
-                out.insert(k.clone(), s.to_owned());
-            }
-        }
-        if out.contains_key("skills/dingtalk-setup/scripts/dws.sh") {
-            return out;
-        }
-    }
-    BTreeMap::new()
-}
-
-async fn load_authorized_package_files(
-    state: &AppState,
-    auth: &AuthContext,
-) -> ApiResult<BTreeMap<String, String>> {
+async fn ensure_authorized_and_installed(state: &AppState, auth: &AuthContext) -> ApiResult<()> {
     state.plugins.check_policy(
         auth,
         Some("dingtalk-workspace"),
@@ -211,19 +175,11 @@ async fn load_authorized_package_files(
 
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let inst = repo.get_installation("dingtalk-workspace").await?;
-    let Some(inst) = inst.filter(|i| i.status == PluginInstallationStatus::Installed) else {
+    if !inst.is_some_and(|i| i.status == PluginInstallationStatus::Installed) {
         return Err(ApiError::conflict(
             "dingtalk_not_enabled",
             "Enable the DingTalk plugin first.",
         ));
-    };
-
-    let package_files = resolve_package_files(&inst.manifest);
-    if !package_files.contains_key("skills/dingtalk-setup/scripts/dws.sh") {
-        return Err(ApiError::conflict(
-            "dingtalk_package_missing",
-            "Update the DingTalk plugin to configure DWS.",
-        ));
     }
-    Ok(package_files)
+    Ok(())
 }
